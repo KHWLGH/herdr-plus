@@ -1,0 +1,13 @@
+{
+  "place": "none",
+  "title": "设置",
+  "overlay": { "kind": "dialog", "width": 780, "height": 620 },
+  "palette": [
+    {
+      "title": "打开设置（外观 / 远程主机 / 提示音 / 更新 / 隐私）",
+      "command": "mod.open",
+      "args": { "name": "plus-settings" },
+      "words": "settings preferences look theme font zoom updates 设置 偏好 外观 主题 字体 缩放 更新"
+    }
+  ]
+}

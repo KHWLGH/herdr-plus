@@ -395,7 +395,10 @@ export default class PlusSpaces extends View {
         .cursor_pointer()
         .hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => {
-          if (collapsed && login) { run("app.settings", { section: "machines" }); return; }
+          if (collapsed && login) {
+            openOverlay({ mod: "plus-settings", kind: "dialog", width: 780, height: 620, props: { section: "machines" } });
+            return;
+          }
           folded ? this.folded.delete(m) : this.folded.add(m);
           localStorage.setItem("machines.folded", JSON.stringify([...this.folded]));
           cx.notify();

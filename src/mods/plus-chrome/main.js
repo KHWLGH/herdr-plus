@@ -65,7 +65,7 @@ export default class PlusChrome extends View {
         .text_size(13)
         .when(collapsed, (el) => el.px(0).items_center())
         .child(
-          row("settings", "settings", "设置", false, () => run("app.settings")).when(
+          row("settings", "settings", "设置", false, () => run("mod.open", { name: "plus-settings" })).when(
             Boolean(updates().app.ready),
             (el) => el.child(collapsed ? ready.absolute().top(5).right(6) : ready),
           ),

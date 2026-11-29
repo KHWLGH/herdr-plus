@@ -43,6 +43,7 @@ const EXACT_LABELS = {
   "mod.open:plus-picker": "快速跳转",
   "mod.open:picker": "快速跳转",
   "mod.open:plus-help": "查看快捷键列表",
+  "mod.open:plus-settings": "打开设置",
   "app.help": "查看快捷键列表",
   "app.palette": "打开命令面板",
   "app.settings": "打开设置",

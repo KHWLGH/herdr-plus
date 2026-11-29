@@ -240,6 +240,7 @@ function buildItems(p, git) {
         { label: "打开 / 新建工作区…", icon: "folder-plus", fn: () => openOverlay({ mod: "plus-space-new", kind: "dialog", width: 620, height: 540 }) },
         { label: "打开 Git 视图", icon: "git-branch", fn: () => openDiffTab() },
         { label: "快捷键列表", icon: "terminal", fn: () => run("mod.open", { name: "plus-help" }) },
+        { label: "打开设置…", icon: "settings", fn: () => run("mod.open", { name: "plus-settings" }) },
         { sep: true },
         { label: "主题：纸张浅色 (Paper)", cmd: "app.theme", args: { name: "paper" }, icon: "settings" },
         { label: "主题：石墨黑 (Graphite)", cmd: "app.theme", args: { name: "graphite" }, icon: "settings" },

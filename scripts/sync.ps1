@@ -85,6 +85,7 @@ if (Test-Path $KeysPath) {
   }
   $keysJson.global | Add-Member -MemberType NoteProperty -Name "ctrl-shift-n" -Value "mod.open:plus-space-new" -Force
   $keysJson.global | Add-Member -MemberType NoteProperty -Name "ctrl-shift-k" -Value "mod.open:plus-picker" -Force
+  $keysJson.global | Add-Member -MemberType NoteProperty -Name "ctrl-," -Value "mod.open:plus-settings" -Force
   $keysJson.global | Add-Member -MemberType NoteProperty -Name "ctrl-?" -Value "mod.open:plus-help" -Force
   $keysJson.global | Add-Member -MemberType NoteProperty -Name "ctrl-shift-/" -Value "mod.open:plus-help" -Force
   $keysJson.global | Add-Member -MemberType NoteProperty -Name "ctrl-shift-?" -Value "mod.open:plus-help" -Force
