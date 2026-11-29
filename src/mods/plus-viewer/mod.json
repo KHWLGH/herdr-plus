@@ -1,0 +1,11 @@
+{
+  "place": "none",
+  "title": "Herdr+ Viewer",
+  "focusable": true,
+  "link_handlers": [
+    {
+      "kind": "file",
+      "pattern": "(?i)\\.(md|mdx|markdown|png|jpe?g|webp|gif|svg|bmp|ico|ts|tsx|mts|cts|js|jsx|mjs|cjs|rs|py|go|json|jsonc|toml|ya?ml|css|scss|html|ps1|sh|bash|zsh|c|cc|cpp|h|hpp|java|kt|swift|rb|php|sql|vue|svelte|txt|log|env|ini|cfg)$"
+    }
+  ]
+}

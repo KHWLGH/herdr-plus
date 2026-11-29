@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="280" viewBox="0 0 760 280">
+  <rect width="760" height="280" rx="12" fill="#13161c"/>
+  <rect x="16" y="16" width="160" height="248" rx="8" fill="#1a1e26" stroke="#2d3340"/>
+  <text x="30" y="42" fill="#e5e9f0" font-family="sans-serif" font-size="13" font-weight="bold">Sidebar</text>
+  <rect x="28" y="56" width="136" height="84" rx="6" fill="#222731" stroke="#3b82f6"/>
+  <text x="40" y="78" fill="#93c5fd" font-family="sans-serif" font-size="12" font-weight="bold">plus-spaces</text>
+  <text x="40" y="98" fill="#9ca3af" font-family="sans-serif" font-size="10">• + Opens Project Modal</text>
+  <text x="40" y="114" fill="#9ca3af" font-family="sans-serif" font-size="10">• Windows ~ Path Fix</text>
+  <text x="40" y="130" fill="#9ca3af" font-family="sans-serif" font-size="10">• Bound Folder Sync</text>
+  <rect x="28" y="152" width="136" height="96" rx="6" fill="#222731" stroke="#2d3340"/>
+  <text x="40" y="174" fill="#e5e9f0" font-family="sans-serif" font-size="12" font-weight="bold">plus-agents</text>
+  <text x="40" y="194" fill="#34d399" font-family="sans-serif" font-size="10">● Claude / Codex / Agy</text>
+  <text x="40" y="212" fill="#9ca3af" font-family="sans-serif" font-size="10">• Sub-agent Tree</text>
+
+  <rect x="190" y="16" width="370" height="36" rx="8" fill="#1a1e26" stroke="#2d3340"/>
+  <rect x="200" y="22" width="68" height="24" rx="5" fill="#2b313e"/>
+  <text x="212" y="38" fill="#e5e9f0" font-family="sans-serif" font-size="11">Tab 1</text>
+  <rect x="274" y="22" width="68" height="24" rx="5" fill="#222731"/>
+  <text x="286" y="38" fill="#9ca3af" font-family="sans-serif" font-size="11">Diff</text>
+  <rect x="348" y="24" width="22" height="20" rx="5" fill="#3b82f6"/>
+  <text x="355" y="38" fill="#ffffff" font-family="sans-serif" font-size="13" font-weight="bold">+</text>
+  <text x="480" y="38" fill="#93c5fd" font-family="sans-serif" font-size="11">plus-tabs</text>
+
+  <rect x="190" y="62" width="370" height="202" rx="8" fill="#161920" stroke="#3b82f6"/>
+  <text x="206" y="88" fill="#e5e9f0" font-family="sans-serif" font-size="13" font-weight="bold">Main Workspace (Terminals · Viewer · IDE Diff)</text>
+  <rect x="206" y="102" width="164" height="146" rx="6" fill="#261a1e" stroke="#4c2329"/>
+  <text x="218" y="124" fill="#fca5a5" font-family="sans-serif" font-size="11">- Old Code (Side-by-Side)</text>
+  <text x="218" y="144" fill="#9ca3af" font-family="sans-serif" font-size="10">Intra-line word highlight</text>
+  <rect x="378" y="102" width="166" height="146" rx="6" fill="#182920" stroke="#234c33"/>
+  <text x="390" y="124" fill="#86efac" font-family="sans-serif" font-size="11">+ New Code + Inline Review</text>
+  <text x="390" y="144" fill="#9ca3af" font-family="sans-serif" font-size="10">Stage Hunk · Send to Agent</text>
+
+  <rect x="574" y="16" width="170" height="248" rx="8" fill="#1a1e26" stroke="#2d3340"/>
+  <text x="588" y="42" fill="#e5e9f0" font-family="sans-serif" font-size="13" font-weight="bold">IDE Right Panel</text>
+  <rect x="586" y="56" width="146" height="90" rx="6" fill="#222731" stroke="#2d3340"/>
+  <text x="598" y="78" fill="#a78bfa" font-family="sans-serif" font-size="12" font-weight="bold">plus-files</text>
+  <text x="598" y="98" fill="#9ca3af" font-family="sans-serif" font-size="10">Fuzzy Search · Open Tab</text>
+  <text x="598" y="114" fill="#9ca3af" font-family="sans-serif" font-size="10">Markdown / Image / Code</text>
+  <rect x="586" y="158" width="146" height="92" rx="6" fill="#222731" stroke="#2d3340"/>
+  <text x="598" y="180" fill="#fbbf24" font-family="sans-serif" font-size="12" font-weight="bold">plus-changes</text>
+  <text x="598" y="200" fill="#9ca3af" font-family="sans-serif" font-size="10">Staged / Unstaged Split</text>
+  <text x="598" y="216" fill="#9ca3af" font-family="sans-serif" font-size="10">Stage / Unstage / Discard</text>
+</svg>

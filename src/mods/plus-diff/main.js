@@ -1,0 +1,1859 @@
+import * as fs from "fs/promises";
+import { View, div, svg } from "gpui-kit";
+import { v_flex, h_flex, InputState, Input, Scrollbar } from "gpui-base";
+import {
+  spaces,
+  panes,
+  exec,
+  readTextFile,
+  theme,
+  settings,
+  props,
+  shared,
+  setShared,
+  appHome,
+  notify,
+  nextCommand,
+  checking,
+} from "herdr";
+import {
+  baseName,
+  confirmIfNeeded,
+  effectiveSpaceFolder,
+  openViewerTabOrPane,
+  sendToActiveAgent,
+  toSlash,
+  withAlpha,
+} from "./shared/utils.js";
+import {
+  buildHunkPatch,
+  buildSideBySideRows,
+  buildUnifiedRows,
+  parseUnifiedDiff,
+  tokenizeCodeSyntax,
+} from "./shared/diff-engine.js";
+import { layoutGitGraph, parseGitGraphLog } from "./shared/git-graph.js";
+
+const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
+const ROW_H = 22;
+
+const toMono = (s) => (s ? String(s).replace(/ /g, "\u00A0") : "\u00A0");
+
+function parseNumstatMap(stdout) {
+  const map = {};
+  for (const line of String(stdout ?? "").split("\0")) {
+    const [a, d, ...parts] = line.split("\t");
+    if (!parts.length) continue;
+    map[parts.join("\t")] = { add: Number(a) || 0, del: Number(d) || 0, binary: a === "-" };
+  }
+  return map;
+}
+
+export default class PlusDiff extends View {
+  init(_props, cx) {
+    this.handle = cx.focus_handle();
+    this.root = null;
+    this.on = null;
+    this.spaceId = null;
+    this.branch = "";
+    this.ahead = 0;
+    this.behind = 0;
+
+    // Top-level mode: "working" | "graph"
+    this.tab = "working";
+    this.viewMode = "split"; // "split" | "unified"
+    this.fullContext = false;
+    this.panelWidth = 1000;
+
+    // Working Tree state
+    this.staged = [];
+    this.unstaged = [];
+    this.foldStaged = false;
+    this.foldUnstaged = false;
+    this.workingSelection = null; // { path, section: "staged" | "unstaged" }
+    this.commitMsg = "";
+    this.hoveredWorkingRow = null;
+
+    // Git Graph state
+    this.graphAllBranches = true;
+    this.graphFilter = "";
+    this.graphCommits = [];
+    this.graphLayout = [];
+    this.selectedCommit = null; // commit object
+    this.commitFiles = [];
+    this.selectedCommitFile = null;
+
+    // Active Diff state
+    this.hunks = [];
+    this.sideRows = [];
+    this.uniRows = [];
+    this.rowLimit = 500;
+    this.loading = false;
+    this.loadingDiff = false;
+    this.busy = false;
+    this.error = null;
+    this.diffMessage = null;
+    this.lastReqAt = 0;
+    this.lastDiscardToken = null;
+    this.lastDiscardAllToken = null;
+    this.composer = null; // { key, file, side, line, codeLine }
+
+    this.commitInput = InputState.new({ placeholder: "Commit message…" });
+    this.commitInput.on("change", (_e, cx) => {
+      const had = Boolean(this.commitMsg.trim());
+      this.commitMsg = this.commitInput.value();
+      if (had !== Boolean(this.commitMsg.trim())) cx.notify();
+    });
+    this.commitInput.on("submit", (_e, cx) => this.commitChanges(cx));
+
+    this.graphSearchInput = InputState.new({ placeholder: "搜索提交信息 / 作者 / 分支 / SHA…" });
+    this.graphSearchInput.on("change", (_e, cx) => {
+      this.graphFilter = this.graphSearchInput.value().trim().toLowerCase();
+      cx.notify();
+    });
+
+    this.commentInput = InputState.new({
+      placeholder: "输入 Review 批注 (Enter 保存，Ctrl+Enter 立即发给 Agent，Esc 取消)…",
+    });
+    this.commentInput.on("submit", (e, cx) => {
+      this.submitComment(Boolean(e?.secondary), cx);
+    });
+
+    const p = props() ?? {};
+    if (p.scope === "commit" || p.scope === "branch") this.tab = "graph";
+    if (p.file) {
+      this.workingSelection = { path: p.file, section: p.scope === "staged" ? "staged" : "unstaged" };
+    }
+
+    if (checking()) return;
+
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const cmd = await nextCommand();
+        if (cmd === "focus") this.handle.focus();
+        cx.notify();
+      }
+    });
+
+    this.loadRepo(cx);
+  }
+
+  resolveSpace() {
+    const p = props() ?? {};
+    const sp = spaces();
+    if (p.spaceId) {
+      const exact = sp.find((s) => s.id === p.spaceId);
+      if (exact) return exact;
+    }
+    return sp.find((s) => s.active) ?? sp[0] ?? null;
+  }
+
+  commentStorageKey() {
+    return this.root ? `${this.on ?? "local"}:${toSlash(this.root)}` : "default";
+  }
+
+  allRepoComments() {
+    const store = shared("plus.diff.comments") ?? {};
+    return store[this.commentStorageKey()] ?? [];
+  }
+
+  saveRepoComments(list) {
+    const k = this.commentStorageKey();
+    const store = { ...(shared("plus.diff.comments") ?? {}) };
+    store[k] = list;
+    setShared("plus.diff.comments", store);
+  }
+
+  loadRepo(cx) {
+    const p = props() ?? {};
+    const space = this.resolveSpace();
+    this.spaceId = space?.id ?? null;
+    this.on = space?.machine ?? null;
+    const folder = p.root || effectiveSpaceFolder(space, panes());
+    if (!folder) {
+      this.error = "当前工作区没有关联目录";
+      return;
+    }
+    this.loading = true;
+    this.error = null;
+    cx.spawn(async (cx) => {
+      try {
+        const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd: folder, on: this.on });
+        if (top.code !== 0) {
+          this.root = null;
+          this.error = "当前目录不是 Git 仓库";
+          return;
+        }
+        this.root = toSlash(top.stdout.trim());
+        await Promise.all([this.refreshWorking(cx), this.refreshGraph(cx)]);
+        await this.loadActiveDiff(cx);
+      } catch (e) {
+        this.error = String(e.message ?? e);
+      } finally {
+        this.loading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  async refreshWorking(cx) {
+    if (!this.root) return;
+    const git = (args) => exec("git", [...READ, ...args], { cwd: this.root, on: this.on });
+
+    const br = await git(["symbolic-ref", "--short", "-q", "HEAD"]).catch(() => null);
+    this.branch = br?.code === 0 ? br.stdout.trim() : "(detached)";
+    const ab = await git(["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]).catch(() => null);
+    if (ab?.code === 0) {
+      const [a, b] = ab.stdout.trim().split(/\s+/).map(Number);
+      this.ahead = a || 0;
+      this.behind = b || 0;
+    } else {
+      this.ahead = 0;
+      this.behind = 0;
+    }
+
+    const st = await git(["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+    if (st.code !== 0) throw new Error(st.stderr);
+
+    const [stagedRes, unstagedRes] = await Promise.all([
+      git(["diff", "--cached", "--numstat", "-z", "--no-renames"]),
+      git(["diff", "--numstat", "-z", "--no-renames"]),
+    ]);
+    const stagedStats = stagedRes.code === 0 ? parseNumstatMap(stagedRes.stdout) : {};
+    const unstagedStats = unstagedRes.code === 0 ? parseNumstatMap(unstagedRes.stdout) : {};
+
+    const tokens = st.stdout.split("\0");
+    const staged = [];
+    const unstaged = [];
+    const uniquePaths = new Set();
+
+    for (let i = 0; i < tokens.length; i++) {
+      const entry = tokens[i];
+      if (!entry) continue;
+      const xy = entry.slice(0, 2);
+      const path = entry.slice(3);
+      if (xy[0] === "R" || xy[0] === "C" || xy[1] === "R" || xy[1] === "C") i++;
+      uniquePaths.add(path);
+      if (xy === "??") {
+        unstaged.push({ path, status: "A", fresh: true, add: 0, del: 0, binary: false });
+        continue;
+      }
+      if (xy[0] !== " " && xy[0] !== "?") {
+        const s = stagedStats[path] ?? { add: 0, del: 0, binary: false };
+        staged.push({ path, status: xy[0], fresh: false, ...s });
+      }
+      if (xy[1] !== " ") {
+        const s = unstagedStats[path] ?? { add: 0, del: 0, binary: false };
+        unstaged.push({ path, status: xy[1], fresh: false, ...s });
+      }
+    }
+
+    this.staged = staged;
+    this.unstaged = unstaged;
+
+    if (this.spaceId) {
+      const curCounts = shared("plus.changes.counts") ?? {};
+      if (curCounts[this.spaceId] !== uniquePaths.size) {
+        setShared("plus.changes.counts", { ...curCounts, [this.spaceId]: uniquePaths.size });
+      }
+    }
+
+    if (this.workingSelection) {
+      const pool = this.workingSelection.section === "staged" ? staged : unstaged;
+      if (!pool.some((f) => f.path === this.workingSelection.path)) {
+        this.workingSelection = null;
+      }
+    }
+    if (!this.workingSelection) {
+      if (unstaged.length) this.workingSelection = { path: unstaged[0].path, section: "unstaged" };
+      else if (staged.length) this.workingSelection = { path: staged[0].path, section: "staged" };
+    }
+  }
+
+  async refreshGraph(cx) {
+    if (!this.root) return;
+    const args = [
+      ...READ,
+      "log",
+      ...(this.graphAllBranches ? ["--all"] : []),
+      "--topo-order",
+      "-n",
+      "200",
+      "--format=%H%x09%h%x09%P%x09%D%x09%an%x09%cr%x09%s",
+    ];
+    const r = await exec("git", args, { cwd: this.root, on: this.on }).catch(() => null);
+    if (!r || r.code !== 0) {
+      this.graphCommits = [];
+      this.graphLayout = [];
+      return;
+    }
+    const commits = parseGitGraphLog(r.stdout);
+    this.graphCommits = commits;
+    this.graphLayout = layoutGitGraph(commits);
+
+    if (this.selectedCommit) {
+      const match = commits.find((c) => c.sha === this.selectedCommit.sha);
+      this.selectedCommit = match ?? commits[0] ?? null;
+    } else {
+      this.selectedCommit = commits[0] ?? null;
+    }
+    if (this.selectedCommit) {
+      await this.loadCommitFiles(this.selectedCommit.sha);
+    } else {
+      this.commitFiles = [];
+      this.selectedCommitFile = null;
+    }
+  }
+
+  async loadCommitFiles(sha) {
+    if (!this.root || !sha) return;
+    const git = (args) => exec("git", [...READ, ...args], { cwd: this.root, on: this.on });
+    const [ns, st] = await Promise.all([
+      git(["diff-tree", "--no-commit-id", "--numstat", "-z", "-r", "--root", sha]),
+      git(["diff-tree", "--no-commit-id", "--name-status", "-z", "-r", "--root", sha]),
+    ]);
+    const stats = ns.code === 0 ? parseNumstatMap(ns.stdout) : {};
+    const toks = st.code === 0 ? st.stdout.split("\0").filter(Boolean) : [];
+    const files = [];
+    for (let i = 0; i + 1 < toks.length; i += 2) {
+      const code = toks[i][0] || "M";
+      const path = toks[i + 1];
+      const s = stats[path] ?? { add: 0, del: 0, binary: false };
+      files.push({ path, status: code, fresh: false, ...s });
+    }
+    this.commitFiles = files;
+    if (!this.selectedCommitFile || !files.some((f) => f.path === this.selectedCommitFile)) {
+      this.selectedCommitFile = files[0]?.path ?? null;
+    }
+  }
+
+  async loadActiveDiff(cx) {
+    this.rowLimit = 500;
+    this.composer = null;
+    if (!this.root) return;
+
+    let targetFile = null;
+    let fileObj = null;
+
+    if (this.tab === "working") {
+      if (!this.workingSelection) {
+        this.hunks = [];
+        this.sideRows = [];
+        this.uniRows = [];
+        this.diffMessage = this.staged.length || this.unstaged.length ? "请在左侧选择文件查看差异" : "工作区干净，没有未提交更改";
+        return;
+      }
+      targetFile = this.workingSelection.path;
+      const pool = this.workingSelection.section === "staged" ? this.staged : this.unstaged;
+      fileObj = pool.find((f) => f.path === targetFile);
+    } else {
+      if (!this.selectedCommit || !this.selectedCommitFile) {
+        this.hunks = [];
+        this.sideRows = [];
+        this.uniRows = [];
+        this.diffMessage = this.selectedCommit ? "该提交没有文件差异" : "暂无提交记录";
+        return;
+      }
+      targetFile = this.selectedCommitFile;
+      fileObj = this.commitFiles.find((f) => f.path === targetFile);
+    }
+
+    if (!fileObj) return;
+    this.loadingDiff = true;
+    this.diffMessage = null;
+    cx.notify();
+
+    try {
+      let rawDiff = "";
+      if (this.tab === "working" && fileObj.fresh) {
+        const text = await readTextFile(`${this.root}/${fileObj.path}`, { on: this.on }).catch(() => null);
+        if (text === null) {
+          this.diffMessage = "无法读取该文件内容";
+          this.hunks = [];
+          this.sideRows = [];
+          this.uniRows = [];
+          return;
+        }
+        if (text.includes("\0")) {
+          this.diffMessage = "二进制文件 · 无文本 Diff";
+          this.hunks = [];
+          this.sideRows = [];
+          this.uniRows = [];
+          return;
+        }
+        const lines = text.slice(0, 400000).replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n");
+        fileObj.add = lines.length;
+        rawDiff = `@@ -0,0 +1,${lines.length} @@\n` + lines.map((l) => `+${l}`).join("\n");
+      } else {
+        const flags = ["--no-ext-diff", "--no-textconv", "--no-color", this.fullContext ? "-U9999" : "-U3"];
+        let args;
+        if (this.tab === "working") {
+          args =
+            this.workingSelection.section === "staged"
+              ? [...READ, "diff", "--cached", ...flags, "--", targetFile]
+              : [...READ, "diff", ...flags, "--", targetFile];
+        } else {
+          args = [...READ, "diff-tree", "--no-commit-id", "-p", "--root", ...flags, this.selectedCommit.sha, "--", targetFile];
+        }
+        const r = await exec("git", args, { cwd: this.root, on: this.on });
+        if (r.code !== 0) throw new Error(r.stderr || r.stdout);
+        rawDiff = r.stdout;
+      }
+
+      const hunks = parseUnifiedDiff(rawDiff);
+      this.hunks = hunks;
+      if (!hunks.length) {
+        this.sideRows = [];
+        this.uniRows = [];
+        this.diffMessage = fileObj.binary ? "二进制文件已修改" : "无文本差异";
+      } else {
+        this.sideRows = buildSideBySideRows(hunks);
+        this.uniRows = buildUnifiedRows(hunks);
+      }
+    } catch (e) {
+      this.diffMessage = `加载 Diff 失败: ${e.message ?? e}`;
+      this.hunks = [];
+      this.sideRows = [];
+      this.uniRows = [];
+    } finally {
+      this.loadingDiff = false;
+      cx.notify();
+    }
+  }
+
+  activeFilePath() {
+    return this.tab === "working" ? this.workingSelection?.path ?? null : this.selectedCommitFile ?? null;
+  }
+
+  runWorkingGitOp(args, cx) {
+    if (!this.root || this.busy) return;
+    this.busy = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("git", args, { cwd: this.root, on: this.on });
+        if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+        await this.refreshWorking(cx);
+        await this.loadActiveDiff(cx);
+      } catch (e) {
+        notify({ title: "Git 操作失败", body: String(e.message ?? e), level: "error" });
+      } finally {
+        this.busy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  executeDiscardFile(payload, cx) {
+    if (!this.root || this.busy) return;
+    this.busy = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        if (payload.all) {
+          const r = await exec("git", ["checkout", "--", "."], { cwd: this.root, on: this.on });
+          if (r.code !== 0) throw new Error(r.stderr || r.stdout);
+          await exec("git", ["clean", "-fd"], { cwd: this.root, on: this.on });
+        } else if (payload.fresh) {
+          await exec("git", ["clean", "-f", "--", payload.path], { cwd: this.root, on: this.on });
+        } else {
+          const r = await exec("git", ["checkout", "--", payload.path], { cwd: this.root, on: this.on });
+          if (r.code !== 0) throw new Error(r.stderr || r.stdout);
+        }
+        await this.refreshWorking(cx);
+        await this.loadActiveDiff(cx);
+      } catch (e) {
+        notify({ title: "丢弃失败", body: String(e.message ?? e), level: "error" });
+      } finally {
+        this.busy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  commitChanges(cx) {
+    const msg = this.commitMsg.trim();
+    if (!msg || !this.root || this.busy || (!this.staged.length && !this.unstaged.length)) return;
+    const hasStaged = this.staged.length > 0;
+    this.busy = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const steps = hasStaged ? [["commit", "-m", msg]] : [["add", "-A"], ["commit", "-m", msg]];
+        for (const args of steps) {
+          const r = await exec("git", args, { cwd: this.root, on: this.on });
+          if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+        }
+        this.commitMsg = "";
+        this.commitInput.set_value("");
+        notify({ title: "Git 提交成功", body: msg, level: "success", timeout: 2500 });
+        await Promise.all([this.refreshWorking(cx), this.refreshGraph(cx)]);
+        await this.loadActiveDiff(cx);
+      } catch (e) {
+        notify({ title: "提交失败", body: String(e.message ?? e), level: "error" });
+      } finally {
+        this.busy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  async applyHunkOp(hunk, op, cx) {
+    const targetFile = this.workingSelection?.path;
+    if (!targetFile || !this.root || this.busy) return;
+    this.busy = true;
+    cx.notify();
+    const patchDir = `${toSlash(appHome())}/data/plus-diff`;
+    const patchPath = `${patchDir}/hunk-${Date.now()}.patch`;
+    try {
+      const patchText = buildHunkPatch(targetFile, hunk);
+      await fs.mkdir(patchDir, { recursive: true });
+      await fs.writeFile(patchPath, patchText);
+      const args =
+        op === "stage"
+          ? ["apply", "--cached", "--unidiff-zero", patchPath]
+          : op === "unstage"
+            ? ["apply", "--cached", "-R", "--unidiff-zero", patchPath]
+            : ["apply", "-R", "--unidiff-zero", patchPath];
+      const r = await exec("git", args, { cwd: this.root, on: this.on });
+      if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+      await this.refreshWorking(cx);
+      await this.loadActiveDiff(cx);
+    } catch (e) {
+      notify({ title: "Hunk 操作失败", body: String(e.message ?? e), level: "error" });
+    } finally {
+      await fs.unlink(patchPath).catch(() => {});
+      this.busy = false;
+      cx.notify();
+    }
+  }
+
+  openComposer(key, side, line, codeLine, cx) {
+    const file = this.activeFilePath();
+    if (!file) return;
+    this.composer = { key, file, side, line, codeLine };
+    this.commentInput.set_value("");
+    this.commentInput.focus();
+    cx.notify();
+  }
+
+  submitComment(sendNow, cx) {
+    if (!this.composer) return;
+    const note = this.commentInput.value().trim();
+    if (!note) return;
+    const entry = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      file: this.composer.file,
+      side: this.composer.side,
+      line: this.composer.line,
+      codeLine: this.composer.codeLine,
+      note,
+    };
+    this.composer = null;
+    this.commentInput.set_value("");
+    if (sendNow) {
+      const prompt = `请针对以下位置进行修改：\n- 文件: \`${entry.file}\` (Line ${entry.line ?? "?"})\n- 代码: \`${entry.codeLine.trim()}\`\n- 意见: ${entry.note}`;
+      sendToActiveAgent(prompt, this.spaceId, { switchFocus: true });
+    } else {
+      const cur = this.allRepoComments();
+      this.saveRepoComments([...cur, entry]);
+    }
+    cx.notify();
+  }
+
+  sendReviewToAgent() {
+    const comments = this.allRepoComments();
+    if (comments.length > 0) {
+      const lines = ["请根据以下 Git Code Review 批注逐条检查并修改代码：", ""];
+      comments.forEach((c, i) => {
+        lines.push(`${i + 1}. \`${c.file}\` (Line ${c.line ?? "?"}):`);
+        if (c.codeLine?.trim()) lines.push(`   > \`${c.codeLine.trim().slice(0, 140)}\``);
+        lines.push(`   - 批注: ${c.note}`);
+      });
+      sendToActiveAgent(lines.join("\n"), this.spaceId, { switchFocus: true });
+      return;
+    }
+    if (this.tab === "graph" && this.selectedCommit) {
+      sendToActiveAgent(
+        `请帮我解读提交 \`${this.selectedCommit.shortSha}\` (${this.selectedCommit.subject}) 的改动，检查是否存在潜在问题。`,
+        this.spaceId,
+        { switchFocus: true },
+      );
+      return;
+    }
+    const target = this.activeFilePath();
+    sendToActiveAgent(
+      target
+        ? `请审查工作区对 \`${target}\` 的 git 改动，指出潜在 bug 与优化建议。`
+        : "请审查当前仓库的 git diff，指出潜在 bug 与优化建议。",
+      this.spaceId,
+      { switchFocus: true },
+    );
+  }
+
+  stepActiveFile(delta, cx) {
+    if (this.tab === "working") {
+      const combined = [
+        ...this.staged.map((f) => ({ path: f.path, section: "staged" })),
+        ...this.unstaged.map((f) => ({ path: f.path, section: "unstaged" })),
+      ];
+      if (!combined.length) return;
+      const idx = combined.findIndex(
+        (x) => x.path === this.workingSelection?.path && x.section === this.workingSelection?.section,
+      );
+      this.workingSelection = combined[(idx < 0 ? 0 : idx + delta + combined.length) % combined.length];
+    } else {
+      if (!this.commitFiles.length) return;
+      const idx = this.commitFiles.findIndex((f) => f.path === this.selectedCommitFile);
+      this.selectedCommitFile = this.commitFiles[(idx < 0 ? 0 : idx + delta + this.commitFiles.length) % this.commitFiles.length].path;
+    }
+    cx.spawn(async (cx) => {
+      await this.loadActiveDiff(cx);
+    });
+  }
+
+  renderCodeLine(text, tokens, kind, t) {
+    if (!text && (!tokens || !tokens.length)) {
+      return div().text_color(t.dim).child("\u00A0");
+    }
+    if (tokens && tokens.length) {
+      const hiBg = kind === "-" ? withAlpha(t.ansi1, "44") : withAlpha(t.ansi2, "44");
+      return h_flex()
+        .items_center()
+        .whitespace_nowrap()
+        .children(
+          tokens.map((sp) =>
+            div()
+              .when(sp.changed, (el) => el.bg(hiBg).text_color(t.foreground))
+              .when(!sp.changed, (el) => el.text_color(kind === "-" ? t.muted : t.foreground))
+              .child(toMono(sp.text)),
+          ),
+        );
+    }
+    const spans = tokenizeCodeSyntax(text);
+    return h_flex()
+      .items_center()
+      .whitespace_nowrap()
+      .children(
+        spans.map((sp) => {
+          const c =
+            sp.role === "keyword"
+              ? t.ansi5
+              : sp.role === "string"
+                ? t.ansi2
+                : sp.role === "comment"
+                  ? t.dim
+                  : sp.role === "number"
+                    ? t.ansi1
+                    : kind === "-"
+                      ? t.muted
+                      : t.foreground;
+          return div().text_color(c).child(toMono(sp.text));
+        }),
+      );
+  }
+
+  renderCommentCards(side, line, rowKey, commentsByLine, t, cx) {
+    const matched = commentsByLine.get(`${side}:${line}`) ?? [];
+    const showComposer = this.composer?.key === rowKey;
+    if (!matched.length && !showComposer) return [];
+    const cards = [];
+    for (const c of matched) {
+      cards.push(
+        h_flex()
+          .id(`rc-${c.id}`)
+          .mx(14)
+          .my(4)
+          .p(9)
+          .gap(9)
+          .items_start()
+          .rounded(8)
+          .border_1()
+          .border_color(withAlpha(t.accent, "66"))
+          .bg(t.chrome)
+          .child(svg("mods/plus-diff/assets/comment.svg").size(13.5).flex_none().mt(2).text_color(t.accent))
+          .child(
+            v_flex()
+              .flex_1()
+              .min_w(0)
+              .gap(2)
+              .child(
+                h_flex()
+                  .gap(8)
+                  .items_center()
+                  .child(div().text_size(11).font_semibold().text_color(t.accent).child(`Review · Line ${c.line ?? "?"}`))
+                  .child(div().flex_1())
+                  .child(
+                    div()
+                      .id(`rc-del-${c.id}`)
+                      .px(5)
+                      .rounded(4)
+                      .text_size(10.5)
+                      .text_color(t.dim)
+                      .cursor_pointer()
+                      .hover((s) => s.bg(t.hover).text_color(t.ansi1))
+                      .on_click((_e, cx) => {
+                        this.saveRepoComments(this.allRepoComments().filter((x) => x.id !== c.id));
+                        cx.notify();
+                      })
+                      .child("删除"),
+                  ),
+              )
+              .child(div().text_size(12).text_color(t.foreground).child(c.note)),
+          ),
+      );
+    }
+    if (showComposer) {
+      cards.push(
+        v_flex()
+          .id(`rc-comp-${rowKey}`)
+          .mx(14)
+          .my(4)
+          .p(9)
+          .gap(7)
+          .rounded(8)
+          .border_1()
+          .border_color(t.accent)
+          .bg(t.popover)
+          .on_key_down((e, cx) => {
+            if (e.key === "escape") {
+              this.composer = null;
+              cx.stop_propagation();
+              cx.notify();
+            }
+          })
+          .child(
+            h_flex()
+              .h(30)
+              .px(8)
+              .rounded(6)
+              .border_1()
+              .border_color(t.border)
+              .bg(t.background)
+              .child(Input.new(this.commentInput).flex_1().h_full().text_size(12).text_color(t.foreground)),
+          )
+          .child(
+            h_flex()
+              .gap(8)
+              .justify_end()
+              .child(
+                div()
+                  .id("rc-cancel")
+                  .px(9)
+                  .py(3)
+                  .rounded(5)
+                  .bg(t.raised)
+                  .text_size(11)
+                  .text_color(t.muted)
+                  .cursor_pointer()
+                  .on_click((_e, cx) => { this.composer = null; cx.notify(); })
+                  .child("取消"),
+              )
+              .child(
+                div()
+                  .id("rc-save")
+                  .px(9)
+                  .py(3)
+                  .rounded(5)
+                  .bg(t.raised)
+                  .border_1()
+                  .border_color(t.border)
+                  .text_size(11)
+                  .text_color(t.foreground)
+                  .cursor_pointer()
+                  .on_click((_e, cx) => this.submitComment(false, cx))
+                  .child("保存批注"),
+              )
+              .child(
+                div()
+                  .id("rc-send-now")
+                  .px(9)
+                  .py(3)
+                  .rounded(5)
+                  .bg(t.solid)
+                  .text_size(11)
+                  .text_color(t.solid_foreground)
+                  .cursor_pointer()
+                  .on_click((_e, cx) => this.submitComment(true, cx))
+                  .child("立即发给 Agent"),
+              ),
+          ),
+      );
+    }
+    return cards;
+  }
+
+  renderHunkHeader(hunk, t, cx) {
+    const isWorking = this.tab === "working";
+    const fileObj = isWorking
+      ? (this.workingSelection?.section === "staged" ? this.staged : this.unstaged).find((f) => f.path === this.workingSelection?.path)
+      : null;
+    const canStage = isWorking && this.workingSelection?.section === "unstaged" && !fileObj?.fresh;
+    const canUnstage = isWorking && this.workingSelection?.section === "staged";
+
+    const hBtn = (id, label, color, onClick) =>
+      div()
+        .id(id)
+        .px(7)
+        .py(2)
+        .rounded(4)
+        .border_1()
+        .border_color(t.border)
+        .bg(t.background)
+        .text_size(10.5)
+        .text_color(color)
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .on_click(onClick)
+        .child(label);
+
+    return h_flex()
+      .id(`hk-${hunk.index}`)
+      .w_full()
+      .h(26)
+      .flex_none()
+      .px(10)
+      .gap(8)
+      .items_center()
+      .bg(t.raised)
+      .border_t(1)
+      .border_b(1)
+      .border_color(t.border)
+      .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.ansi4).child(hunk.header))
+      .when(canStage, (el) =>
+        el
+          .child(
+            hBtn(`hk-disc-${hunk.index}`, "↺ Discard", t.ansi1, () =>
+              confirmIfNeeded({
+                busy: true,
+                title: "丢弃 Hunk 更改",
+                detail: `确定丢弃 ${this.workingSelection?.path} 的区块 ${hunk.header} 吗？`,
+                confirmText: "确认丢弃",
+                sharedAction: { key: "plus.diff.discardHunk", value: { hunkIndex: hunk.index, token: `${Date.now()}` } },
+              }),
+            ),
+          )
+          .child(hBtn(`hk-stg-${hunk.index}`, "+ Stage Hunk", t.ansi2, () => this.applyHunkOp(hunk, "stage", cx))),
+      )
+      .when(canUnstage, (el) =>
+        el.child(hBtn(`hk-unstg-${hunk.index}`, "− Unstage Hunk", t.blocked, () => this.applyHunkOp(hunk, "unstage", cx))),
+      );
+  }
+
+  renderDiffBody(t, codeSize, cx) {
+    const isSplit = this.viewMode === "split" && this.panelWidth >= 520;
+    const rows = isSplit ? this.sideRows : this.uniRows;
+    const shown = rows.slice(0, this.rowLimit);
+    const activeFile = this.activeFilePath();
+    const fileComments = this.allRepoComments().filter((c) => c.file === activeFile);
+    const commentsByLine = new Map();
+    for (const c of fileComments) {
+      const k = `${c.side}:${c.line}`;
+      if (!commentsByLine.has(k)) commentsByLine.set(k, []);
+      commentsByLine.get(k).push(c);
+    }
+
+    const lineNumCell = (id, no, onClick) =>
+      h_flex()
+        .when(Boolean(id), (el) => el.id(id))
+        .w(44)
+        .h(ROW_H)
+        .flex_none()
+        .pr(6)
+        .items_center()
+        .justify_end()
+        .border_r(1)
+        .border_color(withAlpha(t.border, "66"))
+        .text_size(11)
+        .text_color(t.dim)
+        .when(Boolean(onClick), (el) => el.cursor_pointer().hover((s) => s.text_color(t.accent)).on_click(onClick))
+        .child(no != null ? String(no) : "\u00A0");
+
+    const signCell = (kind) =>
+      h_flex()
+        .w(18)
+        .h(ROW_H)
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .text_color(kind === "+" ? t.ansi2 : kind === "-" ? t.ansi1 : t.dim)
+        .child(kind === "-" ? "−" : kind === "+" ? "+" : "\u00A0");
+
+    const out = [];
+    for (let i = 0; i < shown.length; i++) {
+      const item = shown[i];
+      if (item.type === "hunk") {
+        out.push(this.renderHunkHeader(item.hunk, t, cx));
+        continue;
+      }
+
+      if (isSplit) {
+        const L = item.left;
+        const R = item.right;
+        const lBg = L?.kind === "-" ? withAlpha(t.ansi1, "18") : !L ? t.chrome : t.background;
+        const rBg = R?.kind === "+" ? withAlpha(t.ansi2, "18") : !R ? t.chrome : t.background;
+        const targetSide = R ? "new" : "old";
+        const targetLine = R?.no ?? L?.no ?? 0;
+        const targetCode = R?.text ?? L?.text ?? "";
+        const rKey = `s-${i}`;
+
+        out.push(
+          h_flex()
+            .id(`sbs-${i}`)
+            .w_full()
+            .h(ROW_H)
+            .flex_none()
+            .child(
+              h_flex()
+                .flex_1()
+                .min_w(0)
+                .h(ROW_H)
+                .items_center()
+                .bg(lBg)
+                .border_r(1)
+                .border_color(t.border)
+                .child(
+                  lineNumCell(
+                    `sbs-lg-${i}`,
+                    L?.no ?? null,
+                    L?.no ? (_e, cx) => this.openComposer(rKey, "old", L.no, L.text, cx) : null,
+                  ),
+                )
+                .child(signCell(L?.kind ?? " "))
+                .child(
+                  div()
+                    .flex_1()
+                    .min_w(0)
+                    .overflow_hidden()
+                    .pr(6)
+                    .child(L ? this.renderCodeLine(L.text, L.tokens, L.kind, t) : div().child("\u00A0")),
+                ),
+            )
+            .child(
+              h_flex()
+                .flex_1()
+                .min_w(0)
+                .h(ROW_H)
+                .items_center()
+                .bg(rBg)
+                .child(
+                  lineNumCell(
+                    `sbs-rg-${i}`,
+                    R?.no ?? null,
+                    R?.no ? (_e, cx) => this.openComposer(rKey, "new", R.no, R.text, cx) : null,
+                  ),
+                )
+                .child(signCell(R?.kind ?? " "))
+                .child(
+                  div()
+                    .flex_1()
+                    .min_w(0)
+                    .overflow_hidden()
+                    .pr(4)
+                    .child(R ? this.renderCodeLine(R.text, R.tokens, R.kind, t) : div().child("\u00A0")),
+                )
+                .child(
+                  h_flex()
+                    .id(`sbs-addc-${i}`)
+                    .w(20)
+                    .h(ROW_H)
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .text_color(t.dim)
+                    .cursor_pointer()
+                    .hover((s) => s.text_color(t.accent))
+                    .tooltip("在此行添加 Review 批注")
+                    .on_click((_e, cx) => this.openComposer(rKey, targetSide, targetLine, targetCode, cx))
+                    .child("+"),
+                ),
+            ),
+        );
+        out.push(...this.renderCommentCards(targetSide, targetLine, rKey, commentsByLine, t, cx));
+      } else {
+        const bg = item.kind === "+" ? withAlpha(t.ansi2, "18") : item.kind === "-" ? withAlpha(t.ansi1, "18") : t.background;
+        const side = item.kind === "-" ? "old" : "new";
+        const lineNo = item.kind === "-" ? item.oldNo : item.newNo;
+        const rKey = `u-${i}`;
+        out.push(
+          h_flex()
+            .id(`uni-${i}`)
+            .w_full()
+            .h(ROW_H)
+            .flex_none()
+            .items_center()
+            .bg(bg)
+            .child(lineNumCell(`uni-o-${i}`, item.oldNo, null))
+            .child(lineNumCell(`uni-n-${i}`, item.newNo, (_e, cx) => this.openComposer(rKey, side, lineNo ?? 0, item.text, cx)))
+            .child(signCell(item.kind))
+            .child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .overflow_hidden()
+                .pr(6)
+                .child(this.renderCodeLine(item.text, item.tokens, item.kind, t)),
+            )
+            .child(
+              h_flex()
+                .id(`uni-addc-${i}`)
+                .w(22)
+                .h(ROW_H)
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .text_color(t.dim)
+                .cursor_pointer()
+                .hover((s) => s.text_color(t.accent))
+                .on_click((_e, cx) => this.openComposer(rKey, side, lineNo ?? 0, item.text, cx))
+                .child("+"),
+            ),
+        );
+        out.push(...this.renderCommentCards(side, lineNo ?? 0, rKey, commentsByLine, t, cx));
+      }
+    }
+
+    if (rows.length > this.rowLimit) {
+      out.push(
+        h_flex()
+          .id("diff-load-more")
+          .my(10)
+          .mx(14)
+          .h(30)
+          .items_center()
+          .justify_center()
+          .rounded(6)
+          .border_1()
+          .border_color(t.border)
+          .bg(t.raised)
+          .text_size(11.5)
+          .text_color(t.accent)
+          .cursor_pointer()
+          .on_click((_e, cx) => {
+            this.rowLimit += 500;
+            cx.notify();
+          })
+          .child(`加载更多差异行 (${this.rowLimit} / ${rows.length})`),
+      );
+    }
+
+    return out;
+  }
+
+  renderWorkingSidebar(t, cx) {
+    const hasStaged = this.staged.length > 0;
+    const hasAny = this.staged.length > 0 || this.unstaged.length > 0;
+    const canCommit = Boolean(this.commitMsg.trim() && !this.busy && hasAny);
+
+    const secHeader = (id, title, count, folded, toggleFn, actions) =>
+      h_flex()
+        .id(id)
+        .h(25)
+        .flex_none()
+        .px(6)
+        .gap(5)
+        .items_center()
+        .rounded(5)
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .on_click(toggleFn)
+        .child(svg(`mods/plus-diff/assets/chevron-${folded ? "right" : "down"}.svg`).size(11).text_color(t.dim))
+        .child(div().text_size(11).font_semibold().text_color(t.muted).child(title))
+        .child(div().px(5).rounded(7).bg(t.raised).text_size(10).text_color(t.dim).child(String(count)))
+        .child(div().flex_1())
+        .children(actions);
+
+    const fileItem = (f, section) => {
+      const sel = this.workingSelection?.path === f.path && this.workingSelection?.section === section;
+      const rKey = `${section}:${f.path}`;
+      const hovered = this.hoveredWorkingRow === rKey;
+      const badgeColor = f.status === "A" ? t.ansi2 : f.status === "D" ? t.ansi1 : t.blocked;
+      const actBtn = (id, iconName, tip, fn) =>
+        div()
+          .id(id)
+          .size(19)
+          .flex_none()
+          .flex()
+          .items_center()
+          .justify_center()
+          .rounded(4)
+          .text_color(t.dim)
+          .cursor_pointer()
+          .tooltip(tip)
+          .hover((s) => s.bg(t.raised).text_color(t.foreground))
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => { cx.stop_propagation(); fn(); })
+          .child(svg(`mods/plus-diff/assets/${iconName}.svg`).size(11.5));
+
+      return h_flex()
+        .id(`wsf-${rKey}`)
+        .h(27)
+        .flex_none()
+        .px(6)
+        .gap(5)
+        .items_center()
+        .rounded(6)
+        .cursor_pointer()
+        .when(sel, (el) => el.bg(t.selected))
+        .when(!sel, (el) => el.hover((s) => s.bg(t.hover)))
+        .on_hover((on, cx) => {
+          if (on) this.hoveredWorkingRow = rKey;
+          else if (this.hoveredWorkingRow === rKey) this.hoveredWorkingRow = null;
+          cx.notify();
+        })
+        .on_click((_e, cx) => {
+          this.workingSelection = { path: f.path, section };
+          cx.spawn(async (cx) => { await this.loadActiveDiff(cx); });
+        })
+        .child(div().w(12).flex_none().text_size(10.5).font_medium().text_color(badgeColor).child(f.status))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).tooltip(f.path).child(baseName(f.path)))
+        .when(hovered && section === "unstaged", (el) =>
+          el
+            .child(
+              actBtn(`wdisc-${rKey}`, "discard", "丢弃更改", () =>
+                confirmIfNeeded({
+                  busy: true,
+                  title: `丢弃更改 (${baseName(f.path)})`,
+                  detail: f.fresh ? `将永久删除 ${f.path}，确认吗？` : `确定丢弃 ${f.path} 的未暂存修改吗？`,
+                  confirmText: "确认丢弃",
+                  sharedAction: { key: "plus.diff.discardFile", value: { path: f.path, fresh: f.fresh, all: false, token: `${Date.now()}` } },
+                }),
+              ),
+            )
+            .child(actBtn(`wstg-${rKey}`, "plus", "暂存 (Stage)", () => this.runWorkingGitOp(["add", "--", f.path], cx))),
+        )
+        .when(hovered && section === "staged", (el) =>
+          el.child(actBtn(`wunstg-${rKey}`, "minus", "取消暂存 (Unstage)", () => this.runWorkingGitOp(["reset", "HEAD", "--", f.path], cx))),
+        )
+        .when(!hovered && f.add > 0, (el) => el.child(div().text_size(10.5).text_color(t.ansi2).child(`+${f.add}`)))
+        .when(!hovered && f.del > 0, (el) => el.child(div().text_size(10.5).text_color(t.ansi1).child(`−${f.del}`)));
+    };
+
+    return v_flex()
+      .w(240)
+      .h_full()
+      .flex_none()
+      .bg(t.chrome)
+      .border_r(1)
+      .border_color(t.border)
+      .child(
+        v_flex()
+          .id("ws-list")
+          .flex_1()
+          .min_h(0)
+          .overflow_y_scrollbar()
+          .p(6)
+          .gap(2)
+          .when(this.staged.length > 0, (el) =>
+            el
+              .child(
+                secHeader("ws-staged", "Staged", this.staged.length, this.foldStaged, (_e, cx) => {
+                  this.foldStaged = !this.foldStaged;
+                  cx.notify();
+                }, [
+                  div()
+                    .id("ws-unstg-all")
+                    .px(5)
+                    .py(1)
+                    .rounded(4)
+                    .text_size(10.5)
+                    .text_color(t.muted)
+                    .hover((s) => s.bg(t.raised).text_color(t.foreground))
+                    .on_click((_e, cx) => { cx.stop_propagation(); this.runWorkingGitOp(["reset", "HEAD", "--"], cx); })
+                    .child("− All"),
+                ]),
+              )
+              .when(!this.foldStaged, (x) => x.children(this.staged.map((f) => fileItem(f, "staged")))),
+          )
+          .when(this.unstaged.length > 0, (el) =>
+            el
+              .child(
+                secHeader("ws-unstaged", "Changes", this.unstaged.length, this.foldUnstaged, (_e, cx) => {
+                  this.foldUnstaged = !this.foldUnstaged;
+                  cx.notify();
+                }, [
+                  div()
+                    .id("ws-disc-all")
+                    .px(5)
+                    .py(1)
+                    .rounded(4)
+                    .text_size(10.5)
+                    .text_color(t.muted)
+                    .hover((s) => s.bg(t.raised).text_color(t.ansi1))
+                    .on_click((_e, cx) => {
+                      cx.stop_propagation();
+                      confirmIfNeeded({
+                        busy: true,
+                        title: "丢弃所有未暂存更改",
+                        detail: "确定丢弃工作区所有未暂存更改和未跟踪文件吗？",
+                        confirmText: "全部丢弃",
+                        sharedAction: { key: "plus.diff.discardFile", value: { all: true, token: `${Date.now()}` } },
+                      });
+                    })
+                    .child("↺ All"),
+                  div()
+                    .id("ws-stg-all")
+                    .px(5)
+                    .py(1)
+                    .rounded(4)
+                    .text_size(10.5)
+                    .text_color(t.muted)
+                    .hover((s) => s.bg(t.raised).text_color(t.ansi2))
+                    .on_click((_e, cx) => { cx.stop_propagation(); this.runWorkingGitOp(["add", "-A"], cx); })
+                    .child("+ All"),
+                ]),
+              )
+              .when(!this.foldUnstaged, (x) => x.children(this.unstaged.map((f) => fileItem(f, "unstaged")))),
+          )
+          .when(!hasAny, (el) =>
+            el.child(div().p(10).text_size(12).text_color(t.dim).child(this.loading ? "加载中…" : "工作区干净")),
+          ),
+      )
+      .child(
+        v_flex()
+          .flex_none()
+          .p(8)
+          .gap(6)
+          .border_t(1)
+          .border_color(t.border)
+          .child(
+            h_flex()
+              .h(30)
+              .px(8)
+              .rounded(6)
+              .border_1()
+              .border_color(t.border)
+              .bg(t.background)
+              .child(Input.new(this.commitInput).flex_1().h_full().text_size(12).text_color(t.foreground)),
+          )
+          .child(
+            h_flex()
+              .id("ws-commit-btn")
+              .h(28)
+              .items_center()
+              .justify_center()
+              .rounded(6)
+              .bg(canCommit ? t.solid : t.raised)
+              .text_color(canCommit ? t.solid_foreground : t.dim)
+              .text_size(11.5)
+              .font_medium()
+              .when(canCommit, (el) => el.cursor_pointer())
+              .on_click((_e, cx) => this.commitChanges(cx))
+              .child(this.busy ? "提交中…" : hasStaged ? `Commit Staged (${this.staged.length})` : "Stage All & Commit"),
+          ),
+      );
+  }
+
+  renderGraphLanes(row, graphW, t) {
+    const STEP = 14;
+    const HALF_H = 15;
+    const ROW_HEIGHT = 30;
+    const els = [];
+
+    for (const [col, color] of row.topColors) {
+      els.push(div().absolute().left(col * STEP + 7).top(0).w(2).h(HALF_H).bg(color));
+    }
+    for (const [col, color] of row.bottomColors) {
+      els.push(div().absolute().left(col * STEP + 7).top(HALF_H).w(2).h(HALF_H).bg(color));
+    }
+    for (const conn of row.hConns) {
+      const x1 = Math.min(conn.fromCol, conn.toCol) * STEP + 7;
+      const x2 = Math.max(conn.fromCol, conn.toCol) * STEP + 7;
+      if (conn.half === "top") {
+        els.push(div().absolute().left(x1).top(14).w(Math.max(2, x2 - x1 + 2)).h(2).bg(conn.color));
+      } else {
+        els.push(div().absolute().left(conn.fromCol * STEP + 7).top(14).w(2).h(6).bg(conn.color));
+        els.push(div().absolute().left(x1).top(19).w(Math.max(2, x2 - x1 + 2)).h(2).bg(conn.color));
+        els.push(div().absolute().left(conn.toCol * STEP + 7).top(19).w(2).h(11).bg(conn.color));
+      }
+    }
+
+    const cx = row.nodeCol * STEP + 4;
+    els.push(
+      div()
+        .absolute()
+        .left(cx)
+        .top(11)
+        .size(8)
+        .rounded_full()
+        .when(row.isMerge, (el) => el.bg(t.background).border_2().border_color(row.nodeColor))
+        .when(!row.isMerge, (el) => el.bg(row.nodeColor))
+        .when(row.isHead, (el) => el.border_2().border_color(t.foreground)),
+    );
+
+    return div().w(graphW).h(ROW_HEIGHT).flex_none().relative().children(els);
+  }
+
+  renderGraphView(t, monoFont, codeSize, cx) {
+    const q = this.graphFilter;
+    const visibleRows = q
+      ? this.graphLayout.filter((r) => {
+          const c = r.commit;
+          const refText = c.refs.map((x) => x.label).join(" ");
+          return (
+            c.subject.toLowerCase().includes(q) ||
+            c.author.toLowerCase().includes(q) ||
+            c.shortSha.toLowerCase().includes(q) ||
+            refText.toLowerCase().includes(q)
+          );
+        })
+      : this.graphLayout;
+
+    const maxCols = Math.max(1, ...visibleRows.slice(0, 80).map((r) => r.maxCols));
+    const graphW = Math.min(132, Math.max(28, maxCols * 14 + 10));
+    const selCommit = this.selectedCommit;
+
+    return v_flex()
+      .flex_1()
+      .min_h(0)
+      .child(
+        // Top half: Graph list
+        v_flex()
+          .flex_1()
+          .min_h(160)
+          .child(
+            h_flex()
+              .h(34)
+              .flex_none()
+              .px(10)
+              .gap(8)
+              .items_center()
+              .bg(t.surface)
+              .border_b(1)
+              .border_color(t.border)
+              .child(
+                h_flex()
+                  .flex_1()
+                  .h(25)
+                  .px(8)
+                  .gap(6)
+                  .items_center()
+                  .rounded(6)
+                  .border_1()
+                  .border_color(t.border)
+                  .bg(t.background)
+                  .child(svg("mods/plus-diff/assets/search.svg").size(12).text_color(t.dim))
+                  .child(Input.new(this.graphSearchInput).flex_1().h_full().text_size(11.5).text_color(t.foreground)),
+              )
+              .child(
+                h_flex()
+                  .id("gr-branch-mode")
+                  .h(25)
+                  .px(8)
+                  .items_center()
+                  .rounded(6)
+                  .border_1()
+                  .border_color(this.graphAllBranches ? t.accent : t.border)
+                  .bg(this.graphAllBranches ? withAlpha(t.accent, "22") : t.raised)
+                  .text_size(11)
+                  .text_color(this.graphAllBranches ? t.foreground : t.muted)
+                  .cursor_pointer()
+                  .on_click((_e, cx) => {
+                    this.graphAllBranches = !this.graphAllBranches;
+                    cx.spawn(async (cx) => {
+                      await this.refreshGraph(cx);
+                      await this.loadActiveDiff(cx);
+                    });
+                  })
+                  .child(this.graphAllBranches ? "全部分支 (--all)" : "仅当前分支"),
+              ),
+          )
+          .child(
+            div()
+              .flex_1()
+              .min_h(0)
+              .relative()
+              .child(
+                v_flex()
+                  .id("gr-rows")
+                  .absolute()
+                  .inset_0()
+                  .overflow_y_scroll()
+                  .when(visibleRows.length === 0, (el) =>
+                    el.child(div().p(14).text_size(12).text_color(t.dim).child(this.loading ? "正在加载提交树…" : "没有匹配的提交记录")),
+                  )
+                  .children(
+                    visibleRows.map((row) => {
+                      const c = row.commit;
+                      const selected = selCommit?.sha === c.sha;
+                      return h_flex()
+                        .id(`gr-${c.sha}`)
+                        .w_full()
+                        .h(30)
+                        .flex_none()
+                        .px(10)
+                        .gap(8)
+                        .items_center()
+                        .cursor_pointer()
+                        .when(selected, (el) => el.bg(t.selected))
+                        .when(!selected, (el) => el.hover((s) => s.bg(t.hover)))
+                        .on_click((_e, cx) => {
+                          this.selectedCommit = c;
+                          cx.spawn(async (cx) => {
+                            await this.loadCommitFiles(c.sha);
+                            await this.loadActiveDiff(cx);
+                          });
+                        })
+                        .child(this.renderGraphLanes(row, graphW, t))
+                        .child(
+                          h_flex()
+                            .flex_1()
+                            .min_w(0)
+                            .gap(6)
+                            .items_center()
+                            .children(
+                              c.refs.slice(0, 3).map((rf, ri) => {
+                                const rc =
+                                  rf.kind === "head"
+                                    ? t.ansi2
+                                    : rf.kind === "tag"
+                                      ? t.blocked
+                                      : rf.kind === "remote"
+                                        ? t.muted
+                                        : t.ansi4;
+                                return div()
+                                  .id(`ref-${c.shortSha}-${ri}`)
+                                  .flex_none()
+                                  .px(5)
+                                  .py(1)
+                                  .rounded(4)
+                                  .border_1()
+                                  .border_color(withAlpha(rc, "66"))
+                                  .bg(withAlpha(rc, "20"))
+                                  .text_size(10)
+                                  .font_semibold()
+                                  .text_color(rc)
+                                  .child(rf.kind === "head" ? `HEAD → ${rf.label}` : rf.label);
+                              }),
+                            )
+                            .child(div().flex_1().min_w(0).truncate().text_size(12.2).text_color(t.foreground).child(c.subject)),
+                        )
+                        .child(div().w(95).flex_none().truncate().text_size(11).text_color(t.muted).child(c.author))
+                        .child(div().w(78).flex_none().truncate().text_right().text_size(11).text_color(t.dim).child(c.when))
+                        .child(
+                          div()
+                            .w(62)
+                            .flex_none()
+                            .text_right()
+                            .font_family(monoFont)
+                            .text_size(11)
+                            .text_color(t.accent)
+                            .child(c.shortSha),
+                        );
+                    }),
+                  ),
+              )
+              .child(Scrollbar.vertical("gr-rows").absolute().inset_0()),
+          ),
+      )
+      .child(
+        // Bottom half: Commit details + diff
+        v_flex()
+          .flex_1()
+          .min_h(180)
+          .border_t(1)
+          .border_color(t.border)
+          .when(Boolean(selCommit), (el) =>
+            el.child(
+              h_flex()
+                .h(32)
+                .flex_none()
+                .px(12)
+                .gap(8)
+                .items_center()
+                .bg(t.chrome)
+                .border_b(1)
+                .border_color(t.border)
+                .child(
+                  div()
+                    .id("gr-copy-sha")
+                    .px(6)
+                    .py(2)
+                    .rounded(4)
+                    .bg(t.raised)
+                    .font_family(monoFont)
+                    .text_size(11)
+                    .text_color(t.accent)
+                    .cursor_pointer()
+                    .tooltip("点击复制完整 SHA")
+                    .on_click((_e, cx) => {
+                      cx.write_to_clipboard(selCommit.sha);
+                      notify({ title: "已复制 Commit SHA", body: selCommit.sha, level: "info", timeout: 1500 });
+                    })
+                    .child(selCommit.shortSha),
+                )
+                .child(div().flex_1().min_w(0).truncate().font_medium().text_size(12).child(selCommit.subject))
+                .child(div().text_size(11).text_color(t.dim).child(`${selCommit.author} · ${selCommit.when}`))
+                .child(
+                  div()
+                    .id("gr-edit-f")
+                    .px(7)
+                    .py(2)
+                    .rounded(5)
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.raised)
+                    .text_size(11)
+                    .text_color(t.muted)
+                    .cursor_pointer()
+                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                    .when(Boolean(this.selectedCommitFile), (x) =>
+                      x.on_click(() => openViewerTabOrPane({ root: this.root, file: this.selectedCommitFile, on: this.on })),
+                    )
+                    .child("打开文件"),
+                ),
+            ),
+          )
+          .child(
+            h_flex()
+              .flex_1()
+              .min_h(0)
+              .child(
+                v_flex()
+                  .w(215)
+                  .h_full()
+                  .flex_none()
+                  .bg(t.chrome)
+                  .border_r(1)
+                  .border_color(t.border)
+                  .p(6)
+                  .gap(2)
+                  .overflow_y_scrollbar()
+                  .children(
+                    this.commitFiles.map((f) => {
+                      const sel = this.selectedCommitFile === f.path;
+                      const badgeC = f.status === "A" ? t.ansi2 : f.status === "D" ? t.ansi1 : t.blocked;
+                      return h_flex()
+                        .id(`grf-${f.path}`)
+                        .h(26)
+                        .flex_none()
+                        .px(6)
+                        .gap(6)
+                        .items_center()
+                        .rounded(5)
+                        .cursor_pointer()
+                        .when(sel, (d) => d.bg(t.selected))
+                        .when(!sel, (d) => d.hover((s) => s.bg(t.hover)))
+                        .on_click((_e, cx) => {
+                          this.selectedCommitFile = f.path;
+                          cx.spawn(async (cx) => { await this.loadActiveDiff(cx); });
+                        })
+                        .child(div().w(12).flex_none().text_size(10.5).text_color(badgeC).child(f.status))
+                        .child(div().flex_1().min_w(0).truncate().text_size(11.8).tooltip(f.path).child(baseName(f.path)))
+                        .when(f.add > 0, (d) => d.child(div().text_size(10.5).text_color(t.ansi2).child(`+${f.add}`)))
+                        .when(f.del > 0, (d) => d.child(div().text_size(10.5).text_color(t.ansi1).child(`−${f.del}`)));
+                    }),
+                  ),
+              )
+              .child(
+                div()
+                  .flex_1()
+                  .h_full()
+                  .min_w(0)
+                  .relative()
+                  .font_family(monoFont)
+                  .text_size(codeSize)
+                  .child(
+                    v_flex()
+                      .id("gr-diff-canvas")
+                      .absolute()
+                      .inset_0()
+                      .overflow_y_scroll()
+                      .when(this.loadingDiff, (el) => el.child(div().p(16).text_color(t.dim).child("正在加载 Diff…")))
+                      .when(!this.loadingDiff && Boolean(this.diffMessage), (el) =>
+                        el.child(div().p(16).text_color(t.muted).child(this.diffMessage)),
+                      )
+                      .when(!this.loadingDiff && !this.diffMessage, (el) => el.children(this.renderDiffBody(t, codeSize, cx))),
+                  )
+                  .child(Scrollbar.vertical("gr-diff-canvas").absolute().inset_0()),
+              ),
+          ),
+      );
+  }
+
+  render(cx) {
+    const t = theme();
+    const font = settings();
+    const monoFont = font.font || font.font_family || "JetBrains Mono";
+    const codeSize = Math.max(12, (font.font_size ?? 14) - 1);
+
+    const req = shared("plus.diff.request");
+    if (req && req.at && req.at !== this.lastReqAt && (!req.spaceId || req.spaceId === this.spaceId)) {
+      this.lastReqAt = req.at;
+      if (req.scope === "commit" || req.scope === "branch") this.tab = "graph";
+      else if (req.scope) this.tab = "working";
+      if (req.file) this.workingSelection = { path: req.file, section: req.scope === "staged" ? "staged" : "unstaged" };
+      this.loadRepo(cx);
+    }
+
+    const discHunk = shared("plus.diff.discardHunk");
+    if (discHunk?.token && discHunk.token !== this.lastDiscardToken) {
+      this.lastDiscardToken = discHunk.token;
+      const hk = this.hunks.find((h) => h.index === discHunk.hunkIndex);
+      if (hk) this.applyHunkOp(hk, "discard", cx);
+    }
+
+    const discFile = shared("plus.diff.discardFile");
+    if (discFile?.token && discFile.token !== this.lastDiscardAllToken) {
+      this.lastDiscardAllToken = discFile.token;
+      this.executeDiscardFile(discFile, cx);
+    }
+
+    const totalChanges = new Set([...this.staged.map((f) => f.path), ...this.unstaged.map((f) => f.path)]).size;
+    const comments = this.allRepoComments();
+    const activeFile = this.activeFilePath();
+
+    const segBtn = (id, label, active, onClick) =>
+      h_flex()
+        .id(id)
+        .h(24)
+        .px(9)
+        .items_center()
+        .rounded(5)
+        .text_size(11.5)
+        .font_medium()
+        .cursor_pointer()
+        .bg(active ? t.selected : t.surface)
+        .text_color(active ? t.foreground : t.muted)
+        .hover((s) => s.text_color(t.foreground))
+        .on_click(onClick)
+        .child(label);
+
+    const pill = (id, label, active, onClick, iconName = null, tip = null) =>
+      h_flex()
+        .id(id)
+        .h(26)
+        .px(8)
+        .gap(5)
+        .flex_none()
+        .items_center()
+        .rounded(6)
+        .border_1()
+        .border_color(active ? t.accent : t.border)
+        .bg(active ? withAlpha(t.accent, "22") : t.raised)
+        .text_size(11.5)
+        .text_color(active ? t.foreground : t.muted)
+        .cursor_pointer()
+        .when(Boolean(tip), (el) => el.tooltip(tip))
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_click(onClick)
+        .when(Boolean(iconName), (el) => el.child(svg(`mods/plus-diff/assets/${iconName}.svg`).size(12.5)))
+        .when(Boolean(label), (el) => el.child(label));
+
+    return v_flex()
+      .id("plus-diff")
+      .track_focus(this.handle)
+      .size_full()
+      .min_h(0)
+      .bg(t.background)
+      .text_color(t.foreground)
+      .text_size(13)
+      .on_size_change((sz, cx) => {
+        const w = sz.width / (font.zoom || 1);
+        if (Math.abs(w - this.panelWidth) > 16) {
+          this.panelWidth = w;
+          cx.notify();
+        }
+      })
+      .child(
+        // Clean single-row IDE Git Header
+        h_flex()
+          .h(38)
+          .flex_none()
+          .px(12)
+          .gap(10)
+          .items_center()
+          .bg(t.chrome)
+          .border_b(1)
+          .border_color(t.border)
+          .child(
+            h_flex()
+              .p(2)
+              .gap(2)
+              .rounded(7)
+              .border_1()
+              .border_color(t.border)
+              .bg(t.surface)
+              .child(
+                segBtn("git-tab-ws", `工作区变更${totalChanges ? ` (${totalChanges})` : ""}`, this.tab === "working", (_e, cx) => {
+                  if (this.tab === "working") return;
+                  this.tab = "working";
+                  cx.spawn(async (cx) => { await this.loadActiveDiff(cx); });
+                }),
+              )
+              .child(
+                segBtn("git-tab-gr", "提交树 Git Graph", this.tab === "graph", (_e, cx) => {
+                  if (this.tab === "graph") return;
+                  this.tab = "graph";
+                  cx.spawn(async (cx) => { await this.loadActiveDiff(cx); });
+                }),
+              ),
+          )
+          .when(Boolean(this.branch), (el) =>
+            el.child(
+              h_flex()
+                .gap(5)
+                .items_center()
+                .px(7)
+                .py(2)
+                .rounded(5)
+                .bg(t.surface)
+                .text_size(11.5)
+                .text_color(t.muted)
+                .child(svg("mods/plus-diff/assets/git-branch.svg").size(12).text_color(t.accent))
+                .child(this.branch)
+                .when(this.ahead > 0, (x) => x.child(div().text_color(t.ansi2).child(`↑${this.ahead}`)))
+                .when(this.behind > 0, (x) => x.child(div().text_color(t.ansi1).child(`↓${this.behind}`))),
+            ),
+          )
+          .child(div().flex_1())
+          .child(
+            h_flex()
+              .p(2)
+              .gap(2)
+              .rounded(7)
+              .border_1()
+              .border_color(t.border)
+              .bg(t.surface)
+              .child(segBtn("git-m-sbs", "双栏", this.viewMode === "split", (_e, cx) => { this.viewMode = "split"; cx.notify(); }))
+              .child(segBtn("git-m-uni", "内联", this.viewMode === "unified", (_e, cx) => { this.viewMode = "unified"; cx.notify(); })),
+          )
+          .child(
+            pill("git-ctx", "全上下文", this.fullContext, (_e, cx) => {
+              this.fullContext = !this.fullContext;
+              cx.spawn(async (cx) => { await this.loadActiveDiff(cx); });
+            }),
+          )
+          .child(
+            pill(
+              "git-rev",
+              comments.length ? `Agent Review (${comments.length})` : "Agent Review",
+              comments.length > 0,
+              () => this.sendReviewToAgent(),
+              "sparkles",
+            ),
+          )
+          .child(pill("git-ref", "", false, (_e, cx) => this.loadRepo(cx), "refresh", "刷新 Git 状态与提交树")),
+      )
+      .when(Boolean(this.error), (el) => el.child(div().p(20).text_color(t.ansi1).child(this.error)))
+      .when(!this.error && this.tab === "graph", (el) => el.child(this.renderGraphView(t, monoFont, codeSize, cx)))
+      .when(!this.error && this.tab === "working", (el) =>
+        el.child(
+          h_flex()
+            .flex_1()
+            .min_h(0)
+            .child(this.renderWorkingSidebar(t, cx))
+            .child(
+              v_flex()
+                .flex_1()
+                .h_full()
+                .min_w(0)
+                .child(
+                  h_flex()
+                    .h(32)
+                    .flex_none()
+                    .px(12)
+                    .gap(8)
+                    .items_center()
+                    .bg(t.surface)
+                    .border_b(1)
+                    .border_color(t.border)
+                    .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().child(activeFile || "未选择文件"))
+                    .when(Boolean(this.workingSelection), (x) =>
+                      x.child(
+                        div()
+                          .id("ws-toggle-stg")
+                          .px(7)
+                          .py(2)
+                          .rounded(5)
+                          .border_1()
+                          .border_color(t.border)
+                          .bg(t.raised)
+                          .text_size(11)
+                          .text_color(t.foreground)
+                          .cursor_pointer()
+                          .on_click(() =>
+                            this.runWorkingGitOp(
+                              this.workingSelection.section === "staged"
+                                ? ["reset", "HEAD", "--", this.workingSelection.path]
+                                : ["add", "--", this.workingSelection.path],
+                              cx,
+                            ),
+                          )
+                          .child(this.workingSelection.section === "staged" ? "− Unstage" : "+ Stage"),
+                      ),
+                    )
+                    .when(Boolean(activeFile) && Boolean(this.root), (x) =>
+                      x.child(
+                        div()
+                          .id("ws-edit-file")
+                          .px(7)
+                          .py(2)
+                          .rounded(5)
+                          .border_1()
+                          .border_color(t.border)
+                          .bg(t.raised)
+                          .text_size(11)
+                          .text_color(t.muted)
+                          .cursor_pointer()
+                          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                          .on_click(() => openViewerTabOrPane({ root: this.root, file: activeFile, on: this.on }))
+                          .child("编辑"),
+                      ),
+                    )
+                    .when(this.staged.length + this.unstaged.length > 1, (x) =>
+                      x
+                        .child(
+                          div()
+                            .id("ws-prev-f")
+                            .px(6)
+                            .py(2)
+                            .rounded(4)
+                            .text_size(11)
+                            .text_color(t.muted)
+                            .cursor_pointer()
+                            .hover((s) => s.bg(t.hover))
+                            .on_click((_e, cx) => this.stepActiveFile(-1, cx))
+                            .child("◀"),
+                        )
+                        .child(
+                          div()
+                            .id("ws-next-f")
+                            .px(6)
+                            .py(2)
+                            .rounded(4)
+                            .text_size(11)
+                            .text_color(t.muted)
+                            .cursor_pointer()
+                            .hover((s) => s.bg(t.hover))
+                            .on_click((_e, cx) => this.stepActiveFile(1, cx))
+                            .child("▶"),
+                        ),
+                    ),
+                )
+                .child(
+                  div()
+                    .flex_1()
+                    .min_h(0)
+                    .relative()
+                    .font_family(monoFont)
+                    .text_size(codeSize)
+                    .child(
+                      v_flex()
+                        .id("ws-diff-canvas")
+                        .absolute()
+                        .inset_0()
+                        .overflow_y_scroll()
+                        .when(this.loadingDiff, (x) => x.child(div().p(20).text_color(t.dim).child("正在加载 Diff…")))
+                        .when(!this.loadingDiff && Boolean(this.diffMessage), (x) =>
+                          x.child(div().p(20).text_color(t.muted).child(this.diffMessage)),
+                        )
+                        .when(!this.loadingDiff && !this.diffMessage, (x) => x.children(this.renderDiffBody(t, codeSize, cx))),
+                    )
+                    .child(Scrollbar.vertical("ws-diff-canvas").absolute().inset_0()),
+                ),
+            ),
+        ),
+      );
+  }
+}

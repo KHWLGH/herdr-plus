@@ -1,0 +1,4 @@
+backups/
+*.tmp
+.DS_Store
+herdr-shot*.png
