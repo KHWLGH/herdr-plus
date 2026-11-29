@@ -1,0 +1,13 @@
+{
+  "place": "none",
+  "title": "添加远程主机",
+  "overlay": { "kind": "dialog", "width": 560 },
+  "palette": [
+    {
+      "title": "添加远程 SSH 主机…",
+      "command": "mod.open",
+      "args": { "name": "plus-machine-add" },
+      "words": "machine add ssh remote server 添加远程主机"
+    }
+  ]
+}

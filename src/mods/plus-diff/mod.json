@@ -4,10 +4,10 @@
   "focusable": true,
   "palette": [
     {
-      "title": "打开 Git 视图 (变更与提交树)",
+      "title": "打开 Git 视图（工作区变更与提交树）",
       "command": "tab.new",
       "args": { "name": "Git", "mod": "plus-diff" },
-      "words": "git diff graph commit tree review stage side-by-side"
+      "words": "git diff graph commit tree review stage 提交树 变更 差异"
     }
   ]
 }

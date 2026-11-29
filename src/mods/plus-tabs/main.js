@@ -1,13 +1,13 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
 import { spaces, panes, run, openOverlay, theme, window, shared, setShared, layout, settings } from "herdr";
-import { confirmIfNeeded, findLayoutNode, isTabBusy, openDiffTab } from "./shared/utils.js";
+import { confirmIfNeeded, findLayoutNode, isTabBusy, openDiffTab, withAlpha } from "./shared/utils.js";
 
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
 
 function label(tab, lead) {
   const prog = lead?.program?.name;
-  const base = tab.named ? tab.name : prog ?? "Terminal";
+  const base = tab.named ? tab.name : prog ?? "终端";
   if (!lead?.program?.agent) return base;
   const live = clean(lead.title);
   const path = /^[~/]|^[A-Za-z]:\\/.test((lead.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
@@ -169,7 +169,7 @@ export default class PlusTabs extends View {
               .text_color(t.accent),
           ),
         )
-        .child(div().max_w(isPinned ? 120 : 170).truncate().child(c.zoomed ? `${name} Z` : name))
+        .child(div().max_w(isPinned ? 120 : 170).truncate().child(c.zoomed ? `${name} [放大]` : name))
         .when(c.status === "working", (el) =>
           el.child(svg("mods/plus-tabs/assets/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)),
         )
@@ -245,7 +245,7 @@ export default class PlusTabs extends View {
             div()
               .px(5)
               .rounded(8)
-              .bg(t.accent + "28")
+              .bg(withAlpha(t.accent, "28"))
               .text_size(10)
               .font_semibold()
               .text_color(t.accent)
@@ -348,7 +348,7 @@ export default class PlusTabs extends View {
               div()
                 .px(5)
                 .rounded(8)
-                .bg(t.accent + "28")
+                .bg(withAlpha(t.accent, "28"))
                 .text_size(10)
                 .font_semibold()
                 .text_color(t.accent)
@@ -356,13 +356,13 @@ export default class PlusTabs extends View {
             ),
           ),
       )
-      .when(enabled.includes("files"), (el) => el.child(panelButton("files", "Files", "file")))
-      .when(enabled.includes("changes"), (el) => el.child(panelButton("changes", "Changes", "changes", changeCount)))
+      .when(enabled.includes("files"), (el) => el.child(panelButton("files", "文件", "file")))
+      .when(enabled.includes("changes"), (el) => el.child(panelButton("changes", "变更", "changes", changeCount)))
       .when(w?.buttons, (el) =>
         el
-          .child(button("minimize", w.platform === "windows" ? svg("mods/plus-tabs/assets/win-min.svg").size(16) : "−", () => run("window.minimize")))
-          .child(button("maximize", w.platform === "windows" ? svg(`mods/plus-tabs/assets/${w.maximized ? "win-restore" : "win-max"}.svg`).size(16) : "□", () => run("window.maximize")))
-          .child(button("close-window", w.platform === "windows" ? svg("mods/plus-tabs/assets/win-close.svg").size(16) : svg("mods/plus-tabs/assets/close.svg").size(13), () => run("window.close"))),
+          .child(button("minimize", w.platform === "windows" ? svg("mods/plus-tabs/assets/win-min.svg").size(16) : "−", () => run("window.minimize"), "最小化"))
+          .child(button("maximize", w.platform === "windows" ? svg(`mods/plus-tabs/assets/${w.maximized ? "win-restore" : "win-max"}.svg`).size(16) : "□", () => run("window.maximize"), w.maximized ? "向下还原" : "最大化"))
+          .child(button("close-window", w.platform === "windows" ? svg("mods/plus-tabs/assets/win-close.svg").size(16) : svg("mods/plus-tabs/assets/close.svg").size(13), () => run("window.close"), "关闭窗口")),
       );
   }
 }

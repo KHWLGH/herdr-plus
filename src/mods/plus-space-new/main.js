@@ -26,6 +26,7 @@ import {
   shortPath,
   toNativePath,
   toSlash,
+  withAlpha,
 } from "./shared/utils.js";
 
 function defaultScanRoots() {
@@ -224,7 +225,7 @@ export default class PlusSpaceNew extends View {
     cx.spawn(async (cx) => {
       try {
         const chosen = await pickFolder({
-          prompt: props()?.mode === "rebind" ? "绑定该目录到 Space" : "打开目录作为 Space",
+          prompt: props()?.mode === "rebind" ? "绑定该目录到工作区" : "选择文件夹作为工作区",
         });
         if (chosen) {
           this.activateItem({ name: baseName(chosen), path: chosen, openSpace: null }, true);
@@ -271,7 +272,7 @@ export default class PlusSpaceNew extends View {
     if (this.at >= list.length) this.at = Math.max(0, list.length - 1);
     const targetSpace = isRebind ? spaces().find((s) => s.id === p.spaceId) : null;
     const launchChoices = [
-      { key: "terminal", name: "Terminal", icon: "mods/plus-space-new/assets/terminal.svg", tint: true },
+      { key: "terminal", name: "终端", icon: "mods/plus-space-new/assets/terminal.svg", tint: true },
       ...this.agents.slice(0, 5),
     ];
     const selectedAgent = this.agents.find((a) => a.key === this.launchKey);
@@ -318,7 +319,7 @@ export default class PlusSpaceNew extends View {
               .flex_1()
               .text_size(15.5)
               .font_semibold()
-              .child(isRebind ? `修改工作区绑定目录 · ${targetSpace?.name ?? ""}` : "打开或新建项目工作区 (Space)"),
+              .child(isRebind ? `修改工作区绑定目录 · ${targetSpace?.name ?? ""}` : "打开或新建项目工作区"),
           )
           .child(
             div()
@@ -471,7 +472,7 @@ export default class PlusSpaceNew extends View {
                         .px(6)
                         .py(2)
                         .rounded(5)
-                        .bg(t.ansi2 + "22")
+                        .bg(withAlpha(t.ansi2, "22"))
                         .text_size(10.5)
                         .text_color(t.ansi2)
                         .child("已打开 · 跳转"),
@@ -520,7 +521,7 @@ export default class PlusSpaceNew extends View {
                         .rounded(6)
                         .border_1()
                         .border_color(active ? t.accent : t.border)
-                        .bg(active ? t.accent + "22" : t.raised)
+                        .bg(active ? withAlpha(t.accent, "22") : t.raised)
                         .text_size(11.5)
                         .text_color(active ? t.foreground : t.muted)
                         .cursor_pointer()

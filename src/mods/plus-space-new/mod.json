@@ -1,13 +1,13 @@
 {
   "place": "none",
-  "title": "Open / New Space",
+  "title": "打开 / 新建工作区",
   "overlay": { "kind": "dialog", "width": 620, "height": 540 },
   "palette": [
     {
-      "title": "打开 / 新建项目工作区 (Open Project Space)…",
+      "title": "打开 / 新建项目工作区…",
       "command": "mod.open",
       "args": { "name": "plus-space-new" },
-      "words": "space folder project browse open new"
+      "words": "space folder project browse open new 工作区 文件夹 项目"
     }
   ]
 }

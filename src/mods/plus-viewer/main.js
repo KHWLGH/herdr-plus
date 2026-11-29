@@ -20,10 +20,10 @@ import {
   baseName,
   dirName,
   joinPath,
-  openInVSCode,
   sendToActiveAgent,
   shortPath,
   toSlash,
+  withAlpha,
 } from "./shared/utils.js";
 import { parseMarkdownBlocks, resolveRelativeLink, stageImageToAppCache } from "./shared/md-engine.js";
 import { tokenizeCodeSyntax } from "./shared/diff-engine.js";
@@ -47,11 +47,11 @@ const MD_EXTS = new Set(["md", "mdx", "markdown"]);
 const IMG_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "svg", "bmp", "ico"]);
 
 const ALERT_STYLES = {
-  NOTE: { label: "Note", colorKey: "ansi4" },
-  TIP: { label: "Tip", colorKey: "ansi2" },
-  IMPORTANT: { label: "Important", colorKey: "ansi5" },
-  WARNING: { label: "Warning", colorKey: "blocked" },
-  CAUTION: { label: "Caution", colorKey: "ansi1" },
+  NOTE: { label: "说明", colorKey: "ansi4" },
+  TIP: { label: "提示", colorKey: "ansi2" },
+  IMPORTANT: { label: "重要", colorKey: "ansi5" },
+  WARNING: { label: "警告", colorKey: "blocked" },
+  CAUTION: { label: "注意", colorKey: "ansi1" },
 };
 
 function fileExt(path) {
@@ -432,7 +432,7 @@ export default class PlusViewer extends View {
           .border_l_4()
           .border_color(accent)
           .rounded_r(8)
-          .bg(accent + "14")
+          .bg(withAlpha(accent, "14"))
           .child(div().text_size(12).font_semibold().text_color(accent).child(style.label))
           .child(
             TextView.markdown(`md-al-tv-${idx}-${this.docRev}`, b.body)
@@ -480,7 +480,7 @@ export default class PlusViewer extends View {
                   .text_size(11)
                   .text_color(t.dim)
                   .font_family(fontFamily)
-                  .child(b.lang || "code"),
+                  .child(b.lang || "代码"),
               )
               .child(
                 h_flex()
@@ -503,7 +503,7 @@ export default class PlusViewer extends View {
                     cx.notify();
                   })
                   .child(svg(`mods/plus-viewer/assets/${copied ? "check" : "copy"}.svg`).size(11))
-                  .child(copied ? "Copied" : "Copy"),
+                  .child(copied ? "已复制" : "复制"),
               ),
           )
           .child(
@@ -643,8 +643,8 @@ export default class PlusViewer extends View {
             .items_center()
             .rounded(8)
             .border_1()
-            .border_color(t.ansi1 + "55")
-            .bg(t.ansi1 + "12")
+            .border_color(withAlpha(t.ansi1, "55"))
+            .bg(withAlpha(t.ansi1, "12"))
             .text_size(12)
             .text_color(t.ansi1)
             .child(`图片加载失败 (${b.src}): ${st.error}`);
@@ -703,7 +703,7 @@ export default class PlusViewer extends View {
 
   renderStandaloneImage(t) {
     const st = this.standaloneImg;
-    if (!st) return div().p(16).text_color(t.dim).child(this.error || "Loading image…");
+    if (!st) return div().p(16).text_color(t.dim).child(this.error || "正在加载图片…");
     const availW = Math.max(200, this.docWidth - 60);
     const scale =
       this.imgZoom === "fit"
@@ -730,7 +730,7 @@ export default class PlusViewer extends View {
           .child(div().flex_1())
           .children(
             [
-              ["fit", "Fit"],
+              ["fit", "适应窗口"],
               [0.5, "50%"],
               [1, "100%"],
               [1.5, "150%"],
@@ -755,9 +755,9 @@ export default class PlusViewer extends View {
           .child(div().w(1).h(14).bg(t.border))
           .children(
             [
-              ["surface", "Theme"],
-              ["dark", "Dark"],
-              ["light", "Light"],
+              ["surface", "跟随主题"],
+              ["dark", "深色底"],
+              ["light", "浅色底"],
             ].map(([val, lbl]) =>
               div()
                 .id(`ibg-${val}`)
@@ -825,7 +825,7 @@ export default class PlusViewer extends View {
         .rounded(6)
         .border_1()
         .border_color(active ? t.accent : t.border)
-        .bg(active ? t.accent + "22" : t.raised)
+        .bg(active ? withAlpha(t.accent, "22") : t.raised)
         .text_size(11.5)
         .text_color(active ? t.foreground : t.muted)
         .cursor_pointer()
@@ -879,7 +879,7 @@ export default class PlusViewer extends View {
               .truncate()
               .font_medium()
               .tooltip(this.absPath())
-              .child(this.file ? shortPath(this.relPath()) : "Viewer"),
+              .child(this.file ? shortPath(this.relPath()) : "文档预览"),
           )
           .when(this.dirty, (el) =>
             el.child(
@@ -887,7 +887,7 @@ export default class PlusViewer extends View {
                 .px(6)
                 .py(1)
                 .rounded(4)
-                .bg(t.blocked + "28")
+                .bg(withAlpha(t.blocked, "28"))
                 .text_size(11)
                 .text_color(t.blocked)
                 .child("● 未保存"),
@@ -918,9 +918,6 @@ export default class PlusViewer extends View {
             el.child(
               pillBtn("vw-send", "send", "发给 Agent", false, () => this.sendRefToAgent(), "将当前文件路径/选中行号发送给当前 Agent"),
             ),
-          )
-          .when(Boolean(this.file) && !this.on, (el) =>
-            el.child(pillBtn("vw-vsc", "code", "VS Code", false, () => openInVSCode(this.absPath(), this.on))),
           ),
       )
       .when(this.loading, (el) => el.child(div().p(20).text_color(t.dim).child("正在加载文件…")))
@@ -985,7 +982,7 @@ export default class PlusViewer extends View {
                       .p(12)
                       .gap(4)
                       .overflow_y_scrollbar()
-                      .child(div().pb(6).text_size(11).font_semibold().text_color(t.dim).child("文档目录 (Outline)"))
+                      .child(div().pb(6).text_size(11).font_semibold().text_color(t.dim).child("文档大纲"))
                       .children(
                         this.parsedMd.headings
                           .filter((h) => h.level <= 3)

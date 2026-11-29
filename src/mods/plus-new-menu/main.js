@@ -105,12 +105,12 @@ export default class PlusNewMenu extends View {
         this.row(
           "terminal",
           svg("icons/shell.svg").size(14),
-          "Terminal",
+          "新建终端",
           () => run("tab.new", { space: space?.id, ...(folder ? { folder } : {}) }),
           shortcut("tab.new"),
         ),
       )
-      .child(div().px(9).pt(7).pb(4).text_size(11).text_color(t.dim).child("启动 Agent (按键 1-9 秒开)"))
+      .child(div().px(9).pt(7).pb(4).text_size(11).text_color(t.dim).child("启动 Agent (按 1-9 快速启动)"))
       .child(
         v_flex()
           .flex_1()
@@ -123,13 +123,13 @@ export default class PlusNewMenu extends View {
                 a.tint ? svg(a.icon).size(14).text_color(t.foreground) : image(a.icon).size(14),
                 a.name,
                 () => run("tab.new", { name: a.name, space: space?.id, ...(folder ? { folder } : {}), argv: a.run }),
-                a.installed ? (i < 9 ? String(i + 1) : "") : "not installed",
+                a.installed ? (i < 9 ? String(i + 1) : "") : "未安装",
                 a.installed,
               ),
             ),
           )
           .when(this.failed || this.agents.length === 0, (el) =>
-            el.child(div().px(9).py(6).text_color(t.dim).child(this.failed ? "Could not check installed agents" : "Checking installed agents…")),
+            el.child(div().px(9).py(6).text_color(t.dim).child(this.failed ? "无法检测已安装的 Agent" : "正在检测已安装的 Agent…")),
           ),
       )
       .child(div().h(1).mx(4).my(5).bg(t.border))
@@ -137,7 +137,7 @@ export default class PlusNewMenu extends View {
         this.row("diff-view", svg("mods/plus-new-menu/assets/git-branch.svg").size(14), "Git 视图 (变更与提交树)", () => openDiffTab(space?.id), "Ctrl+Shift+G"),
       )
       .child(
-        this.row("space", svg("mods/plus-new-menu/assets/folder-plus.svg").size(14), "打开 / 新建工作区 (Space)…", () =>
+        this.row("space", svg("mods/plus-new-menu/assets/folder-plus.svg").size(14), "打开 / 新建工作区…", () =>
           openOverlay({ mod: "plus-space-new", kind: "dialog", width: 620, height: 540 }),
         shortcut("space.new"),
         ),
@@ -146,8 +146,8 @@ export default class PlusNewMenu extends View {
         this.row(
           "worktree",
           svg("mods/plus-new-menu/assets/branch.svg").size(14),
-          "New worktree…",
-          () => openOverlay({ mod: "worktree", kind: "dialog", width: 460, height: 280, props: { space: space?.id, folder, action: "new" } }),
+          "新建 Git 工作树…",
+          () => openOverlay({ mod: "plus-worktree", kind: "dialog", width: 460, height: 280, props: { space: space?.id, folder, action: "new" } }),
           "",
           Boolean(space),
         ),
@@ -156,8 +156,8 @@ export default class PlusNewMenu extends View {
         this.row(
           "worktree-open",
           svg("mods/plus-new-menu/assets/branch.svg").size(14),
-          "Open worktree…",
-          () => openOverlay({ mod: "worktree", kind: "dialog", width: 560, height: 480, props: { space: space?.id, folder, action: "open" } }),
+          "打开 Git 工作树…",
+          () => openOverlay({ mod: "plus-worktree", kind: "dialog", width: 560, height: 480, props: { space: space?.id, folder, action: "open" } }),
           "",
           Boolean(space),
         ),

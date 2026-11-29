@@ -1,7 +1,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, checking } from "herdr";
-import { findLayoutNode } from "./shared/utils.js";
+import { findLayoutNode, withAlpha } from "./shared/utils.js";
 
 const narrow = () => (findLayoutNode(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
 
@@ -43,19 +43,19 @@ const kidStatus = (k, listed) => {
   return s === "error" ? "blocked" : s === "done" ? "idle" : s;
 };
 const SORTS = [
-  { id: "priority", label: "Priority", icon: "clock" },
-  { id: "grouped", label: "Grouped by space", icon: "layers" },
+  { id: "priority", label: "按状态优先级", icon: "clock" },
+  { id: "grouped", label: "按工作区分组", icon: "layers" },
 ];
 const sortOf = () => SORTS.find((s) => s.id === shared("agents.sort")) ?? SORTS[0];
-const SECTION = { 4: "Needs you", 3: "Done", 2: "Working", 1: "Idle" };
+const SECTION = { 4: "待确认", 3: "已完成", 2: "运行中", 1: "空闲" };
 const SECTION_STATUS = { 4: "blocked", 3: "done", 2: "working" };
 
 function duration(ms) {
   const m = Math.floor(ms / 60000);
-  if (m < 1) return "<1m";
-  if (m < 60) return `${m}m`;
+  if (m < 1) return "<1分";
+  if (m < 60) return `${m}分`;
   const h = Math.floor(m / 60);
-  return h < 24 ? `${h}h` : `${Math.floor(h / 24)}d`;
+  return h < 24 ? `${h}小时` : `${Math.floor(h / 24)}天`;
 }
 
 function icon(p, size, color) {
@@ -123,7 +123,7 @@ export default class PlusAgents extends View {
       .p(5)
       .bg(t.popover)
       .text_size(12.8)
-      .child(div().px(8).pt(4).pb(6).text_size(11).text_color(t.dim).child("Sort agents"))
+      .child(div().px(8).pt(4).pb(6).text_size(11).text_color(t.dim).child("智能体排序"))
       .children(
         SORTS.map((s) =>
           h_flex()
@@ -199,13 +199,13 @@ export default class PlusAgents extends View {
     const color = t[a.status] ?? t.dim;
     if (a.status === "working") return svg("mods/plus-agents/assets/spinner.svg").size(12).mx(1).flex_none().text_color(t.working).spin(900);
     if (a.status === "blocked" && compact) {
-      return div().size(14).flex_none().rounded(4).bg(t.blocked + "26").text_size(10.5).font_bold().text_color(t.blocked).flex().items_center().justify_center().child("!");
+      return div().size(14).flex_none().rounded(4).bg(withAlpha(t.blocked, "26")).text_size(10.5).font_bold().text_color(t.blocked).flex().items_center().justify_center().child("!");
     }
     if (a.status === "blocked") {
-      return div().flex_none().px(6).h(18).rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).flex().items_center().child("Needs you");
+      return div().flex_none().px(6).h(18).rounded(5).bg(withAlpha(t.blocked, "26")).text_size(10.5).font_semibold().text_color(t.blocked).flex().items_center().child("待确认");
     }
     if (a.status === "idle") return div().size(7).mx(3).flex_none().rounded(4).border(1.5).border_color(t.idle ?? t.dim);
-    return div().size(7).mx(3).flex_none().rounded(4).bg(a.status === "done" ? color : t.dim + "00");
+    return div().size(7).mx(3).flex_none().rounded(4).bg(a.status === "done" ? color : withAlpha(t.dim, "00"));
   }
 
   render() {
@@ -305,7 +305,7 @@ export default class PlusAgents extends View {
         .text_color(t.dim)
         .cursor_pointer()
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .tooltip(isPinned ? "Unpin" : "Pin to the top")
+        .tooltip(isPinned ? "取消置顶" : "置顶")
         .on_click((_e, cx) => {
           cx.stop_propagation();
           run("terminal.pin", { terminal: a.address, pinned: !isPinned });
@@ -369,7 +369,7 @@ export default class PlusAgents extends View {
       return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority))];
     };
 
-    const groups = pinned.length ? [{ id: "pinned", label: "Pinned", status: null, members: pinned }] : [];
+    const groups = pinned.length ? [{ id: "pinned", label: "已置顶", status: null, members: pinned }] : [];
     for (const a of rest) {
       const r = rankOf(a) || RANK.idle;
       const id = byPriority ? `sec-${r}` : `sp-${a.space}`;
@@ -422,7 +422,7 @@ export default class PlusAgents extends View {
             .flex_none()
             .items_center()
             .justify_between()
-            .child(div().text_size(11.5).font_medium().text_color(t.dim).child("Agents"))
+            .child(div().text_size(11.5).font_medium().text_color(t.dim).child("智能体"))
             .child(
               div()
                 .id("ag-sort")
@@ -431,13 +431,13 @@ export default class PlusAgents extends View {
                 .cursor_pointer()
                 .hover((s) => s.text_color(t.foreground))
                 .on_click(() => openOverlay({ mod: "plus-agents", kind: "popup", width: 200, height: 140, props: { sortMenu: true } }))
-                .tooltip(`Sort agents: ${sort.label}`)
+                .tooltip(`智能体排序：${sort.label}`)
                 .child(svg(`mods/plus-agents/assets/${sort.icon}.svg`).size(14)),
             ),
         ),
       )
       .when(list.length === 0 && !collapsed, (el) =>
-        el.child(div().px(14).py(6).text_size(12).text_color(t.dim).child("当前没有汇报状态的 Agent")),
+        el.child(div().px(14).py(6).text_size(12).text_color(t.dim).child("暂无运行中的智能体")),
       )
       .child(v_flex().id("ag-list").flex_1().min_h(0).px(collapsed ? 0 : 8).overflow_y_scrollbar().mode("always").children(rows))
       .when(collapsed, (el) =>

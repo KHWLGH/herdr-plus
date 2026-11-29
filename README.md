@@ -12,9 +12,9 @@
 | 模块 | 主要改进内容 | 快捷键 / 入口 |
 | :--- | :--- | :--- |
 | `plus-tabs` & `plus-new-menu` | 浏览器式紧跟 `+` 按钮（就在标签正后方弹出精简菜单）、支持标签 Pin 固定、关闭运行中标签防误触确认 | 点击标签后 `+` / 右键标签 |
-| `plus-spaces` & `plus-space-new` | 点击 `+` 弹出项目面板：调起原生文件夹选择器 + 自动扫描常用代码目录 + 一步启动 Agent，支持校准历史错位目录 | `Ctrl+Shift+N` / Spaces `+` |
-| `plus-files` & `plus-viewer` | 文件树模糊搜索 + 主区 Tab/Split 打开、GitHub 风格 Markdown 图文混排、图片缩放灯箱、代码可编辑与 `Ctrl+S` 保存 | 右侧 `Files` / 终端 `Ctrl+点击` |
-| `plus-changes` & `plus-diff` | 暂存区/工作区分栏、统一 Git 界面（工作区变更 + 多分支 Git Graph 提交树）、双栏/内联精准对齐 Diff、行内词级高亮、Hunk 操作与 Agent Review | `Ctrl+Shift+G` / 顶栏 `Git` |
+| `plus-spaces` & `plus-space-new` | 点击 `+` 弹出项目面板：调起原生文件夹选择器 + 自动扫描常用代码目录 + 一步启动 Agent，支持校准历史错位目录 | `Ctrl+Shift+N` / 工作区 `+` |
+| `plus-files` & `plus-viewer` | 文件树模糊搜索 + 主区 Tab/Split 打开、GitHub 风格 Markdown 图文混排、图片缩放灯箱、代码可编辑与 `Ctrl+S` 保存 | 右侧「文件」/ 终端 `Ctrl+点击` |
+| `plus-changes` & `plus-diff` | 暂存区/工作区分栏、统一 Git 界面（工作区变更 + 多分支 Git Graph 提交树）、双栏/内联精准对齐 Diff、行内词级高亮、Hunk 操作与 AI 审查 | `Ctrl+Shift+G` / 顶栏 `Git` |
 
 ## 常用同步与恢复命令
 
@@ -30,4 +30,4 @@ powershell -ExecutionPolicy Bypass -File scripts/sync.ps1 -Restore
 ```
 
 > [!NOTE]
-> 在工作区任意 Space 右键菜单中点击 **「一键校准全部 Space 目录」**，可以立刻将旧 Space 错位的绑定目录同步为各自终端当前的实际工作路径。
+> 在工作区任意项目右键菜单中点击 **「一键校准全部工作区目录」**，可以立刻将旧工作区错位的绑定目录同步为各自终端当前的实际工作路径。

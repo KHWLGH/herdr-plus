@@ -7,7 +7,6 @@ import {
   isWindows,
   joinPath,
   openInExplorer,
-  openInVSCode,
   openViewerTabOrPane,
   sendToActiveAgent,
   shortPath,
@@ -92,7 +91,7 @@ async function directory(path, on) {
       ],
       { on },
     );
-    if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
+    if (r.code !== 0) throw new Error(r.stderr || "无法读取该目录");
     const result = JSON.parse(r.stdout || "[]");
     return Array.isArray(result) ? result : [result];
   };
@@ -106,7 +105,7 @@ async function directory(path, on) {
     if (on && String(e).includes("cannot start sh: program not found")) return windowsDirectory();
     throw e;
   }
-  if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
+  if (r.code !== 0) throw new Error(r.stderr || "无法读取该目录");
   const fields = r.stdout.split("\0");
   const out = [];
   for (let i = 0; i + 1 < fields.length; i += 2) out.push({ name: fields[i + 1], dir: fields[i] === "d" });
@@ -448,10 +447,7 @@ export default class PlusFiles extends View {
       .when(hovered && !dir, (el) =>
         el
           .child(quick(`f-sp-${relPath}`, "split-right", "在右侧分屏打开", () => this.openFile(relPath, { splitOverride: true })))
-          .child(quick(`f-ag-${relPath}`, "send", "将 @路径 发送给 Agent", () => sendToActiveAgent(`@${relPath} `, this.spaceId)))
-          .when(!this.on, (x) =>
-            x.child(quick(`f-vsc-${relPath}`, "code", "在 VS Code 中打开", () => openInVSCode(absPath, this.on))),
-          ),
+          .child(quick(`f-ag-${relPath}`, "send", "将 @路径 发送给 Agent", () => sendToActiveAgent(`@${relPath} `, this.spaceId))),
       )
       .when(Boolean(mark), (el) =>
         el.child(
@@ -538,7 +534,7 @@ export default class PlusFiles extends View {
           .items_center()
           .border_b(1)
           .border_color(t.border)
-          .child(div().font_semibold().child("Files"))
+          .child(div().font_semibold().child("文件"))
           .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).tooltip(this.root || "").child(shortPath(this.root || "")))
           .child(
             div()
@@ -552,13 +548,13 @@ export default class PlusFiles extends View {
               .text_size(10.5)
               .text_color(t.muted)
               .cursor_pointer()
-              .tooltip("点击切换文件打开方式（新标签 Tab / 右侧分屏 Split）")
+              .tooltip("点击切换文件打开方式（新标签 / 右侧分屏）")
               .hover((s) => s.bg(t.hover).text_color(t.foreground))
               .on_click((_e, cx) => {
                 this.openMode = this.openMode === "tab" ? "split" : "tab";
                 cx.notify();
               })
-              .child(this.openMode === "tab" ? "Tab" : "Split"),
+              .child(this.openMode === "tab" ? "新标签" : "分屏"),
           )
           .child(
             toolBtn("files-collapse", "collapse-all", "全部折叠", (_e, cx) => {
@@ -636,11 +632,11 @@ export default class PlusFiles extends View {
                 .p(8)
                 .text_size(12)
                 .text_color(t.dim)
-                .child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder")),
+                .child(this.error || (this.loading ? "正在加载文件…" : this.root ? "目录为空" : "未绑定目录")),
             ),
           )
           .when(this.limited && !searching, (el) =>
-            el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")),
+            el.child(div().p(8).text_size(11).text_color(t.dim).child("文件列表已限制为单目录最多 500 项、总计 5,000 项")),
           ),
       );
   }

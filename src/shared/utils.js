@@ -201,25 +201,6 @@ export async function openInExplorer(folder, on = null) {
   }
 }
 
-export async function openInVSCode(targetPath, on = null, line = null) {
-  if (!targetPath) return;
-  if (on) {
-    notify({ title: "远程目录", body: `可通过 SSH Remote 打开: ${targetPath}`, level: "info" });
-    return;
-  }
-  const target = isWindows() ? toNativePath(targetPath) : targetPath;
-  const loc = line ? `${target}:${line}` : target;
-  const args = line ? ["-g", loc] : [target];
-  try {
-    const r = isWindows()
-      ? await exec("cmd", ["/c", "code", ...args])
-      : await exec("code", args);
-    if (r.code !== 0) throw new Error(r.stderr || r.stdout || `exit ${r.code}`);
-  } catch (e) {
-    notify({ title: "未能打开 VS Code", body: String(e.message ?? e), level: "warning" });
-  }
-}
-
 export async function openInAntigravity(targetPath, on = null) {
   if (!targetPath) return;
   if (on) {

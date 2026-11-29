@@ -1,7 +1,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { theme, run, props, window, shared, setShared, updates, layout, openOverlay } from "herdr";
-import { findLayoutNode } from "./shared/utils.js";
+import { findLayoutNode, withAlpha } from "./shared/utils.js";
 
 const narrow = () => (findLayoutNode(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
 
@@ -65,12 +65,12 @@ export default class PlusChrome extends View {
         .text_size(13)
         .when(collapsed, (el) => el.px(0).items_center())
         .child(
-          row("settings", "settings", "Settings", false, () => run("app.settings")).when(
+          row("settings", "settings", "设置", false, () => run("app.settings")).when(
             Boolean(updates().app.ready),
             (el) => el.child(collapsed ? ready.absolute().top(5).right(6) : ready),
           ),
         )
-        .child(row("machine", "plus", "Add machine", true, () => run("mod.open", { name: "machine-add" })));
+        .child(row("machine", "plus", "添加远程主机", true, () => run("mod.open", { name: "plus-machine-add" })));
     }
     const w = window();
     return h_flex()
@@ -95,7 +95,7 @@ export default class PlusChrome extends View {
                 .px(5)
                 .py(1)
                 .rounded(4)
-                .bg(t.accent + "22")
+                .bg(withAlpha(t.accent, "22"))
                 .text_size(10)
                 .font_semibold()
                 .text_color(t.accent)
@@ -118,7 +118,7 @@ export default class PlusChrome extends View {
           this.button(
             "search",
             svg("mods/plus-chrome/assets/search.svg").size(15),
-            () => run("mod.open", { name: "picker" }),
+            () => run("mod.open", { name: "plus-picker" }),
             "快速跳转 (Ctrl+Shift+K)",
           ),
         ),

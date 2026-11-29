@@ -16,7 +16,7 @@ export default class PlusStatus extends View {
     const b = keys().find((k) => k.section === "global" && k.action === "app.palette");
     const parts = b && b.keys.endsWith("--") ? [...b.keys.slice(0, -2).split("-"), "-"] : b?.keys.split("-");
     const key = parts && parts.map((p) => mod[p.toLowerCase()] ?? p.toUpperCase()).join("");
-    return key ? `${key}  commands` : "commands";
+    return key ? `${key}  命令面板` : "命令面板";
   }
 
   render() {
@@ -57,7 +57,7 @@ export default class PlusStatus extends View {
       .border_color(t.border)
       .text_size(11.5)
       .text_color(t.muted)
-      .child(label(space?.machine ? "server" : "monitor", space?.machine ?? "This computer"))
+      .child(label(space?.machine ? "server" : "monitor", space?.machine ?? "本机"))
       .when(Boolean(space?.branch), (el) => el.child(label("branch", space.branch)))
       .when(Boolean(folder), (el) =>
         el.child(
@@ -74,14 +74,14 @@ export default class PlusStatus extends View {
           .gap(6)
           .items_center()
           .child(div().size(6).rounded(3).bg(needs > 0 ? t.blocked : t.dim))
-          .child(`${list.length} ${list.length === 1 ? "agent" : "agents"}`)
+          .child(`${list.length} 个智能体`)
           .when(needs > 0, (el) =>
-            el.child(div().text_color(t.blocked).child(`· ${needs} needs you`)),
+            el.child(div().text_color(t.blocked).child(`· ${needs} 待确认`)),
           ),
       )
       .child(div().flex_1())
       .child(
-        pill("st-open-space", "folder-plus", "Open Space", () =>
+        pill("st-open-space", "folder-plus", "打开工作区", () =>
           openOverlay({ mod: "plus-space-new", kind: "dialog", width: 620, height: 540 }),
         ),
       )

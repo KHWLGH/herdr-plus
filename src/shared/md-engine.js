@@ -164,21 +164,21 @@ export async function stageImageToAppCache(srcPathOrUrl, baseDir, on = null) {
         "-Command",
         `Invoke-WebRequest -UseBasicParsing -Uri '${urlEsc}' -OutFile '${dstWin}'`,
       ]);
-      if (r.code !== 0) throw new Error(r.stderr || "Download image failed");
+      if (r.code !== 0) throw new Error(r.stderr || "下载图片失败");
     } else {
       const r = await exec("curl", ["-fsSL", "-o", dstPath, resolved]);
-      if (r.code !== 0) throw new Error(r.stderr || "Download image failed");
+      if (r.code !== 0) throw new Error(r.stderr || "下载图片失败");
     }
     bytes = await fs.readFile(dstPath);
   } else if (on) {
     const r = await exec("base64", [resolved], { on });
-    if (r.code !== 0) throw new Error(r.stderr || "Cannot read remote image");
+    if (r.code !== 0) throw new Error(r.stderr || "无法读取远程图片");
     const cleanB64 = r.stdout.replace(/[^A-Za-z0-9+/=]/g, "");
     if (isWindows()) {
       const dstWin = toNativePath(dstPath).replace(/'/g, "''");
       const ps = `[IO.File]::WriteAllBytes('${dstWin}', [Convert]::FromBase64String('${cleanB64}'))`;
       const wr = await exec("powershell", ["-NoProfile", "-Command", ps]);
-      if (wr.code !== 0) throw new Error(wr.stderr || "Write remote image failed");
+      if (wr.code !== 0) throw new Error(wr.stderr || "写入缓存图片失败");
       bytes = await fs.readFile(dstPath);
     } else {
       bytes = base64ToBytes(cleanB64);
@@ -193,11 +193,11 @@ export async function stageImageToAppCache(srcPathOrUrl, baseDir, on = null) {
         "-Command",
         `Copy-Item -LiteralPath '${srcWin}' -Destination '${dstWin}' -Force`,
       ]);
-      if (r.code !== 0) throw new Error(r.stderr || "Copy image failed");
+      if (r.code !== 0) throw new Error(r.stderr || "复制图片失败");
       bytes = await fs.readFile(dstPath);
     } else {
       const r = await exec("cp", [resolved, dstPath]);
-      if (r.code !== 0) throw new Error(r.stderr || "Copy image failed");
+      if (r.code !== 0) throw new Error(r.stderr || "复制图片失败");
       bytes = await fs.readFile(dstPath);
     }
   }

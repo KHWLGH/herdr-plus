@@ -84,6 +84,10 @@ if (Test-Path $KeysPath) {
     $keysJson | Add-Member -MemberType NoteProperty -Name "global" -Value ([pscustomobject]@{})
   }
   $keysJson.global | Add-Member -MemberType NoteProperty -Name "ctrl-shift-n" -Value "mod.open:plus-space-new" -Force
+  $keysJson.global | Add-Member -MemberType NoteProperty -Name "ctrl-shift-k" -Value "mod.open:plus-picker" -Force
+  $keysJson.global | Add-Member -MemberType NoteProperty -Name "ctrl-?" -Value "mod.open:plus-help" -Force
+  $keysJson.global | Add-Member -MemberType NoteProperty -Name "ctrl-shift-/" -Value "mod.open:plus-help" -Force
+  $keysJson.global | Add-Member -MemberType NoteProperty -Name "ctrl-shift-?" -Value "mod.open:plus-help" -Force
   $gitTabBinding = [pscustomobject]@{
     command = "tab.new"
     args = [pscustomobject]@{
@@ -95,7 +99,7 @@ if (Test-Path $KeysPath) {
   $keysJson.global | Add-Member -MemberType NoteProperty -Name "ctrl-shift-g" -Value $gitTabBinding -Force
   $jsonOut = $keysJson | ConvertTo-Json -Depth 10
   [System.IO.File]::WriteAllText($KeysPath, $jsonOut, [System.Text.UTF8Encoding]::new($false))
-  Write-Host "Updated keys.json (ctrl-shift-n -> plus-space-new, ctrl-shift-d/g -> plus-diff Git)" -ForegroundColor Cyan
+  Write-Host "Updated keys.json (ctrl-shift-n/k, ctrl-?, ctrl-shift-d/g)" -ForegroundColor Cyan
 }
 
 # 5. Run herdr-app check on all deployed plus-* mods

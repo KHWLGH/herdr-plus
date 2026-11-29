@@ -2,7 +2,7 @@ import * as fs from "fs/promises";
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from "gpui-base";
 import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, shared, setShared, notify, checking } from "herdr";
-import { confirmIfNeeded, effectiveSpaceFolder, joinPath, openDiffTab, sendToActiveAgent } from "./shared/utils.js";
+import { confirmIfNeeded, effectiveSpaceFolder, joinPath, openDiffTab, sendToActiveAgent, withAlpha } from "./shared/utils.js";
 
 const scans = (globalThis[Symbol.for("herdr.plus.repoStatus.v1")] ??= new Map());
 
@@ -137,7 +137,7 @@ export default class PlusChanges extends View {
     this.typing = false;
     this.limited = false;
     this.handle = cx.focus_handle();
-    this.input = InputState.new({ placeholder: "Commit message…" });
+    this.input = InputState.new({ placeholder: "输入提交说明 (Enter 提交)…" });
     this.input.on("change", (_e, cx) => {
       const hadMessage = Boolean(this.message.trim());
       this.message = this.input.value();
@@ -252,7 +252,7 @@ export default class PlusChanges extends View {
           this.setLines([]);
           this.open = null;
           this.branch = "";
-          this.error = "Not a git repository";
+          this.error = "当前目录不是 Git 仓库";
           this.updateSharedCount(spaceId, 0);
           return;
         }
@@ -337,7 +337,7 @@ export default class PlusChanges extends View {
           try {
             await this.load(this.open.path, this.open.section, context);
           } catch {
-            if (this.current(context)) this.setLines(["Cannot preview this diff (too large or unreadable)"]);
+            if (this.current(context)) this.setLines(["无法预览差异（文件过大或无法读取）"]);
           }
         }
       } catch (e) {
@@ -358,8 +358,8 @@ export default class PlusChanges extends View {
     let lines;
     if (file.fresh) {
       const text = await readTextFile(`${root}/${path}`, { on }).catch(() => null);
-      if (text === null) lines = ["Cannot preview this file (binary, too large, or unreadable)"];
-      else if (text.includes("\0")) lines = ["Binary file · no text diff"];
+      if (text === null) lines = ["无法预览文件（二进制、过大或无法读取）"];
+      else if (text.includes("\0")) lines = ["二进制文件 · 无文本差异"];
       else {
         file.add = countLines(text);
         lines = [
@@ -373,10 +373,10 @@ export default class PlusChanges extends View {
       if (r.code !== 0) throw new Error(r.stderr);
       const all = r.stdout.replace(/\n$/, "").split("\n");
       const first = all.findIndex((l) => l.startsWith("@@"));
-      lines = first < 0 ? [file.binary ? "Binary file changed" : "No text diff available"] : all.slice(first);
+      lines = first < 0 ? [file.binary ? "二进制文件已更改" : "无文本差异"] : all.slice(first);
     }
     if (this.current(context) && this.open?.path === path && this.open?.section === section) {
-      this.setLines(lines.slice(0, 1500).map((line) => (line.length > 4000 ? line.slice(0, 4000) + "… (line truncated)" : line)));
+      this.setLines(lines.slice(0, 1500).map((line) => (line.length > 4000 ? line.slice(0, 4000) + "…（单行过长已截断）" : line)));
     }
   }
 
@@ -398,7 +398,7 @@ export default class PlusChanges extends View {
         try {
           await this.load(path, section, context);
         } catch (e) {
-          if (this.current(context) && this.open?.path === path) this.note = `Cannot preview this diff: ${e}`;
+          if (this.current(context) && this.open?.path === path) this.note = `无法预览差异：${e}`;
         }
         cx.notify();
       });
@@ -453,7 +453,7 @@ export default class PlusChanges extends View {
           if (r.code !== 0) throw new Error(r.stderr || r.stdout);
         }
       } catch (e) {
-        if (this.current(context)) this.note = `Discard failed: ${e.message ?? e}`;
+        if (this.current(context)) this.note = `丢弃失败：${e.message ?? e}`;
       } finally {
         this.busy = false;
         this.refresh(cx, true);
@@ -484,7 +484,7 @@ export default class PlusChanges extends View {
           notify({ title: "Git 提交成功", body: message, level: "success", timeout: 2500 });
         }
       } catch (e) {
-        if (this.current(context)) this.note = `Commit failed: ${e}`;
+        if (this.current(context)) this.note = `提交失败：${e}`;
       } finally {
         this.busy = false;
         this.refresh(cx, true);
@@ -506,8 +506,8 @@ export default class PlusChanges extends View {
       .h(height)
       .flex_none()
       .gap(10)
-      .when(kind === "+", (e) => e.bg(t.ansi2 + "18"))
-      .when(kind === "-", (e) => e.bg(t.ansi1 + "18"))
+      .when(kind === "+", (e) => e.bg(withAlpha(t.ansi2, "18")))
+      .when(kind === "-", (e) => e.bg(withAlpha(t.ansi1, "18")))
       .child(div().w(this.gutter(size)).flex_none().text_right().text_color(t.dim).child(number === undefined ? "" : String(number)))
       .child(div().flex_1().min_w(0).truncate().child(text));
   }
@@ -571,7 +571,7 @@ export default class PlusChanges extends View {
       )
       .when(hovered, (el) =>
         el
-          .child(miniBtn(`cdiff-${rowKey}`, "external", "在 IDE Diff 视图展开", () => openDiffTab(this.context?.spaceId, f.path, section)))
+          .child(miniBtn(`cdiff-${rowKey}`, "external", "在 Git 视图中展开", () => openDiffTab(this.context?.spaceId, f.path, section)))
           .when(section === "unstaged", (x) =>
             x
               .child(
@@ -588,10 +588,10 @@ export default class PlusChanges extends View {
                   }),
                 ),
               )
-              .child(miniBtn(`cstg-${rowKey}`, "plus", "暂存 (Stage)", () => this.runGitOp(["add", "--", f.path], cx))),
+              .child(miniBtn(`cstg-${rowKey}`, "plus", "暂存更改", () => this.runGitOp(["add", "--", f.path], cx))),
           )
           .when(section === "staged", (x) =>
-            x.child(miniBtn(`cunstg-${rowKey}`, "minus", "取消暂存 (Unstage)", () => this.runGitOp(["reset", "HEAD", "--", f.path], cx))),
+            x.child(miniBtn(`cunstg-${rowKey}`, "minus", "取消暂存", () => this.runGitOp(["reset", "HEAD", "--", f.path], cx))),
           ),
       )
       .when(!hovered && f.add > 0, (e) => e.child(div().text_size(11).text_color(t.ansi2).child(`+${f.add}`)))
@@ -679,7 +679,7 @@ export default class PlusChanges extends View {
           .items_center()
           .border_b(1)
           .border_color(t.border)
-          .child(div().font_semibold().child("Changes"))
+          .child(div().font_semibold().child("变更"))
           .when(Boolean(this.branch), (el) =>
             el.child(div().max_w(95).truncate().px(5).py(1).rounded(4).bg(t.raised).text_size(10.5).text_color(t.dim).child(this.branch)),
           )
@@ -692,7 +692,7 @@ export default class PlusChanges extends View {
             ),
           )
           .child(
-            hdrBtn("chg-agent-rev", "sparkles", "让当前 Agent Review 未提交更改", () =>
+            hdrBtn("chg-agent-rev", "sparkles", "让当前 Agent 审查未提交更改", () =>
               sendToActiveAgent("请检查当前工作区的 git diff（包含已暂存和未暂存修改），指出潜在 bug、边界条件和改进建议。", this.context?.spaceId, { switchFocus: true }),
             ),
           )
@@ -718,7 +718,7 @@ export default class PlusChanges extends View {
                   .child(
                     sectionHeader(
                       "sec-staged",
-                      "Staged Changes",
+                      "已暂存更改",
                       this.staged.length,
                       this.foldStaged,
                       (_e, cx) => { this.foldStaged = !this.foldStaged; cx.notify(); },
@@ -732,7 +732,7 @@ export default class PlusChanges extends View {
                           .text_color(t.muted)
                           .hover((s) => s.bg(t.raised).text_color(t.foreground))
                           .on_click((_e, cx) => { cx.stop_propagation(); this.runGitOp(["reset", "HEAD", "--"], cx); })
-                          .child("− All"),
+                          .child("− 全部取消"),
                       ],
                     ),
                   )
@@ -743,7 +743,7 @@ export default class PlusChanges extends View {
                   .child(
                     sectionHeader(
                       "sec-unstaged",
-                      "Changes",
+                      "未暂存更改",
                       this.unstaged.length,
                       this.foldUnstaged,
                       (_e, cx) => { this.foldUnstaged = !this.foldUnstaged; cx.notify(); },
@@ -766,7 +766,7 @@ export default class PlusChanges extends View {
                               sharedAction: { key: "plus.changes.discard", value: { all: true, token: `${Date.now()}` } },
                             });
                           })
-                          .child("↺ All"),
+                          .child("↺ 全部丢弃"),
                         div()
                           .id("stg-all")
                           .px(5)
@@ -776,20 +776,20 @@ export default class PlusChanges extends View {
                           .text_color(t.muted)
                           .hover((s) => s.bg(t.raised).text_color(t.ansi2))
                           .on_click((_e, cx) => { cx.stop_propagation(); this.runGitOp(["add", "-A"], cx); })
-                          .child("+ All"),
+                          .child("+ 全部暂存"),
                       ],
                     ),
                   )
                   .when(!this.foldUnstaged, (x) => x.children(this.unstaged.map((f) => this.fileRow(f, "unstaged", t, cx)))),
               )
               .when(allFiles.length === 0, (el) =>
-                el.child(div().p(10).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading changes…" : this.root ? "工作区干净，没有未提交更改" : "No folder"))),
+                el.child(div().p(10).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "正在加载变更…" : this.root ? "工作区干净，没有未提交更改" : "未绑定目录"))),
               ),
           )
           .child(Scrollbar.vertical("changes-list").absolute().inset_0()),
       )
       .when(this.limited, (el) =>
-        el.child(div().px(12).py(4).text_size(11).text_color(t.dim).child("Showing the first 1,000 changed files")),
+        el.child(div().px(12).py(4).text_size(11).text_color(t.dim).child("仅显示前 1,000 个变更文件")),
       )
       .child(
         div()
@@ -838,11 +838,11 @@ export default class PlusChanges extends View {
                 .cursor_pointer()
                 .hover((s) => s.bg(t.hover).text_color(t.foreground))
                 .on_click(() => openDiffTab(this.context?.spaceId, this.open.path, this.open.section))
-                .child("⤢ 在主区全屏查看 Diff"),
+                .child("⤢ 在 Git 视图中查看"),
             ),
           )
           .when(!this.open && allFiles.length > 0, (el) =>
-            el.child(div().absolute().top(8).px(12).text_size(11.5).text_color(t.dim).child("点击文件查看 Diff，双击展开 IDE 视图")),
+            el.child(div().absolute().top(8).px(12).text_size(11.5).text_color(t.dim).child("点击文件预览差异，双击在 Git 视图中打开")),
           ),
       )
       .when(Boolean(this.note), (el) => el.child(div().px(10).py(4).text_size(11).text_color(t.ansi1).child(this.note)))
@@ -883,7 +883,7 @@ export default class PlusChanges extends View {
               .font_medium()
               .when(enabled, (e) => e.cursor_pointer())
               .on_click((_e, cx) => this.commit(cx))
-              .child(this.busy ? "提交中…" : hasStaged ? `Commit (${this.staged.length})` : "Stage & Commit"),
+              .child(this.busy ? "提交中…" : hasStaged ? `提交已暂存 (${this.staged.length})` : "暂存全部并提交"),
           ),
       );
   }

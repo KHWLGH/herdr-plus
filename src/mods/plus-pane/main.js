@@ -1,7 +1,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { panes, props, run, theme, layout, spaces } from "herdr";
-import { confirmIfNeeded, effectiveSpaceFolder, isPaneBusy, openInExplorer, openInVSCode, shortPath } from "./shared/utils.js";
+import { confirmIfNeeded, effectiveSpaceFolder, isPaneBusy, openInExplorer, shortPath, withAlpha } from "./shared/utils.js";
 
 function paneFrame(node) {
   if (!node || node.hidden) return null;
@@ -53,12 +53,15 @@ export default class PlusPane extends View {
     const t = theme();
     const p = this.me();
     if (!p) return div();
+    const MOD_TITLES = { "plus-viewer": "文档预览", "plus-diff": "Git", "plus-files": "文件", "plus-changes": "变更" };
+    const modTitle = p.mod ? (MOD_TITLES[p.mod] ?? p.mod.replace(/^plus-/, "")) : null;
     const name =
       p.name ||
       ((p.program?.agent || p.program?.shell) && p.program.name) ||
+      modTitle ||
       p.title ||
       p.program?.name ||
-      (p.mod ? p.mod.replace(/^plus-/, "") : "shell");
+      "终端";
     const pic = icon(p.program, 14, t.dim);
     const st = p.status;
     const pane = p.pane;
@@ -98,20 +101,18 @@ export default class PlusPane extends View {
             .flex()
             .items_center()
             .rounded(5)
-            .bg(t.blocked + "26")
+            .bg(withAlpha(t.blocked, "26"))
             .text_size(10.5)
             .font_semibold()
             .text_color(t.blocked)
-            .child("Needs you"),
+            .child("待确认"),
         ),
       )
       .when(st === "done", (el) => el.child(div().size(7).flex_none().rounded(4).bg(t.done)))
       .when(this.hovered, (el) =>
         el
           .when(Boolean(cwd) && !machine, (x) =>
-            x
-              .child(this.btn(t, `ph-exp-${pane}`, "folder-open", "在资源管理器打开目录", () => openInExplorer(cwd, machine)))
-              .child(this.btn(t, `ph-vsc-${pane}`, "code", "在 VS Code 中打开目录", () => openInVSCode(cwd, machine))),
+            x.child(this.btn(t, `ph-exp-${pane}`, "folder-open", "在资源管理器打开目录", () => openInExplorer(cwd, machine))),
           )
           .child(this.btn(t, `ph-r-${pane}`, "split-right", "向右分屏", () => run("pane.split", { direction: "right", pane })))
           .child(this.btn(t, `ph-d-${pane}`, "split-down", "向下分屏", () => run("pane.split", { direction: "down", pane })))

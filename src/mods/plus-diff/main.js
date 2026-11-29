@@ -98,7 +98,7 @@ export default class PlusDiff extends View {
     this.lastDiscardAllToken = null;
     this.composer = null; // { key, file, side, line, codeLine }
 
-    this.commitInput = InputState.new({ placeholder: "Commit message…" });
+    this.commitInput = InputState.new({ placeholder: "输入提交说明…" });
     this.commitInput.on("change", (_e, cx) => {
       const had = Boolean(this.commitMsg.trim());
       this.commitMsg = this.commitInput.value();
@@ -113,7 +113,7 @@ export default class PlusDiff extends View {
     });
 
     this.commentInput = InputState.new({
-      placeholder: "输入 Review 批注 (Enter 保存，Ctrl+Enter 立即发给 Agent，Esc 取消)…",
+      placeholder: "输入审查批注 (Enter 保存，Ctrl+Enter 立即发给 Agent，Esc 取消)…",
     });
     this.commentInput.on("submit", (e, cx) => {
       this.submitComment(Boolean(e?.secondary), cx);
@@ -201,7 +201,7 @@ export default class PlusDiff extends View {
     const git = (args) => exec("git", [...READ, ...args], { cwd: this.root, on: this.on });
 
     const br = await git(["symbolic-ref", "--short", "-q", "HEAD"]).catch(() => null);
-    this.branch = br?.code === 0 ? br.stdout.trim() : "(detached)";
+    this.branch = br?.code === 0 ? br.stdout.trim() : "(游离 HEAD)";
     const ab = await git(["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]).catch(() => null);
     if (ab?.code === 0) {
       const [a, b] = ab.stdout.trim().split(/\s+/).map(Number);
@@ -375,7 +375,7 @@ export default class PlusDiff extends View {
           return;
         }
         if (text.includes("\0")) {
-          this.diffMessage = "二进制文件 · 无文本 Diff";
+          this.diffMessage = "二进制文件 · 无文本差异";
           this.hunks = [];
           this.sideRows = [];
           this.uniRows = [];
@@ -411,7 +411,7 @@ export default class PlusDiff extends View {
         this.uniRows = buildUnifiedRows(hunks);
       }
     } catch (e) {
-      this.diffMessage = `加载 Diff 失败: ${e.message ?? e}`;
+      this.diffMessage = `加载差异失败：${e.message ?? e}`;
       this.hunks = [];
       this.sideRows = [];
       this.uniRows = [];
@@ -520,7 +520,7 @@ export default class PlusDiff extends View {
       await this.refreshWorking(cx);
       await this.loadActiveDiff(cx);
     } catch (e) {
-      notify({ title: "Hunk 操作失败", body: String(e.message ?? e), level: "error" });
+      notify({ title: "区块操作失败", body: String(e.message ?? e), level: "error" });
     } finally {
       await fs.unlink(patchPath).catch(() => {});
       this.busy = false;
@@ -552,7 +552,7 @@ export default class PlusDiff extends View {
     this.composer = null;
     this.commentInput.set_value("");
     if (sendNow) {
-      const prompt = `请针对以下位置进行修改：\n- 文件: \`${entry.file}\` (Line ${entry.line ?? "?"})\n- 代码: \`${entry.codeLine.trim()}\`\n- 意见: ${entry.note}`;
+      const prompt = `请针对以下位置进行修改：\n- 文件: \`${entry.file}\` (第 ${entry.line ?? "?"} 行)\n- 代码: \`${entry.codeLine.trim()}\`\n- 意见: ${entry.note}`;
       sendToActiveAgent(prompt, this.spaceId, { switchFocus: true });
     } else {
       const cur = this.allRepoComments();
@@ -564,9 +564,9 @@ export default class PlusDiff extends View {
   sendReviewToAgent() {
     const comments = this.allRepoComments();
     if (comments.length > 0) {
-      const lines = ["请根据以下 Git Code Review 批注逐条检查并修改代码：", ""];
+      const lines = ["请根据以下 Git 代码审查批注逐条检查并修改代码：", ""];
       comments.forEach((c, i) => {
-        lines.push(`${i + 1}. \`${c.file}\` (Line ${c.line ?? "?"}):`);
+        lines.push(`${i + 1}. \`${c.file}\` (第 ${c.line ?? "?"} 行):`);
         if (c.codeLine?.trim()) lines.push(`   > \`${c.codeLine.trim().slice(0, 140)}\``);
         lines.push(`   - 批注: ${c.note}`);
       });
@@ -681,7 +681,7 @@ export default class PlusDiff extends View {
                 h_flex()
                   .gap(8)
                   .items_center()
-                  .child(div().text_size(11).font_semibold().text_color(t.accent).child(`Review · Line ${c.line ?? "?"}`))
+                  .child(div().text_size(11).font_semibold().text_color(t.accent).child(`审查批注 · 第 ${c.line ?? "?"} 行`))
                   .child(div().flex_1())
                   .child(
                     div()
@@ -823,20 +823,20 @@ export default class PlusDiff extends View {
       .when(canStage, (el) =>
         el
           .child(
-            hBtn(`hk-disc-${hunk.index}`, "↺ Discard", t.ansi1, () =>
+            hBtn(`hk-disc-${hunk.index}`, "↺ 丢弃区块", t.ansi1, () =>
               confirmIfNeeded({
                 busy: true,
-                title: "丢弃 Hunk 更改",
+                title: "丢弃区块更改",
                 detail: `确定丢弃 ${this.workingSelection?.path} 的区块 ${hunk.header} 吗？`,
                 confirmText: "确认丢弃",
                 sharedAction: { key: "plus.diff.discardHunk", value: { hunkIndex: hunk.index, token: `${Date.now()}` } },
               }),
             ),
           )
-          .child(hBtn(`hk-stg-${hunk.index}`, "+ Stage Hunk", t.ansi2, () => this.applyHunkOp(hunk, "stage", cx))),
+          .child(hBtn(`hk-stg-${hunk.index}`, "+ 暂存区块", t.ansi2, () => this.applyHunkOp(hunk, "stage", cx))),
       )
       .when(canUnstage, (el) =>
-        el.child(hBtn(`hk-unstg-${hunk.index}`, "− Unstage Hunk", t.blocked, () => this.applyHunkOp(hunk, "unstage", cx))),
+        el.child(hBtn(`hk-unstg-${hunk.index}`, "− 取消暂存区块", t.blocked, () => this.applyHunkOp(hunk, "unstage", cx))),
       );
   }
 
@@ -963,7 +963,7 @@ export default class PlusDiff extends View {
                     .text_color(t.dim)
                     .cursor_pointer()
                     .hover((s) => s.text_color(t.accent))
-                    .tooltip("在此行添加 Review 批注")
+                    .tooltip("在此行添加审查批注")
                     .on_click((_e, cx) => this.openComposer(rKey, targetSide, targetLine, targetCode, cx))
                     .child("+"),
                 ),
@@ -1120,10 +1120,10 @@ export default class PlusDiff extends View {
                 }),
               ),
             )
-            .child(actBtn(`wstg-${rKey}`, "plus", "暂存 (Stage)", () => this.runWorkingGitOp(["add", "--", f.path], cx))),
+            .child(actBtn(`wstg-${rKey}`, "plus", "暂存更改", () => this.runWorkingGitOp(["add", "--", f.path], cx))),
         )
         .when(hovered && section === "staged", (el) =>
-          el.child(actBtn(`wunstg-${rKey}`, "minus", "取消暂存 (Unstage)", () => this.runWorkingGitOp(["reset", "HEAD", "--", f.path], cx))),
+          el.child(actBtn(`wunstg-${rKey}`, "minus", "取消暂存", () => this.runWorkingGitOp(["reset", "HEAD", "--", f.path], cx))),
         )
         .when(!hovered && f.add > 0, (el) => el.child(div().text_size(10.5).text_color(t.ansi2).child(`+${f.add}`)))
         .when(!hovered && f.del > 0, (el) => el.child(div().text_size(10.5).text_color(t.ansi1).child(`−${f.del}`)));
@@ -1147,7 +1147,7 @@ export default class PlusDiff extends View {
           .when(this.staged.length > 0, (el) =>
             el
               .child(
-                secHeader("ws-staged", "Staged", this.staged.length, this.foldStaged, (_e, cx) => {
+                secHeader("ws-staged", "已暂存", this.staged.length, this.foldStaged, (_e, cx) => {
                   this.foldStaged = !this.foldStaged;
                   cx.notify();
                 }, [
@@ -1160,7 +1160,7 @@ export default class PlusDiff extends View {
                     .text_color(t.muted)
                     .hover((s) => s.bg(t.raised).text_color(t.foreground))
                     .on_click((_e, cx) => { cx.stop_propagation(); this.runWorkingGitOp(["reset", "HEAD", "--"], cx); })
-                    .child("− All"),
+                    .child("− 全部"),
                 ]),
               )
               .when(!this.foldStaged, (x) => x.children(this.staged.map((f) => fileItem(f, "staged")))),
@@ -1168,7 +1168,7 @@ export default class PlusDiff extends View {
           .when(this.unstaged.length > 0, (el) =>
             el
               .child(
-                secHeader("ws-unstaged", "Changes", this.unstaged.length, this.foldUnstaged, (_e, cx) => {
+                secHeader("ws-unstaged", "未暂存", this.unstaged.length, this.foldUnstaged, (_e, cx) => {
                   this.foldUnstaged = !this.foldUnstaged;
                   cx.notify();
                 }, [
@@ -1190,7 +1190,7 @@ export default class PlusDiff extends View {
                         sharedAction: { key: "plus.diff.discardFile", value: { all: true, token: `${Date.now()}` } },
                       });
                     })
-                    .child("↺ All"),
+                    .child("↺ 丢弃"),
                   div()
                     .id("ws-stg-all")
                     .px(5)
@@ -1200,7 +1200,7 @@ export default class PlusDiff extends View {
                     .text_color(t.muted)
                     .hover((s) => s.bg(t.raised).text_color(t.ansi2))
                     .on_click((_e, cx) => { cx.stop_propagation(); this.runWorkingGitOp(["add", "-A"], cx); })
-                    .child("+ All"),
+                    .child("+ 全部"),
                 ]),
               )
               .when(!this.foldUnstaged, (x) => x.children(this.unstaged.map((f) => fileItem(f, "unstaged")))),
@@ -1239,7 +1239,7 @@ export default class PlusDiff extends View {
               .font_medium()
               .when(canCommit, (el) => el.cursor_pointer())
               .on_click((_e, cx) => this.commitChanges(cx))
-              .child(this.busy ? "提交中…" : hasStaged ? `Commit Staged (${this.staged.length})` : "Stage All & Commit"),
+              .child(this.busy ? "提交中…" : hasStaged ? `提交已暂存 (${this.staged.length})` : "暂存全部并提交"),
           ),
       );
   }
@@ -1355,7 +1355,7 @@ export default class PlusDiff extends View {
                       await this.loadActiveDiff(cx);
                     });
                   })
-                  .child(this.graphAllBranches ? "全部分支 (--all)" : "仅当前分支"),
+                  .child(this.graphAllBranches ? "全部分支" : "仅当前分支"),
               ),
           )
           .child(
@@ -1478,7 +1478,7 @@ export default class PlusDiff extends View {
                     .tooltip("点击复制完整 SHA")
                     .on_click((_e, cx) => {
                       cx.write_to_clipboard(selCommit.sha);
-                      notify({ title: "已复制 Commit SHA", body: selCommit.sha, level: "info", timeout: 1500 });
+                      notify({ title: "已复制提交 SHA", body: selCommit.sha, level: "info", timeout: 1500 });
                     })
                     .child(selCommit.shortSha),
                 )
@@ -1559,7 +1559,7 @@ export default class PlusDiff extends View {
                       .absolute()
                       .inset_0()
                       .overflow_y_scroll()
-                      .when(this.loadingDiff, (el) => el.child(div().p(16).text_color(t.dim).child("正在加载 Diff…")))
+                      .when(this.loadingDiff, (el) => el.child(div().p(16).text_color(t.dim).child("正在加载差异…")))
                       .when(!this.loadingDiff && Boolean(this.diffMessage), (el) =>
                         el.child(div().p(16).text_color(t.muted).child(this.diffMessage)),
                       )
@@ -1682,7 +1682,7 @@ export default class PlusDiff extends View {
                 }),
               )
               .child(
-                segBtn("git-tab-gr", "提交树 Git Graph", this.tab === "graph", (_e, cx) => {
+                segBtn("git-tab-gr", "提交树", this.tab === "graph", (_e, cx) => {
                   if (this.tab === "graph") return;
                   this.tab = "graph";
                   cx.spawn(async (cx) => { await this.loadActiveDiff(cx); });
@@ -1727,10 +1727,11 @@ export default class PlusDiff extends View {
           .child(
             pill(
               "git-rev",
-              comments.length ? `Agent Review (${comments.length})` : "Agent Review",
+              comments.length ? `AI 审查 (${comments.length})` : "AI 审查",
               comments.length > 0,
               () => this.sendReviewToAgent(),
               "sparkles",
+              "将审查批注或当前改动发送给 Agent",
             ),
           )
           .child(pill("git-ref", "", false, (_e, cx) => this.loadRepo(cx), "refresh", "刷新 Git 状态与提交树")),
@@ -1780,7 +1781,7 @@ export default class PlusDiff extends View {
                               cx,
                             ),
                           )
-                          .child(this.workingSelection.section === "staged" ? "− Unstage" : "+ Stage"),
+                          .child(this.workingSelection.section === "staged" ? "− 取消暂存" : "+ 暂存"),
                       ),
                     )
                     .when(Boolean(activeFile) && Boolean(this.root), (x) =>
@@ -1844,7 +1845,7 @@ export default class PlusDiff extends View {
                         .absolute()
                         .inset_0()
                         .overflow_y_scroll()
-                        .when(this.loadingDiff, (x) => x.child(div().p(20).text_color(t.dim).child("正在加载 Diff…")))
+                        .when(this.loadingDiff, (x) => x.child(div().p(20).text_color(t.dim).child("正在加载差异…")))
                         .when(!this.loadingDiff && Boolean(this.diffMessage), (x) =>
                           x.child(div().p(20).text_color(t.muted).child(this.diffMessage)),
                         )

@@ -1,0 +1,13 @@
+{
+  "place": "none",
+  "title": "快速跳转",
+  "overlay": { "kind": "popup", "at": "top", "offset": 40, "width": 640, "height": 0.8 },
+  "palette": [
+    {
+      "title": "快速跳转标签页 / 工作区 / 智能体…",
+      "command": "mod.open",
+      "args": { "name": "plus-picker" },
+      "words": "picker goto jump search 快速跳转 搜索"
+    }
+  ]
+}

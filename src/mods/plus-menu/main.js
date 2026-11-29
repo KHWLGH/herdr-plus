@@ -11,7 +11,6 @@ import {
   openExternalTerminal,
   openInAntigravity,
   openInExplorer,
-  openInVSCode,
   openViewerTabOrPane,
   sendToActiveAgent,
   setSpaceFolderOverride,
@@ -52,17 +51,16 @@ function buildItems(p, git) {
       return [
         ...(inTab
           ? [
-              { label: "Rename", cmd: "pane.rename", args: { pane: tg.pane }, icon: "square-pen" },
-              { label: "Split right", cmd: "pane.split", args: { direction: "right", pane: tg.pane }, icon: "split-right" },
-              { label: "Split down", cmd: "pane.split", args: { direction: "down", pane: tg.pane }, icon: "split-down" },
-              { label: paneObj?.zoomed ? "Unzoom" : "Zoom", cmd: "pane.zoom", args: { pane: tg.pane }, icon: paneObj?.zoomed ? "unzoom" : "zoom" },
+              { label: "重命名分屏", cmd: "pane.rename", args: { pane: tg.pane }, icon: "square-pen" },
+              { label: "向右分屏", cmd: "pane.split", args: { direction: "right", pane: tg.pane }, icon: "split-right" },
+              { label: "向下分屏", cmd: "pane.split", args: { direction: "down", pane: tg.pane }, icon: "split-down" },
+              { label: paneObj?.zoomed ? "还原分屏大小" : "最大化分屏", cmd: "pane.zoom", args: { pane: tg.pane }, icon: paneObj?.zoomed ? "unzoom" : "zoom" },
             ]
           : []),
         ...(cwd
           ? [
               { sep: true },
               { label: "在资源管理器中打开", fn: () => openInExplorer(cwd, machine), icon: "folder-open" },
-              { label: "在 VS Code 中打开", fn: () => openInVSCode(cwd, machine), icon: "code" },
               { label: "在外部终端中打开", fn: () => openExternalTerminal(cwd, machine), icon: "external" },
             ]
           : []),
@@ -70,16 +68,16 @@ function buildItems(p, git) {
           ? [
               { sep: true },
               toProgram
-                ? { label: "Use Herdr right-click menu", cmd: "terminal.right_click", args: { terminal: term.address, to: "menu" }, icon: "terminal" }
-                : { label: "Send right-clicks to pane", cmd: "terminal.right_click", args: { terminal: term.address, to: "program" }, icon: "terminal" },
+                ? { label: "使用 Herdr 右键菜单", cmd: "terminal.right_click", args: { terminal: term.address, to: "menu" }, icon: "terminal" }
+                : { label: "将右键传递给终端程序", cmd: "terminal.right_click", args: { terminal: term.address, to: "program" }, icon: "terminal" },
             ]
           : []),
-        ...(parent ? [{ label: `Send back to ${parent.name || parent.address}`, cmd: "terminal.park", args: { terminal: term.address }, icon: "archive" }] : []),
+        ...(parent ? [{ label: `收起回父终端 (${parent.name || parent.address})`, cmd: "terminal.park", args: { terminal: term.address }, icon: "archive" }] : []),
         ...(inTab
           ? [
               { sep: true },
               {
-                label: "Close pane",
+                label: "关闭分屏",
                 shortcutCmd: "pane.close",
                 icon: "x",
                 danger: true,
@@ -104,7 +102,7 @@ function buildItems(p, git) {
       const folder = effectiveSpaceFolder(space, ps);
       return [
         {
-          label: isPinned ? "取消固定标签 (Unpin)" : "固定标签 (Pin)",
+          label: isPinned ? "取消固定标签" : "固定标签",
           icon: isPinned ? "pin-off" : "pin",
           fn: () => {
             const cur = shared("plus.tabs.pinned") ?? [];
@@ -112,12 +110,12 @@ function buildItems(p, git) {
             setShared("plus.tabs.pinned", next);
           },
         },
-        { label: "重命名标签 (Rename)", cmd: "tab.rename", args: { id: tg.id }, icon: "square-pen" },
-        { label: "新建标签 (New tab)", cmd: "tab.new", args: { space: tg.space, ...(folder ? { folder } : {}) }, icon: "plus" },
+        { label: "重命名标签", cmd: "tab.rename", args: { id: tg.id }, icon: "square-pen" },
+        { label: "新建标签", cmd: "tab.new", args: { space: tg.space, ...(folder ? { folder } : {}) }, icon: "plus" },
         { label: "打开 Git 视图", fn: () => openDiffTab(tg.space), icon: "git-branch" },
         { sep: true },
         {
-          label: "关闭标签 (Close)",
+          label: "关闭标签",
           shortcutCmd: "tab.close",
           icon: "x",
           danger: true,
@@ -141,7 +139,7 @@ function buildItems(p, git) {
       const machine = space?.machine ?? null;
 
       return [
-        { label: "重命名 (Rename)", cmd: "space.rename", args: { id: tg.id }, icon: "square-pen" },
+        { label: "重命名工作区", cmd: "space.rename", args: { id: tg.id }, icon: "square-pen" },
         {
           label: "修改 / 选择绑定目录…",
           icon: "folder-plus",
@@ -161,19 +159,19 @@ function buildItems(p, git) {
                 icon: "refresh",
                 fn: () => {
                   setSpaceFolderOverride(tg.id, liveCwd);
-                  notify({ title: "已同步 Space 目录", body: liveCwd, level: "success", timeout: 2500 });
+                  notify({ title: "已同步工作区目录", body: liveCwd, level: "success", timeout: 2500 });
                 },
               },
             ]
           : []),
         {
-          label: "一键校准全部 Space 目录",
+          label: "一键校准全部工作区目录",
           icon: "check",
           fn: () => {
             const count = syncAllSpaceFoldersFromTerminals();
             notify({
-              title: "已完成 Space 目录校准",
-              body: count > 0 ? `已校准 ${count} 个 Space 的绑定目录` : "所有 Space 目录均已同步",
+              title: "已完成工作区目录校准",
+              body: count > 0 ? `已校准 ${count} 个工作区的绑定目录` : "所有工作区目录均已同步",
               level: "info",
               timeout: 2500,
             });
@@ -183,7 +181,6 @@ function buildItems(p, git) {
           ? [
               { sep: true },
               { label: "在资源管理器中打开", icon: "folder-open", fn: () => openInExplorer(folder, machine) },
-              { label: "在 VS Code 中打开", icon: "code", fn: () => openInVSCode(folder, machine) },
               { label: "在 Antigravity 中打开", icon: "sparkles", fn: () => openInAntigravity(folder, machine) },
               { label: "在外部终端中打开", icon: "external", fn: () => openExternalTerminal(folder, machine) },
               { label: "打开 Git 视图", icon: "git-branch", fn: () => openDiffTab(tg.id) },
@@ -192,16 +189,16 @@ function buildItems(p, git) {
         ...(git
           ? [
               { sep: true },
-              { label: "New worktree…", overlay: { mod: "worktree", kind: "dialog", width: 440, height: 260, props: { space: tg.id, folder, action: "new" } }, icon: "git-branch" },
-              { label: "Open worktree…", overlay: { mod: "worktree", kind: "dialog", width: 560, height: 480, props: { space: tg.id, folder, action: "open" } }, icon: "git-branch" },
+              { label: "新建 Git 工作树…", overlay: { mod: "plus-worktree", kind: "dialog", width: 440, height: 260, props: { space: tg.id, folder, action: "new" } }, icon: "git-branch" },
+              { label: "打开 Git 工作树…", overlay: { mod: "plus-worktree", kind: "dialog", width: 560, height: 480, props: { space: tg.id, folder, action: "open" } }, icon: "git-branch" },
             ]
           : []),
         ...(git === "linked"
-          ? [{ label: "Remove worktree…", overlay: { mod: "worktree", kind: "dialog", width: 440, height: 260, props: { space: tg.id, folder, action: "remove" } }, icon: "git-branch" }]
+          ? [{ label: "移除当前工作树…", overlay: { mod: "plus-worktree", kind: "dialog", width: 440, height: 260, props: { space: tg.id, folder, action: "remove" } }, icon: "git-branch" }]
           : []),
         { sep: true },
         {
-          label: "关闭工作区 (Close)",
+          label: "关闭工作区",
           icon: "x",
           danger: true,
           fn: () =>
@@ -233,7 +230,6 @@ function buildItems(p, git) {
         ...(!on
           ? [
               { label: "在资源管理器中打开", icon: "folder-open", fn: () => openInExplorer(tg.dir ? absPath : root, on) },
-              { label: "在 VS Code 中打开", icon: "code", fn: () => openInVSCode(absPath, on) },
             ]
           : []),
       ];
@@ -243,12 +239,13 @@ function buildItems(p, git) {
       return [
         { label: "打开 / 新建工作区…", icon: "folder-plus", fn: () => openOverlay({ mod: "plus-space-new", kind: "dialog", width: 620, height: 540 }) },
         { label: "打开 Git 视图", icon: "git-branch", fn: () => openDiffTab() },
-        { label: "Keybinds", cmd: "app.help", args: {}, icon: "terminal" },
+        { label: "快捷键列表", icon: "terminal", fn: () => run("mod.open", { name: "plus-help" }) },
         { sep: true },
-        { label: "Theme: graphite", cmd: "app.theme", args: { name: "graphite" }, icon: "settings" },
-        { label: "Theme: ink", cmd: "app.theme", args: { name: "ink" }, icon: "settings" },
-        { label: "Theme: moss", cmd: "app.theme", args: { name: "moss" }, icon: "settings" },
-        { label: "Theme: atom one dark", cmd: "app.theme", args: { name: "atom-one-dark" }, icon: "settings" },
+        { label: "主题：纸张浅色 (Paper)", cmd: "app.theme", args: { name: "paper" }, icon: "settings" },
+        { label: "主题：石墨黑 (Graphite)", cmd: "app.theme", args: { name: "graphite" }, icon: "settings" },
+        { label: "主题：深墨蓝 (Ink)", cmd: "app.theme", args: { name: "ink" }, icon: "settings" },
+        { label: "主题：苔藓绿 (Moss)", cmd: "app.theme", args: { name: "moss" }, icon: "settings" },
+        { label: "主题：Atom One Dark", cmd: "app.theme", args: { name: "atom-one-dark" }, icon: "settings" },
       ];
   }
 }
