@@ -28,8 +28,9 @@ import {
   toSlash,
   withAlpha,
 } from "./shared/utils.js";
-import { parseMarkdownBlocks, resolveRelativeLink, stageImageToAppCache } from "./shared/md-engine.js";
+import { clearImageMemCache, parseMarkdownBlocks, resolveRelativeLink, stageImageToAppCache } from "./shared/md-engine.js";
 import { tokenizeCodeSyntax } from "./shared/diff-engine.js";
+import { tr } from "./shared/i18n.js";
 
 const LANG_MAP = {
   ts: "js",
@@ -50,12 +51,24 @@ const MD_EXTS = new Set(["md", "mdx", "markdown"]);
 const IMG_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "svg", "bmp", "ico"]);
 
 const ALERT_STYLES = {
-  NOTE: { label: "说明", colorKey: "ansi4" },
-  TIP: { label: "提示", colorKey: "ansi2" },
-  IMPORTANT: { label: "重要", colorKey: "ansi5" },
-  WARNING: { label: "警告", colorKey: "blocked" },
-  CAUTION: { label: "注意", colorKey: "ansi1" },
+  NOTE: { zh: "说明", en: "Note", colorKey: "ansi4" },
+  TIP: { zh: "提示", en: "Tip", colorKey: "ansi2" },
+  IMPORTANT: { zh: "重要", en: "Important", colorKey: "ansi5" },
+  WARNING: { zh: "警告", en: "Warning", colorKey: "blocked" },
+  CAUTION: { zh: "注意", en: "Caution", colorKey: "ansi1" },
 };
+
+function gitBadgeText(key) {
+  switch (key) {
+    case "ignored": return tr("已忽略", "Ignored");
+    case "untracked": return tr("未跟踪", "Untracked");
+    case "conflict": return tr("冲突", "Conflict");
+    case "staged": return tr("已暂存", "Staged");
+    case "deleted": return tr("已删除", "Deleted");
+    case "modified": return tr("已修改", "Modified");
+    default: return null;
+  }
+}
 
 function fileExt(path) {
   const name = baseName(path);
@@ -86,6 +99,7 @@ export default class PlusViewer extends View {
     this.softWrap = true;
     this.docWidth = 760;
     this.docRev = 0;
+    this.editGen = 0;
     this.parsedMd = { blocks: [], headings: [] };
     this.stagedImages = {}; // src -> { status, relPath, width, height, error }
     this.standaloneImg = null;
@@ -147,6 +161,31 @@ export default class PlusViewer extends View {
     return joinPath(this.root || "", this.file || "");
   }
 
+  hasDocImages() {
+    return this.parsedMd.blocks.some((b) => b.type === "image" || b.type === "image_row");
+  }
+
+  loadStandaloneImage(fullPath, on, cx, forceRefresh = false) {
+    this.loading = true;
+    this.error = null;
+    this.standaloneImg = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const staged = await stageImageToAppCache(fullPath, dirName(fullPath), on, { forceRefresh });
+        if (this.absPath() !== fullPath) return;
+        this.standaloneImg = staged;
+      } catch (e) {
+        if (this.absPath() === fullPath) {
+          this.error = `${tr("无法加载图片", "Failed to load image")}: ${e.message ?? e}`;
+        }
+      } finally {
+        if (this.absPath() === fullPath) this.loading = false;
+        cx.notify();
+      }
+    });
+  }
+
   loadTarget(root, file, on, line, cx) {
     this.root = root;
     this.file = file;
@@ -174,18 +213,7 @@ export default class PlusViewer extends View {
     this.loadGitInfo(fullPath, on, cx);
 
     if (IMG_EXTS.has(ext)) {
-      cx.spawn(async (cx) => {
-        try {
-          const staged = await stageImageToAppCache(fullPath, dirName(fullPath), on);
-          if (this.absPath() !== fullPath) return;
-          this.standaloneImg = staged;
-        } catch (e) {
-          if (this.absPath() === fullPath) this.error = `无法加载图片: ${e.message ?? e}`;
-        } finally {
-          if (this.absPath() === fullPath) this.loading = false;
-          cx.notify();
-        }
-      });
+      this.loadStandaloneImage(fullPath, on, cx, false);
       return;
     }
 
@@ -194,11 +222,11 @@ export default class PlusViewer extends View {
         const content = await readTextFile(fullPath, { on });
         if (this.absPath() !== fullPath) return;
         if (content === null) {
-          this.error = "文件不存在或无法读取";
+          this.error = tr("文件不存在或无法读取", "File does not exist or cannot be read");
           return;
         }
         if (content.includes("\0")) {
-          this.error = "二进制文件，不支持文本预览";
+          this.error = tr("二进制文件，不支持文本预览", "Binary file — text preview is not supported");
           return;
         }
         this.text = content;
@@ -238,7 +266,13 @@ export default class PlusViewer extends View {
           this.dirty = next !== this.snapshot;
           if (isMd) {
             this.parsedMd = parseMarkdownBlocks(next);
-            this.stageDocImages(cx);
+            const gen = ++this.editGen;
+            cx.timer.after(280, (cx) => {
+              if (this.editGen === gen) {
+                this.stageDocImages(cx);
+                cx.notify();
+              }
+            });
           }
           cx.notify();
         });
@@ -254,7 +288,9 @@ export default class PlusViewer extends View {
           this.editor.focus();
         }
       } catch (e) {
-        if (this.absPath() === fullPath) this.error = `读取失败: ${e.message ?? e}`;
+        if (this.absPath() === fullPath) {
+          this.error = `${tr("读取失败", "Failed to read file")}: ${e.message ?? e}`;
+        }
       } finally {
         if (this.absPath() === fullPath) this.loading = false;
         cx.notify();
@@ -262,24 +298,61 @@ export default class PlusViewer extends View {
     });
   }
 
-  stageDocImages(cx) {
-    const baseDir = dirName(this.absPath());
-    const on = this.on;
+  collectDocImageSources() {
+    const sources = [];
+    const seen = new Set();
     for (const b of this.parsedMd.blocks) {
-      if (b.type !== "image" || !b.src) continue;
-      if (this.stagedImages[b.src]) continue;
-      this.stagedImages[b.src] = { status: "loading" };
-      const src = b.src;
-      cx.spawn(async (cx) => {
-        try {
-          const staged = await stageImageToAppCache(src, baseDir, on);
-          this.stagedImages[src] = { status: "ready", ...staged };
-        } catch (e) {
-          this.stagedImages[src] = { status: "error", error: String(e.message ?? e) };
+      if (b.type === "image" && b.src && !seen.has(b.src)) {
+        seen.add(b.src);
+        sources.push(b.src);
+      } else if (b.type === "image_row" && Array.isArray(b.items)) {
+        for (const it of b.items) {
+          if (it?.src && !seen.has(it.src)) {
+            seen.add(it.src);
+            sources.push(it.src);
+          }
         }
-        cx.notify();
-      });
+      }
     }
+    return sources;
+  }
+
+  stageOneImage(src, targetAbs, baseDir, on, cx, forceRefresh = false) {
+    this.stagedImages[src] = { status: "loading" };
+    cx.spawn(async (cx) => {
+      try {
+        const staged = await stageImageToAppCache(src, baseDir, on, { forceRefresh });
+        if (this.absPath() !== targetAbs) return;
+        this.stagedImages[src] = { status: "ready", ...staged };
+      } catch (e) {
+        if (this.absPath() !== targetAbs) return;
+        this.stagedImages[src] = { status: "error", error: String(e.message ?? e) };
+      }
+      cx.notify();
+    });
+  }
+
+  stageDocImages(cx, { forceRefresh = false } = {}) {
+    const targetAbs = this.absPath();
+    const baseDir = dirName(targetAbs);
+    const on = this.on;
+    for (const src of this.collectDocImageSources()) {
+      if (!forceRefresh && this.stagedImages[src]) continue;
+      this.stageOneImage(src, targetAbs, baseDir, on, cx, forceRefresh);
+    }
+  }
+
+  retryImage(src, cx) {
+    const targetAbs = this.absPath();
+    this.stageOneImage(src, targetAbs, dirName(targetAbs), this.on, cx, true);
+    cx.notify();
+  }
+
+  reloadAllImages(cx) {
+    clearImageMemCache();
+    this.stagedImages = {};
+    this.stageDocImages(cx, { forceRefresh: true });
+    cx.notify();
   }
 
   saveFile(cx) {
@@ -294,9 +367,13 @@ export default class PlusViewer extends View {
         this.dirty = false;
         bumpGitState();
         this.loadGitInfo(fullPath, this.on, cx);
-        notify({ title: "已保存文件", body: baseName(fullPath), level: "success", timeout: 2000 });
+        notify({ title: tr("已保存文件", "File saved"), body: baseName(fullPath), level: "success", timeout: 2000 });
       } catch (e) {
-        notify({ title: "保存失败（文件可能已在外部被修改）", body: String(e.message ?? e), level: "error" });
+        notify({
+          title: tr("保存失败（文件可能已在外部被修改）", "Save failed (file may have changed externally)"),
+          body: String(e.message ?? e),
+          level: "error",
+        });
       }
       cx.notify();
     });
@@ -332,7 +409,7 @@ export default class PlusViewer extends View {
       ]);
       if (this.absPath() !== fullPath) return;
 
-      let badge = null;
+      let badgeKey = null;
       let colorKey = "muted";
       let staged = false;
       let unstaged = false;
@@ -344,32 +421,32 @@ export default class PlusViewer extends View {
         if (tok) {
           const xy = tok.slice(0, 2);
           if (xy === "!!") {
-            badge = "已忽略";
+            badgeKey = "ignored";
             colorKey = "dim";
             ignored = true;
           } else if (xy === "??") {
-            badge = "未跟踪";
+            badgeKey = "untracked";
             colorKey = "ansi2";
             untracked = true;
           } else if (xy.includes("U") || xy === "AA" || xy === "DD") {
-            badge = "冲突";
+            badgeKey = "conflict";
             colorKey = "ansi1";
             staged = true;
             unstaged = true;
           } else if (xy[0] === "A") {
-            badge = "已暂存";
+            badgeKey = "staged";
             colorKey = "ansi2";
             staged = true;
             unstaged = xy[1] !== " ";
           } else if (xy[0] === "D" || xy[1] === "D") {
-            badge = "已删除";
+            badgeKey = "deleted";
             colorKey = "ansi1";
             staged = xy[0] !== " ";
             unstaged = xy[1] !== " ";
           } else {
             staged = xy[0] !== " " && xy[0] !== "?";
             unstaged = xy[1] !== " ";
-            badge = staged && !unstaged ? "已暂存" : "已修改";
+            badgeKey = staged && !unstaged ? "staged" : "modified";
             colorKey = staged && !unstaged ? "ansi2" : "blocked";
           }
         }
@@ -389,7 +466,7 @@ export default class PlusViewer extends View {
         }
       }
 
-      this.gitInfo = { gitRoot, repoRel, badge, colorKey, staged, unstaged, untracked, ignored, lastCommit };
+      this.gitInfo = { gitRoot, repoRel, badgeKey, colorKey, staged, unstaged, untracked, ignored, lastCommit };
       cx.notify();
     });
   }
@@ -423,6 +500,16 @@ export default class PlusViewer extends View {
       }
     }
     sendToActiveAgent(`${ref} `, this.spaceId());
+  }
+
+  openImageLightbox(st, alt, src) {
+    openOverlay({
+      mod: "plus-viewer",
+      kind: "dialog",
+      width: 920,
+      height: 680,
+      props: { lightbox: { relPath: st.relPath, alt, width: st.width, height: st.height, source: src } },
+    });
   }
 
   renderLightbox(lb, t) {
@@ -461,8 +548,9 @@ export default class PlusViewer extends View {
                   .text_size(12)
                   .text_color(t.foreground)
                   .cursor_pointer()
+                  .hover((s) => s.bg(t.hover))
                   .on_click(() => closeOverlay(props().overlay))
-                  .child("关闭 (Esc)"),
+                  .child(tr("关闭 (Esc)", "Close (Esc)")),
               ),
           ),
       )
@@ -477,7 +565,229 @@ export default class PlusViewer extends View {
           .border_color(t.border)
           .bg(t.background)
           .overflow_scrollbar()
-          .child(image(lb.relPath).w(w).h(h).rounded(4)),
+          .child(image(lb.relPath).w(w).h(h).flex_none().rounded(4)),
+      );
+  }
+
+  renderImageBlock(b, idx, maxImgW, t) {
+    const st = this.stagedImages[b.src];
+    if (!st || st.status === "loading") {
+      return h_flex()
+        .id(`md-img-load-${idx}`)
+        .w_full()
+        .flex_none()
+        .my(4)
+        .p(14)
+        .gap(8)
+        .items_center()
+        .rounded(8)
+        .border_1()
+        .border_color(t.border)
+        .bg(t.surface)
+        .text_size(12)
+        .text_color(t.dim)
+        .child(svg("mods/plus-viewer/assets/spinner.svg").size(14).spin(900).text_color(t.accent))
+        .child(`${tr("正在加载图片", "Loading image")}: ${b.alt || b.src}`);
+    }
+    if (st.status === "error") {
+      const isWeb = /^https?:\/\//i.test(b.src);
+      return h_flex()
+        .id(`md-img-err-${idx}`)
+        .w_full()
+        .flex_none()
+        .my(4)
+        .px(12)
+        .py(10)
+        .gap(8)
+        .items_center()
+        .rounded(8)
+        .border_1()
+        .border_color(withAlpha(t.ansi1, "55"))
+        .bg(withAlpha(t.ansi1, "12"))
+        .text_size(12)
+        .text_color(t.ansi1)
+        .child(
+          div()
+            .flex_1()
+            .min_w(0)
+            .truncate()
+            .tooltip(st.error)
+            .child(`${tr("图片加载失败", "Image failed to load")} (${b.src}): ${st.error}`),
+        )
+        .child(
+          div()
+            .id(`md-img-retry-${idx}`)
+            .flex_none()
+            .px(8)
+            .py(3)
+            .rounded(5)
+            .border_1()
+            .border_color(t.border)
+            .bg(t.raised)
+            .text_size(11.5)
+            .text_color(t.foreground)
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => this.retryImage(b.src, cx))
+            .child(tr("重试", "Retry")),
+        )
+        .when(isWeb, (el) =>
+          el.child(
+            div()
+              .id(`md-img-web-${idx}`)
+              .flex_none()
+              .px(8)
+              .py(3)
+              .rounded(5)
+              .border_1()
+              .border_color(t.border)
+              .bg(t.raised)
+              .text_size(11.5)
+              .text_color(t.muted)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .on_click((_e, cx) => cx.open_url(b.src))
+              .child(tr("打开链接", "Open URL")),
+          ),
+        );
+    }
+
+    const effMaxW = b.widthHint ? Math.min(maxImgW, b.widthHint) : maxImgW;
+    const effMaxH = b.heightHint ? Math.min(540, b.heightHint) : 520;
+    const scale = Math.min(1, effMaxW / Math.max(1, st.width), effMaxH / Math.max(1, st.height));
+    const w = Math.max(24, Math.round(st.width * scale));
+    const h = Math.max(18, Math.round(st.height * scale));
+    const isTinyBadge = st.height <= 40 && st.width <= 320;
+
+    if (isTinyBadge) {
+      return h_flex()
+        .id(`md-img-${idx}`)
+        .w_full()
+        .flex_none()
+        .my(2)
+        .items_center()
+        .child(
+          div()
+            .id(`md-img-open-${idx}`)
+            .cursor_pointer()
+            .tooltip(b.href ? `${b.alt || b.href} (${tr("点击打开链接", "Click to open link")})` : tr("点击放大查看", "Click to zoom"))
+            .on_click((_e, cx) => {
+              if (b.href) this.handleMdLink(b.href, cx);
+              else this.openImageLightbox(st, b.alt, b.src);
+            })
+            .child(image(st.relPath).w(w).h(h).flex_none().rounded(3)),
+        );
+    }
+
+    return v_flex()
+      .id(`md-img-${idx}`)
+      .w_full()
+      .flex_none()
+      .my(6)
+      .p(10)
+      .gap(6)
+      .items_center()
+      .rounded(10)
+      .border_1()
+      .border_color(t.border)
+      .bg(t.surface)
+      .child(
+        div()
+          .id(`md-img-open-${idx}`)
+          .cursor_pointer()
+          .tooltip(tr("点击放大查看原图", "Click to view full size"))
+          .hover((s) => s.opacity(0.92))
+          .on_click(() => this.openImageLightbox(st, b.alt, b.src))
+          .child(image(st.relPath).w(w).h(h).flex_none().rounded(6)),
+      )
+      .child(
+        h_flex()
+          .gap(8)
+          .items_center()
+          .child(
+            div()
+              .text_size(11.5)
+              .text_color(t.dim)
+              .child(`${b.alt ? b.alt + " · " : ""}${st.width}×${st.height}`),
+          )
+          .when(Boolean(b.href), (el) =>
+            el.child(
+              div()
+                .id(`md-img-href-${idx}`)
+                .text_size(11)
+                .text_color(t.accent)
+                .cursor_pointer()
+                .hover((s) => s.opacity(0.8))
+                .on_click((_e, cx) => this.handleMdLink(b.href, cx))
+                .child(tr("打开关联链接 ↗", "Open link ↗")),
+            ),
+          ),
+      );
+  }
+
+  renderImageRow(b, idx, maxImgW, t) {
+    return h_flex()
+      .id(`md-imgrow-${idx}`)
+      .w_full()
+      .flex_none()
+      .flex_wrap()
+      .my(4)
+      .gap(8)
+      .items_center()
+      .children(
+        b.items.map((it, ii) => {
+          const st = this.stagedImages[it.src];
+          if (!st || st.status === "loading") {
+            return h_flex()
+              .id(`md-ir-l-${idx}-${ii}`)
+              .h(22)
+              .px(8)
+              .gap(5)
+              .items_center()
+              .rounded(4)
+              .border_1()
+              .border_color(t.border)
+              .bg(t.surface)
+              .text_size(11)
+              .text_color(t.dim)
+              .child(svg("mods/plus-viewer/assets/spinner.svg").size(10).spin(900))
+              .child(it.alt || "…");
+          }
+          if (st.status === "error") {
+            return h_flex()
+              .id(`md-ir-e-${idx}-${ii}`)
+              .h(22)
+              .px(8)
+              .gap(5)
+              .items_center()
+              .rounded(4)
+              .border_1()
+              .border_color(withAlpha(t.ansi1, "55"))
+              .bg(withAlpha(t.ansi1, "12"))
+              .text_size(11)
+              .text_color(t.ansi1)
+              .cursor_pointer()
+              .tooltip(`${st.error} (${tr("点击重试", "Click to retry")})`)
+              .on_click((_e, cx) => this.retryImage(it.src, cx))
+              .child(`↻ ${it.alt || baseName(it.src)}`);
+          }
+          const isBadge = st.height <= 44 && st.width <= 320;
+          const capW = it.widthHint ? Math.min(maxImgW, it.widthHint) : isBadge ? 320 : Math.floor((maxImgW - 12) / 2);
+          const capH = it.heightHint ? Math.min(360, it.heightHint) : isBadge ? 44 : 260;
+          const scale = Math.min(1, capW / Math.max(1, st.width), capH / Math.max(1, st.height));
+          const w = Math.max(16, Math.round(st.width * scale));
+          const h = Math.max(16, Math.round(st.height * scale));
+          return div()
+            .id(`md-ir-i-${idx}-${ii}`)
+            .cursor_pointer()
+            .tooltip(it.href ? `${it.alt || it.href}` : tr("点击放大查看", "Click to zoom"))
+            .hover((s) => s.opacity(0.9))
+            .on_click((_e, cx) => {
+              if (it.href && isBadge) this.handleMdLink(it.href, cx);
+              else this.openImageLightbox(st, it.alt, it.src);
+            })
+            .child(image(st.relPath).w(w).h(h).flex_none().rounded(isBadge ? 3 : 6));
+        }),
       );
   }
 
@@ -550,7 +860,7 @@ export default class PlusViewer extends View {
           .border_color(accent)
           .rounded_r(8)
           .bg(withAlpha(accent, "14"))
-          .child(div().text_size(12).font_semibold().text_color(accent).child(style.label))
+          .child(div().text_size(12).font_semibold().text_color(accent).child(tr(style.zh, style.en)))
           .child(
             TextView.markdown(`md-al-tv-${idx}-${this.docRev}`, b.body)
               .selectable(true)
@@ -597,7 +907,7 @@ export default class PlusViewer extends View {
                   .text_size(11)
                   .text_color(t.dim)
                   .font_family(fontFamily)
-                  .child(b.lang || "代码"),
+                  .child(b.lang || tr("代码", "Code")),
               )
               .child(
                 h_flex()
@@ -620,7 +930,7 @@ export default class PlusViewer extends View {
                     cx.notify();
                   })
                   .child(svg(`mods/plus-viewer/assets/${copied ? "check" : "copy"}.svg`).size(11))
-                  .child(copied ? "已复制" : "复制"),
+                  .child(copied ? tr("已复制", "Copied") : tr("复制", "Copy")),
               ),
           )
           .child(
@@ -730,80 +1040,11 @@ export default class PlusViewer extends View {
       }
 
       if (b.type === "image") {
-        const st = this.stagedImages[b.src];
-        if (!st || st.status === "loading") {
-          return h_flex()
-            .id(`md-img-load-${idx}`)
-            .w_full()
-            .flex_none()
-            .my(4)
-            .p(14)
-            .gap(8)
-            .items_center()
-            .rounded(8)
-            .border_1()
-            .border_color(t.border)
-            .bg(t.surface)
-            .text_size(12)
-            .text_color(t.dim)
-            .child(svg("mods/plus-viewer/assets/image.svg").size(14))
-            .child(`正在加载图片: ${b.alt || b.src}`);
-        }
-        if (st.status === "error") {
-          return h_flex()
-            .id(`md-img-err-${idx}`)
-            .w_full()
-            .flex_none()
-            .my(4)
-            .p(12)
-            .gap(8)
-            .items_center()
-            .rounded(8)
-            .border_1()
-            .border_color(withAlpha(t.ansi1, "55"))
-            .bg(withAlpha(t.ansi1, "12"))
-            .text_size(12)
-            .text_color(t.ansi1)
-            .child(`图片加载失败 (${b.src}): ${st.error}`);
-        }
-        const scale = Math.min(1, maxImgW / Math.max(1, st.width), 480 / Math.max(1, st.height));
-        const w = Math.max(48, Math.round(st.width * scale));
-        const h = Math.max(48, Math.round(st.height * scale));
-        return v_flex()
-          .id(`md-img-${idx}`)
-          .w_full()
-          .flex_none()
-          .my(6)
-          .p(10)
-          .gap(6)
-          .items_center()
-          .rounded(10)
-          .border_1()
-          .border_color(t.border)
-          .bg(t.surface)
-          .child(
-            div()
-              .id(`md-img-open-${idx}`)
-              .cursor_pointer()
-              .tooltip("点击放大查看原图")
-              .hover((s) => s.opacity(0.92))
-              .on_click(() =>
-                openOverlay({
-                  mod: "plus-viewer",
-                  kind: "dialog",
-                  width: 920,
-                  height: 680,
-                  props: { lightbox: { relPath: st.relPath, alt: b.alt, width: st.width, height: st.height, source: b.src } },
-                }),
-              )
-              .child(image(st.relPath).w(w).h(h).rounded(6)),
-          )
-          .child(
-            div()
-              .text_size(11.5)
-              .text_color(t.dim)
-              .child(`${b.alt ? b.alt + " · " : ""}${st.width}×${st.height}`),
-          );
+        return this.renderImageBlock(b, idx, maxImgW, t);
+      }
+
+      if (b.type === "image_row") {
+        return this.renderImageRow(b, idx, maxImgW, t);
       }
 
       return div()
@@ -820,7 +1061,32 @@ export default class PlusViewer extends View {
 
   renderStandaloneImage(t) {
     const st = this.standaloneImg;
-    if (!st) return div().p(16).text_color(t.dim).child(this.error || "正在加载图片…");
+    if (!st) {
+      return h_flex()
+        .p(20)
+        .gap(10)
+        .items_center()
+        .text_color(this.error ? t.ansi1 : t.dim)
+        .child(this.error || tr("正在加载图片…", "Loading image…"))
+        .when(Boolean(this.error), (el) =>
+          el.child(
+            div()
+              .id("img-standalone-retry")
+              .px(8)
+              .py(3)
+              .rounded(5)
+              .border_1()
+              .border_color(t.border)
+              .bg(t.raised)
+              .text_size(12)
+              .text_color(t.foreground)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover))
+              .on_click((_e, cx) => this.loadStandaloneImage(this.absPath(), this.on, cx, true))
+              .child(tr("重试", "Retry")),
+          ),
+        );
+    }
     const availW = Math.max(200, this.docWidth - 60);
     const scale =
       this.imgZoom === "fit"
@@ -847,7 +1113,7 @@ export default class PlusViewer extends View {
           .child(div().flex_1())
           .children(
             [
-              ["fit", "适应窗口"],
+              ["fit", tr("适应窗口", "Fit")],
               [0.5, "50%"],
               [1, "100%"],
               [1.5, "150%"],
@@ -872,9 +1138,9 @@ export default class PlusViewer extends View {
           .child(div().w(1).h(14).bg(t.border))
           .children(
             [
-              ["surface", "跟随主题"],
-              ["dark", "深色底"],
-              ["light", "浅色底"],
+              ["surface", tr("跟随主题", "Theme")],
+              ["dark", tr("深色底", "Dark")],
+              ["light", tr("浅色底", "Light")],
             ].map(([val, lbl]) =>
               div()
                 .id(`ibg-${val}`)
@@ -903,7 +1169,7 @@ export default class PlusViewer extends View {
           .justify_center()
           .p(20)
           .bg(canvasBg)
-          .child(image(st.relPath).w(w).h(h).rounded(6)),
+          .child(image(st.relPath).w(w).h(h).flex_none().rounded(6)),
       );
   }
 
@@ -920,7 +1186,11 @@ export default class PlusViewer extends View {
       if (matchesPane || matchesId) {
         this.lastReqAt = req.at;
         if (this.dirty) {
-          notify({ title: "当前文件未保存", body: "请先按 Ctrl+S 保存或放弃修改再切换文件", level: "warning" });
+          notify({
+            title: tr("当前文件未保存", "Unsaved changes"),
+            body: tr("请先按 Ctrl+S 保存或放弃修改再切换文件", "Save with Ctrl+S or discard changes before switching files"),
+            level: "warning",
+          });
         } else {
           this.loadTarget(req.root, req.file, req.on ?? null, req.line ?? null, cx);
         }
@@ -945,13 +1215,18 @@ export default class PlusViewer extends View {
     }
 
     const gitInfo = this.gitInfo;
-    const badgeColor = gitInfo?.badge ? t[gitInfo.colorKey] ?? t.muted : t.muted;
+    const badgeLabel = gitInfo?.badgeKey ? gitBadgeText(gitInfo.badgeKey) : null;
+    const badgeColor = badgeLabel ? t[gitInfo.colorKey] ?? t.muted : t.muted;
+
+    const compact = this.docWidth < 740;
+    const tight = this.docWidth < 580;
 
     const pillBtn = (id, iconName, labelText, active, onClick, tip = null) =>
       h_flex()
         .id(id)
         .h(25)
-        .px(8)
+        .flex_none()
+        .px(labelText ? 8 : 6)
         .gap(5)
         .items_center()
         .rounded(6)
@@ -1011,9 +1286,9 @@ export default class PlusViewer extends View {
               .truncate()
               .font_medium()
               .tooltip(this.absPath())
-              .child(this.file ? shortPath(this.relPath()) : "文档预览"),
+              .child(this.file ? shortPath(this.relPath()) : tr("文档预览", "Document Viewer")),
           )
-          .when(Boolean(gitInfo?.badge), (el) =>
+          .when(Boolean(badgeLabel), (el) =>
             el.child(
               div()
                 .flex_none()
@@ -1024,10 +1299,10 @@ export default class PlusViewer extends View {
                 .text_size(10.5)
                 .font_medium()
                 .text_color(badgeColor)
-                .child(gitInfo.badge),
+                .child(badgeLabel),
             ),
           )
-          .when(Boolean(gitInfo?.lastCommit), (el) =>
+          .when(Boolean(gitInfo?.lastCommit) && !compact, (el) =>
             el.child(
               h_flex()
                 .id("vw-git-commit")
@@ -1043,7 +1318,9 @@ export default class PlusViewer extends View {
                 .text_size(11)
                 .text_color(t.muted)
                 .cursor_pointer()
-                .tooltip(`${gitInfo.lastCommit.author}: ${gitInfo.lastCommit.subject}（点击查看该提交）`)
+                .tooltip(
+                  `${gitInfo.lastCommit.author}: ${gitInfo.lastCommit.subject} (${tr("点击查看该提交", "Click to inspect commit")})`,
+                )
                 .hover((s) => s.bg(t.hover).text_color(t.foreground))
                 .on_click(() => openDiffTab(this.spaceId(), gitInfo.repoRel, "commit", gitInfo.lastCommit.sha))
                 .child(svg("mods/plus-viewer/assets/git-branch.svg").size(11))
@@ -1053,45 +1330,58 @@ export default class PlusViewer extends View {
           .when(this.dirty, (el) =>
             el.child(
               div()
+                .flex_none()
                 .px(6)
                 .py(1)
                 .rounded(4)
                 .bg(withAlpha(t.blocked, "28"))
                 .text_size(11)
                 .text_color(t.blocked)
-                .child("● 未保存"),
+                .child(tr("● 未保存", "● Unsaved")),
             ),
           )
           .when(this.dirty && !this.on, (el) =>
-            el.child(pillBtn("vw-save", "save", "保存 (Ctrl+S)", true, (_e, cx) => this.saveFile(cx))),
+            el.child(pillBtn("vw-save", "save", tight ? null : tr("保存 (Ctrl+S)", "Save"), true, (_e, cx) => this.saveFile(cx), tr("保存文件 (Ctrl+S)", "Save file (Ctrl+S)"))),
           )
           .when(isMd, (el) =>
             el
-              .child(pillBtn("vw-m-prev", "eye", "预览", this.mode === "preview", (_e, cx) => { this.mode = "preview"; cx.notify(); }))
-              .child(pillBtn("vw-m-split", "columns", "分栏", this.mode === "split", (_e, cx) => { this.mode = "split"; cx.notify(); }))
-              .child(pillBtn("vw-m-edit", "code", "源码", this.mode === "edit", (_e, cx) => { this.mode = "edit"; cx.notify(); }))
+              .child(pillBtn("vw-m-prev", "eye", tight ? null : tr("预览", "Preview"), this.mode === "preview", (_e, cx) => { this.mode = "preview"; cx.notify(); }, tr("预览", "Preview")))
+              .child(pillBtn("vw-m-split", "columns", tight ? null : tr("分栏", "Split"), this.mode === "split", (_e, cx) => { this.mode = "split"; cx.notify(); }, tr("分栏", "Split")))
+              .child(pillBtn("vw-m-edit", "code", tight ? null : tr("源码", "Source"), this.mode === "edit", (_e, cx) => { this.mode = "edit"; cx.notify(); }, tr("源码", "Source")))
+              .when(this.mode !== "edit" && this.hasDocImages(), (x) =>
+                x.child(
+                  pillBtn(
+                    "vw-img-reload",
+                    "refresh",
+                    null,
+                    false,
+                    (_e, cx) => this.reloadAllImages(cx),
+                    tr("重新加载文档中的所有图片", "Reload all images in document"),
+                  ),
+                ),
+              )
               .when(this.mode !== "edit" && this.parsedMd.headings.length > 0, (x) =>
-                x.child(pillBtn("vw-toc", "list", "大纲", this.showToc, (_e, cx) => { this.showToc = !this.showToc; cx.notify(); })),
+                x.child(pillBtn("vw-toc", "list", compact ? null : tr("大纲", "Outline"), this.showToc, (_e, cx) => { this.showToc = !this.showToc; cx.notify(); }, tr("文档大纲", "Document Outline"))),
               ),
           )
           .when(!isMd && !isImg && Boolean(this.editor), (el) =>
             el.child(
-              pillBtn("vw-wrap", "wrap", "换行", this.softWrap, (_e, cx) => {
+              pillBtn("vw-wrap", "wrap", tight ? null : tr("换行", "Wrap"), this.softWrap, (_e, cx) => {
                 this.softWrap = !this.softWrap;
                 this.editor.set_soft_wrap(this.softWrap);
                 cx.notify();
-              }),
+              }, tr("自动换行", "Soft Wrap")),
             ),
           )
-          .when(Boolean(this.file && gitInfo && !gitInfo.ignored && gitInfo.badge), (el) =>
+          .when(Boolean(this.file && gitInfo && !gitInfo.ignored && badgeLabel), (el) =>
             el.child(
               pillBtn(
                 "vw-git-diff",
                 "git-compare",
-                "查看变更",
+                compact ? null : tr("查看变更", "Diff"),
                 false,
                 () => openDiffTab(this.spaceId(), gitInfo.repoRel, gitInfo.staged && !gitInfo.unstaged ? "staged" : "unstaged"),
-                "在双栏 Git 视图中对比当前文件的修改",
+                tr("在双栏 Git 视图中对比当前文件的修改", "Compare changes in full Git view"),
               ),
             ),
           )
@@ -1100,24 +1390,31 @@ export default class PlusViewer extends View {
               pillBtn(
                 "vw-git-hist",
                 "clock",
-                "历史",
+                compact ? null : tr("历史", "History"),
                 false,
                 () => openDiffTab(this.spaceId(), gitInfo.repoRel, "history"),
-                "查看此文件的 Git 提交历史",
+                tr("查看此文件的 Git 提交历史", "View Git commit history for this file"),
               ),
             ),
           )
           .when(Boolean(this.file), (el) =>
             el.child(
-              pillBtn("vw-send", "send", "发给 Agent", false, () => this.sendRefToAgent(), "将当前文件路径/选中行号发送给当前 Agent"),
+              pillBtn(
+                "vw-send",
+                "send",
+                compact ? null : tr("发给 Agent", "Send to Agent"),
+                false,
+                () => this.sendRefToAgent(),
+                tr("将当前文件路径/选中行号发送给当前 Agent", "Send current file path / selected lines to the active agent"),
+              ),
             ),
           ),
       )
-      .when(this.loading, (el) => el.child(div().p(20).text_color(t.dim).child("正在加载文件…")))
-      .when(!this.loading && Boolean(this.error), (el) =>
+      .when(this.loading, (el) => el.child(div().p(20).text_color(t.dim).child(tr("正在加载文件…", "Loading file…"))))
+      .when(!this.loading && Boolean(this.error) && !isImg, (el) =>
         el.child(div().p(20).text_color(t.ansi1).child(this.error)),
       )
-      .when(!this.loading && !this.error && isImg, (el) => el.child(this.renderStandaloneImage(t)))
+      .when(!this.loading && isImg, (el) => el.child(this.renderStandaloneImage(t)))
       .when(!this.loading && !this.error && !isImg && !isMd && Boolean(this.editor), (el) =>
         el.child(
           Editor.new(this.editor)
@@ -1175,7 +1472,7 @@ export default class PlusViewer extends View {
                       .p(12)
                       .gap(4)
                       .overflow_y_scrollbar()
-                      .child(div().pb(6).text_size(11).font_semibold().text_color(t.dim).child("文档大纲"))
+                      .child(div().pb(6).text_size(11).font_semibold().text_color(t.dim).child(tr("文档大纲", "Outline")))
                       .children(
                         this.parsedMd.headings
                           .filter((h) => h.level <= 3)

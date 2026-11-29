@@ -2,6 +2,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, checking } from "herdr";
 import { baseName, effectiveSpaceFolder, findLayoutNode, openInExplorer, toSlash } from "./shared/utils.js";
+import { tr } from "./shared/i18n.js";
 
 const narrow = () => (findLayoutNode(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
 const rowHeight = ({ tree }) => (tree ? 28 : 30);
@@ -37,10 +38,16 @@ export function glyph(status) {
 export function tone(t, status) {
   return t[status] ?? t.unknown;
 }
+const STATE_LABELS = {
+  connected: { zh: "已连接", en: "Connected" },
+  asleep: { zh: "休眠", en: "Asleep" },
+  unreachable: { zh: "无法连接", en: "Unreachable" },
+  "needs login": { zh: "需登录", en: "Needs login" },
+};
 function stateLabel(st) {
   const clean = String(st ?? "asleep").replace(/_/g, " ");
-  const map = { connected: "已连接", asleep: "休眠", unreachable: "无法连接", "needs login": "需登录" };
-  return map[clean] ?? clean;
+  const label = STATE_LABELS[clean];
+  return label ? tr(label.zh, label.en) : clean;
 }
 
 export default class PlusSpaces extends View {
@@ -172,7 +179,7 @@ export default class PlusSpaces extends View {
           if (r.code !== 0) {
             let error;
             try { error = JSON.parse(r.stdout || r.stderr).error?.message; } catch {}
-            throw new Error(error || r.stderr || r.stdout || "无法连接远程主机");
+            throw new Error(error || r.stderr || r.stdout || tr("无法连接远程主机", "Unable to reach remote machine"));
           }
         };
         if (!state.removed) {
@@ -248,7 +255,7 @@ export default class PlusSpaces extends View {
       const [ahead, behind] = counts.code === 0 ? counts.stdout.trim().split(/\s+/).map(Number) : [0, 0];
       const info = {
         name,
-        branch: branch.code === 0 ? branch.stdout.trim().replace(/^refs\/heads\//, "") : "(游离 HEAD)",
+        branch: branch.code === 0 ? branch.stdout.trim().replace(/^refs\/heads\//, "") : null,
         ahead,
         behind,
         repo: JSON.stringify([on, repo]),
@@ -358,7 +365,7 @@ export default class PlusSpaces extends View {
         .when(collapsed, (el) => el.justify_center())
         .text_size(12)
         .text_color(t.dim)
-        .child(collapsed ? "…" : "加载中…");
+        .child(collapsed ? "…" : tr("加载中…", "Loading…"));
     if (!remote.length) {
       if (loading(null) && !rows.length) return [loadingRow(null)];
       this.activeAt = rows.findIndex((r) => r.w.active);
@@ -390,7 +397,13 @@ export default class PlusSpaces extends View {
             .w(RAIL_CELL)
             .justify_center()
             .rounded(6)
-            .tooltip(login ? `${m} 需要登录：请运行 ${login}` : m ? `${m} · ${connected ? "已连接" : stateLabel(machine?.state ?? "asleep")}` : "本机"),
+            .tooltip(
+              login
+                ? tr(`${m} 需要登录：请运行 ${login}`, `${m} needs login: run ${login}`)
+                : m
+                  ? `${m} · ${connected ? tr("已连接", "Connected") : stateLabel(machine?.state ?? "asleep")}`
+                  : tr("本机", "Local"),
+            ),
         )
         .cursor_pointer()
         .hover((s) => s.bg(t.hover))
@@ -409,7 +422,7 @@ export default class PlusSpaces extends View {
               .id(`machine-logout-${m}`)
               .flex_none()
               .text_color(t.blocked)
-              .tooltip("断开连接后远程智能体会停止运行，点击查看解决方案")
+              .tooltip(tr("断开连接后远程智能体会停止运行，点击查看解决方案", "Remote agents stop after logout; click for details"))
               .on_click((_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "plus-machine-add", kind: "dialog", width: 560 }); })
               .child("⚠"),
           ),
@@ -418,7 +431,7 @@ export default class PlusSpaces extends View {
         .when(collapsed, (el) => el.child(div().relative().flex_none().child(icon).when(Boolean(m), (el) => el.child(badge))))
         .when(!collapsed, (el) =>
           el
-            .child(div().flex_1().truncate().child(m ?? "本机"))
+            .child(div().flex_1().truncate().child(m ?? tr("本机", "Local")))
             .when(!connected && !rebuilt && !login, (el) => el.child(div().flex_none().child(stateLabel(machine?.state ?? "asleep"))))
             .when(rebuilt, (el) =>
               el.child(
@@ -426,15 +439,15 @@ export default class PlusSpaces extends View {
                   .flex_none()
                   .gap(3)
                   .items_center()
-                  .child(div().max_w(140).truncate().child(repair?.error || "已重建 ·"))
+                  .child(div().max_w(140).truncate().child(repair?.error || tr("已重建 ·", "Rebuilt ·")))
                   .child(
                     div()
                       .id(`machine-connect-${m}`)
                       .text_color(repair?.error ? t.blocked : t.muted)
                       .hover((s) => s.text_color(t.foreground))
-                      .tooltip(repair?.error || "该远程主机已重建或更换，点击重新连接")
+                      .tooltip(repair?.error || tr("该远程主机已重建或更换，点击重新连接", "Remote machine was rebuilt; click to reconnect"))
                       .on_click((_e, cx) => { cx.stop_propagation(); this.reconnect(machine, cx); })
-                      .child(repair?.busy ? "连接中…" : "重新连接"),
+                      .child(repair?.busy ? tr("连接中…", "Connecting…") : tr("重新连接", "Reconnect")),
                   ),
               ),
             )
@@ -474,7 +487,7 @@ export default class PlusSpaces extends View {
             .w(RAIL_CELL)
             .rounded(6)
             .justify_center()
-            .tooltip(`在 ${m ?? "本机"} 新建工作区`)
+            .tooltip(tr(`在 ${m ?? "本机"} 新建工作区`, `New workspace on ${m ?? "Local"}`))
             .child(
               h_flex()
                 .size(18)
@@ -486,7 +499,11 @@ export default class PlusSpaces extends View {
                 .child(svg("mods/plus-spaces/assets/plus.svg").size(10)),
             ),
         )
-        .when(!collapsed, (el) => el.child(svg("mods/plus-spaces/assets/plus.svg").size(12)).child(m ? "在此主机新建工作区" : "打开 / 新建工作区…"));
+        .when(!collapsed, (el) =>
+          el
+            .child(svg("mods/plus-spaces/assets/plus.svg").size(12))
+            .child(m ? tr("在此主机新建工作区", "New workspace on this machine") : tr("打开 / 新建工作区…", "Open / New workspace…")),
+        );
       if (!collapsed && rebuilt) { before += 1; return [head]; }
       const cell = collapsed ? railCell : (el) => el;
       const guidance = !collapsed && login
@@ -496,7 +513,7 @@ export default class PlusSpaces extends View {
               .pb(6)
               .gap(3)
               .flex_none()
-              .child(div().text_size(11).text_color(t.blocked).child("需要登录，请在终端执行："))
+              .child(div().text_size(11).text_color(t.blocked).child(tr("需要登录，请在终端执行：", "Login required — run in terminal:")))
               .child(
                 h_flex()
                   .gap(5)
@@ -515,7 +532,7 @@ export default class PlusSpaces extends View {
                       .cursor_pointer()
                       .hover((s) => s.bg(t.hover))
                       .on_click((_e, cx) => { cx.stop_propagation(); cx.write_to_clipboard(login); this.copiedLogin = login; cx.notify(); })
-                      .child(this.copiedLogin === login ? "已复制" : "复制"),
+                      .child(this.copiedLogin === login ? tr("已复制", "Copied") : tr("复制", "Copy")),
                   ),
               ),
           ]
@@ -529,7 +546,7 @@ export default class PlusSpaces extends View {
   }
 
   gitTail(g, tree, name, t) {
-    const raw = g.branch ?? "游离";
+    const raw = g.branch ?? tr("(游离 HEAD)", "(detached HEAD)");
     const fullName = name.toLowerCase();
     const emoji = EMOJI.exec(name)?.[0];
     const label = emoji ? name.slice(emoji.length).trim().toLowerCase() : fullName;
@@ -662,9 +679,9 @@ export default class PlusSpaces extends View {
             el
               .child(div().flex_1())
               .when(Boolean(folder) && !w.machine, (x) =>
-                x.child(quickBtn(`sp-exp-${w.id}`, "folder-open", "在资源管理器打开", () => openInExplorer(folder, w.machine))),
+                x.child(quickBtn(`sp-exp-${w.id}`, "folder-open", tr("在资源管理器打开", "Open in Explorer"), () => openInExplorer(folder, w.machine))),
               )
-              .child(quickBtn(`sp-newtab-${w.id}`, "plus", "在此工作区新建标签", () => run("tab.new", { space: w.id, ...(folder ? { folder } : {}) }))),
+              .child(quickBtn(`sp-newtab-${w.id}`, "plus", tr("在此工作区新建标签", "New tab in this workspace"), () => run("tab.new", { space: w.id, ...(folder ? { folder } : {}) }))),
           )
           .when(!hovered, (el) => el.child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1())),
       );
@@ -725,7 +742,7 @@ export default class PlusSpaces extends View {
           .text_size(11.5)
           .text_color(t.dim)
           .when(collapsed, (el) => el.pl(0).pr(0).justify_center())
-          .when(!collapsed, (el) => el.child("工作区"))
+          .when(!collapsed, (el) => el.child(tr("工作区", "Workspaces")))
           .child(
             div()
               .id("space-new")
@@ -736,7 +753,7 @@ export default class PlusSpaces extends View {
               .justify_center()
               .rounded(6)
               .cursor_pointer()
-              .tooltip("打开 / 新建工作区 (Ctrl+Shift+N)")
+              .tooltip(tr("打开 / 新建工作区 (Ctrl+Shift+N)", "Open / New workspace (Ctrl+Shift+N)"))
               .hover((s) => s.bg(t.hover).text_color(t.foreground))
               .on_click(() => this.openNewSpaceModal(null))
               .child(svg("mods/plus-spaces/assets/plus.svg").size(14)),

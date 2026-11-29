@@ -1,9 +1,23 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, agents, theme, run, window, keys, panes } from "herdr";
+import { spaces, agents, theme, run, window, keys, panes, nextCommand, checking } from "herdr";
 import { effectiveSpaceFolder, shortPath } from "./shared/utils.js";
+import { setLang, toggleLang, tr } from "./shared/i18n.js";
 
 export default class PlusStatus extends View {
+  init(_props, cx) {
+    if (checking()) return;
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const cmd = await nextCommand();
+        if (cmd === "lang-en") setLang("en");
+        else if (cmd === "lang-zh") setLang("zh");
+        else if (cmd === "lang-toggle") toggleLang();
+        cx.notify();
+      }
+    });
+  }
+
   hint() {
     const mac = window()?.platform === "macos";
     const mod = {
@@ -13,10 +27,13 @@ export default class PlusStatus extends View {
       alt: mac ? "⌥" : "Alt+",
       option: mac ? "⌥" : "Alt+",
     };
-    const b = keys().find((k) => k.section === "global" && k.action === "app.palette");
+    const b = keys().find(
+      (k) => k.section === "global" && (k.action === "mod.open:plus-palette" || k.action === "app.palette"),
+    );
     const parts = b && b.keys.endsWith("--") ? [...b.keys.slice(0, -2).split("-"), "-"] : b?.keys.split("-");
     const key = parts && parts.map((p) => mod[p.toLowerCase()] ?? p.toUpperCase()).join("");
-    return key ? `${key}  命令面板` : "命令面板";
+    const title = tr("命令面板", "Command Palette");
+    return key ? `${key}  ${title}` : title;
   }
 
   render() {
@@ -43,7 +60,7 @@ export default class PlusStatus extends View {
       .border_color(t.border)
       .text_size(11.5)
       .text_color(t.muted)
-      .child(label(space?.machine ? "server" : "monitor", space?.machine ?? "本机"))
+      .child(label(space?.machine ? "server" : "monitor", space?.machine ?? tr("本机", "Local")))
       .when(Boolean(space?.branch), (el) => el.child(label("branch", space.branch)))
       .when(Boolean(folder), (el) =>
         el.child(
@@ -60,9 +77,9 @@ export default class PlusStatus extends View {
           .gap(6)
           .items_center()
           .child(div().size(6).rounded(3).bg(needs > 0 ? t.blocked : t.dim))
-          .child(`${list.length} 个智能体`)
+          .child(tr(`${list.length} 个智能体`, `${list.length} ${list.length === 1 ? "agent" : "agents"}`))
           .when(needs > 0, (el) =>
-            el.child(div().text_color(t.blocked).child(`· ${needs} 待确认`)),
+            el.child(div().text_color(t.blocked).child(tr(`· ${needs} 待确认`, `· ${needs} waiting`))),
           ),
       )
       .child(div().flex_1())
@@ -72,7 +89,7 @@ export default class PlusStatus extends View {
           .text_color(t.dim)
           .cursor_pointer()
           .hover((s) => s.text_color(t.foreground))
-          .on_click(() => run("app.palette"))
+          .on_click(() => run("mod.open", { name: "plus-palette" }))
           .child(this.hint()),
       );
   }

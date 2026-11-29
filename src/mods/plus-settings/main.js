@@ -21,39 +21,39 @@ import {
   window,
   checking,
 } from "herdr";
+import { getLang, isEn, setLang, tr } from "./shared/i18n.js";
 
 const I = (name) => `mods/plus-settings/assets/${name}.svg`;
 
 const SECTIONS = [
-  { id: "look", title: "外观与字体", icon: "palette" },
-  ...(window()?.platform === "macos" ? [{ id: "keyboard", title: "键盘 (Option)", icon: "keyboard" }] : []),
-  { id: "machines", title: "远程主机", icon: "server" },
-  { id: "alerts", title: "通知与提示音", icon: "bell" },
-  { id: "updates", title: "软件更新", icon: "refresh" },
-  { id: "privacy", title: "隐私与数据", icon: "shield" },
+  { id: "look", zh: "外观与语言", en: "Look & Language", icon: "palette" },
+  ...(window()?.platform === "macos" ? [{ id: "keyboard", zh: "键盘 (Option)", en: "Keyboard (Option)", icon: "keyboard" }] : []),
+  { id: "machines", zh: "远程主机", en: "Machines", icon: "server" },
+  { id: "alerts", zh: "通知与提示音", en: "Alerts & Sounds", icon: "bell" },
+  { id: "updates", zh: "软件更新", en: "Updates", icon: "refresh" },
+  { id: "privacy", zh: "隐私与数据", en: "Privacy", icon: "shield" },
 ];
 
 const LOOKS = {
-  "herdr-plus": "Herdr Plus",
-  main: "Herdr 原版",
-  terminals: "极简终端",
-  win98: "Herdr 98",
+  "herdr-plus": { zh: "Herdr Plus", en: "Herdr Plus" },
+  main: { zh: "Herdr 原版", en: "Herdr" },
+  terminals: { zh: "极简终端", en: "Terminals" },
+  win98: { zh: "Herdr 98", en: "Herdr 98" },
 };
 
-const THEMES_ZH = {
-  paper: "纸张浅色",
-  daylight: "日光浅色",
-  linen: "亚麻暖白",
-  graphite: "石墨黑",
-  ink: "深墨蓝",
-  moss: "苔藓绿",
-  "atom-one-dark": "Atom One Dark",
+const THEME_LABELS = {
+  paper: { zh: "纸张浅色", en: "Paper" },
+  daylight: { zh: "日光浅色", en: "Daylight" },
+  linen: { zh: "亚麻暖白", en: "Linen" },
+  graphite: { zh: "石墨黑", en: "Graphite" },
+  ink: { zh: "深墨蓝", en: "Ink" },
+  moss: { zh: "苔藓绿", en: "Moss" },
+  "atom-one-dark": { zh: "Atom One Dark", en: "Atom One Dark" },
 };
 
-const APPEARANCES = [
-  [null, "跟随系统"],
-  ["light", "浅色"],
-  ["dark", "深色"],
+const LANGUAGES = [
+  ["zh", "简体中文"],
+  ["en", "English"],
 ];
 
 const DEFAULT_FONT = "JetBrains Mono";
@@ -62,16 +62,17 @@ const DEFAULT_UI_FONT = "Geist";
 function machineStateLabel(st) {
   const clean = String(st ?? "unknown").replace(/[_-]/g, " ");
   const map = {
-    connected: "已连接",
-    online: "在线",
-    connecting: "连接中",
-    reconnecting: "重连中",
-    asleep: "休眠",
-    unreachable: "无法连接",
-    "needs login": "需要登录",
-    unknown: "未知",
+    connected: ["已连接", "Connected"],
+    online: ["在线", "Online"],
+    connecting: ["连接中", "Connecting"],
+    reconnecting: ["重连中", "Reconnecting"],
+    asleep: ["休眠", "Asleep"],
+    unreachable: ["无法连接", "Unreachable"],
+    "needs login": ["需要登录", "Needs login"],
+    unknown: ["未知", "Unknown"],
   };
-  return map[clean] ?? clean;
+  const hit = map[clean];
+  return hit ? (isEn() ? hit[1] : hit[0]) : clean;
 }
 
 export default class PlusSettings extends View {
@@ -80,11 +81,7 @@ export default class PlusSettings extends View {
     this.section = SECTIONS.some((s) => s.id === asked) ? asked : "look";
     this.picking = null;
     this.filter = "";
-    this.fontInput = InputState.new({ placeholder: "输入字体名称搜索…" });
-    this.fontInput.on("change", (_e, cx) => {
-      this.filter = this.fontInput.value();
-      cx.notify();
-    });
+    this.fontInput = this.createFontInput("");
     this.renameInput = InputState.new();
     this.renameInput.on("focus", (_e, cx) => {
       this.renameFocused = true;
@@ -138,6 +135,18 @@ export default class PlusSettings extends View {
     });
   }
 
+  createFontInput(val = "") {
+    const inp = InputState.new({
+      placeholder: tr("输入字体名称搜索…", "Search font families…"),
+      value: val,
+    });
+    inp.on("change", (_e, cx) => {
+      this.filter = this.fontInput.value();
+      cx.notify();
+    });
+    return inp;
+  }
+
   file() {
     return `${appHome()}/settings.json`;
   }
@@ -184,11 +193,13 @@ export default class PlusSettings extends View {
       let next;
       try {
         await this.load();
-        if (this.broken) return { title: "settings.json 存在语法错误，请先修复" };
+        if (this.broken) {
+          return { title: tr("settings.json 存在语法错误，请先修复", "settings.json has invalid JSON syntax") };
+        }
         next = JSON.parse(JSON.stringify(this.person));
         edit(next);
       } catch (e) {
-        return { title: "无法读取 settings.json", body: String(e?.message ?? e) };
+        return { title: tr("无法读取 settings.json", "Failed to read settings.json"), body: String(e?.message ?? e) };
       }
       try {
         await writeTextFile(this.file(), JSON.stringify(next, null, 2) + "\n", this.raw);
@@ -198,7 +209,7 @@ export default class PlusSettings extends View {
         error = e;
       }
     }
-    return { title: "未能写入 settings.json", body: String(error?.message ?? error) };
+    return { title: tr("未能写入 settings.json", "Failed to write settings.json"), body: String(error?.message ?? error) };
   }
 
   close() {
@@ -287,6 +298,39 @@ export default class PlusSettings extends View {
       .child(div().w(16).h(16).rounded(8).bg(on ? t.accent_foreground : t.muted));
   }
 
+  languagePicker(t) {
+    const cur = getLang();
+    return h_flex()
+      .p(2)
+      .gap(2)
+      .rounded(8)
+      .border_1()
+      .border_color(t.border)
+      .bg(t.background)
+      .children(
+        LANGUAGES.map(([code, label]) =>
+          div()
+            .id(`st-lang-${code}`)
+            .px(12)
+            .py(4)
+            .rounded(6)
+            .text_size(13)
+            .cursor_pointer()
+            .when(cur === code, (el) => el.bg(t.raised).text_color(t.foreground).border_1().border_color(t.border))
+            .when(cur !== code, (el) => el.text_color(t.muted).hover((s) => s.text_color(t.foreground)))
+            .on_click((_e, cx) => {
+              if (cur === code) return;
+              setLang(code);
+              const val = this.fontInput?.value() ?? "";
+              this.fontInput?.release();
+              this.fontInput = this.createFontInput(val);
+              cx.notify();
+            })
+            .child(label),
+        ),
+      );
+  }
+
   preview(t, name) {
     const row = () => div().flex().flex_row();
     const col = () => div().flex().flex_col();
@@ -346,6 +390,8 @@ export default class PlusSettings extends View {
       .children(
         names.map((name) => {
           const on = name === current;
+          const loc = LOOKS[name];
+          const label = loc ? tr(loc.zh, loc.en) : name;
           return v_flex()
             .id(`st-l-${name}`)
             .w(124)
@@ -376,15 +422,20 @@ export default class PlusSettings extends View {
               h_flex()
                 .gap(5)
                 .items_center()
-                .child(div().text_size(12.5).text_color(on ? t.foreground : t.muted).child(LOOKS[name] ?? name))
+                .child(div().text_size(12.5).text_color(on ? t.foreground : t.muted).child(label))
                 .when(on, (el) => el.child(svg(I("check")).size(12).text_color(t.accent))),
             );
         }),
       );
   }
 
-  appearancePicker(t, cx) {
+  appearancePicker(t) {
     const now = this.person.appearance ?? null;
+    const appearances = [
+      [null, tr("跟随系统", "System")],
+      ["light", tr("浅色", "Light")],
+      ["dark", tr("深色", "Dark")],
+    ];
     return h_flex()
       .p(2)
       .gap(2)
@@ -393,7 +444,7 @@ export default class PlusSettings extends View {
       .border_color(t.border)
       .bg(t.background)
       .children(
-        APPEARANCES.map(([value, label], idx) =>
+        appearances.map(([value, label], idx) =>
           div()
             .id(`st-ap-${idx}`)
             .px(12)
@@ -426,7 +477,8 @@ export default class PlusSettings extends View {
           .filter((x) => Boolean(x.light) === light && (x.name === shared("layout") || !layouts().includes(x.name)))
           .map(({ name, colors: c }) => {
             const on = name === current;
-            const label = THEMES_ZH[name] ?? name.replace(/-/g, " ");
+            const loc = THEME_LABELS[name];
+            const label = loc ? tr(loc.zh, loc.en) : name.replace(/-/g, " ");
             const dot = (color) => div().w(8).h(8).rounded(4).bg(color);
             return v_flex()
               .id(`st-t-${name}`)
@@ -543,7 +595,7 @@ export default class PlusSettings extends View {
           .h(200)
           .p(4)
           .overflow_y_scrollbar()
-          .when(!q, (el) => el.child(item(`st-fd-${which}`, `默认 (${def})`, def, (_e, cx) => choose(null, cx))))
+          .when(!q, (el) => el.child(item(`st-fd-${which}`, tr(`默认 (${def})`, `Default (${def})`), def, (_e, cx) => choose(null, cx))))
           .children(matches.map((f, i) => item(`st-fi-${which}-${i}`, f, f, (_e, cx) => choose(f, cx)))),
       );
   }
@@ -556,6 +608,10 @@ export default class PlusSettings extends View {
     const size = (key, value, d, cx) => this.change((q) => (q[key] = Math.max(8, Math.min(32, (q[key] ?? value) + d))), cx);
     const step = (key, value, d, lo, hi, cx) =>
       this.change((q) => (q[key] = Math.round(Math.max(lo, Math.min(hi, (q[key] ?? value) + d)) * 100) / 100), cx);
+    const ownHint = tr(
+      "当前布局已单独指定此项；你的设置将在其他布局中生效。",
+      "Overridden by the current layout; your setting applies to other layouts.",
+    );
     const fontRow = (which, sizeKey, title, family, def, sizeNow) =>
       v_flex()
         .w_full()
@@ -563,7 +619,7 @@ export default class PlusSettings extends View {
           this.row(
             t,
             title,
-            own(which, family, def) ? "当前布局已单独指定此项；你的设置将在其他布局中生效。" : null,
+            own(which, family, def) ? ownHint : null,
             h_flex()
               .gap(8)
               .items_center()
@@ -584,36 +640,65 @@ export default class PlusSettings extends View {
     const ligOn = Boolean(p.font_ligatures);
     return v_flex()
       .w_full()
-      .child(this.heading(t, "界面布局"))
-      .child(this.layoutPicker(t, cx))
-      .child(div().h(18))
-      .child(this.heading(t, "主题配色"))
-      .child(this.row(t, "外观模式", "选择浅色、深色或跟随系统当前外观。", this.appearancePicker(t, cx)))
-      .child(div().pt(12).pb(8).text_size(12.5).text_color(t.dim).child("针对当前正在使用的布局生效：每个布局独立保存各自的浅色与深色主题。"))
-      .child(div().pb(6).text_size(12.5).font_medium().text_color(t.muted).child("深色主题"))
-      .child(this.themePicker(t, false))
-      .child(div().pt(10).pb(6).text_size(12.5).font_medium().text_color(t.muted).child("浅色主题"))
-      .child(this.themePicker(t, true))
-      .child(div().h(18))
-      .child(this.heading(t, "缩放与字体"))
+      .child(this.heading(t, tr("界面语言 / Language", "Language / 界面语言")))
       .child(
         this.row(
           t,
-          "全局缩放",
-          "同时缩放终端、侧栏面板与界面文字。",
+          tr("显示语言", "Display Language"),
+          tr("即时切换 Herdr Plus 所有面板、菜单与命令面板语言，无需重启。", "Switch language across all Herdr Plus panels, menus, and command palette instantly."),
+          this.languagePicker(t),
+        ),
+      )
+      .child(div().h(18))
+      .child(this.heading(t, tr("界面布局", "Layout")))
+      .child(this.layoutPicker(t, cx))
+      .child(div().h(18))
+      .child(this.heading(t, tr("主题配色", "Theme")))
+      .child(
+        this.row(
+          t,
+          tr("外观模式", "Appearance"),
+          tr("选择浅色、深色或跟随系统当前外观。", "Choose light, dark, or match your system appearance."),
+          this.appearancePicker(t),
+        ),
+      )
+      .child(
+        div()
+          .pt(12)
+          .pb(8)
+          .text_size(12.5)
+          .text_color(t.dim)
+          .child(
+            tr(
+              "针对当前正在使用的布局生效：每个布局独立保存各自的浅色与深色主题。",
+              "Applies to the active layout: each layout remembers its own light and dark themes.",
+            ),
+          ),
+      )
+      .child(div().pb(6).text_size(12.5).font_medium().text_color(t.muted).child(tr("深色主题", "Dark Themes")))
+      .child(this.themePicker(t, false))
+      .child(div().pt(10).pb(6).text_size(12.5).font_medium().text_color(t.muted).child(tr("浅色主题", "Light Themes")))
+      .child(this.themePicker(t, true))
+      .child(div().h(18))
+      .child(this.heading(t, tr("缩放与字体", "Zoom & Fonts")))
+      .child(
+        this.row(
+          t,
+          tr("全局缩放", "Interface Zoom"),
+          tr("同时缩放终端、侧栏面板与界面文字。", "Scales terminals, panels, and UI typography together."),
           h_flex()
             .gap(8)
             .items_center()
             .child(this.stepper(t, "st-zoom", `${Math.round(s.zoom * 100)}%`, () => run("app.zoom_out"), () => run("app.zoom_in")))
-            .child(this.button(t, "st-zoom-reset", "重置", () => run("app.zoom_reset"))),
+            .child(this.button(t, "st-zoom-reset", tr("重置", "Reset"), () => run("app.zoom_reset"))),
         ),
       )
-      .child(fontRow("font", "font_size", "终端字体", s.font_family, DEFAULT_FONT, s.font_size))
+      .child(fontRow("font", "font_size", tr("终端字体", "Terminal Font"), s.font_family, DEFAULT_FONT, s.font_size))
       .child(
         this.row(
           t,
-          "终端字体连字",
-          "启用编程字体连字特性（如 ->、=== 连写）。",
+          tr("终端字体连字", "Font Ligatures"),
+          tr("启用编程字体连字特性（如 ->、=== 连写）。", "Enable programming ligatures such as -> and ===."),
           this.toggle(t, "st-ligatures", ligOn, (_e, cx) =>
             this.change((q) => {
               q.font_ligatures = !ligOn;
@@ -624,10 +709,13 @@ export default class PlusSettings extends View {
       .child(
         this.row(
           t,
-          "终端字重",
+          tr("终端字重", "Terminal Font Weight"),
           own("font_weight", s.font_weight, 500)
-            ? "当前布局已单独指定此项；你的设置将在其他布局中生效。"
-            : `粗体字重为 ${s.font_weight_bold ?? 700}（可在 settings.json 配置 font_weight_bold）。`,
+            ? ownHint
+            : tr(
+                `粗体字重为 ${s.font_weight_bold ?? 700}（可在 settings.json 配置 font_weight_bold）。`,
+                `Bold weight is ${s.font_weight_bold ?? 700} (set font_weight_bold in settings.json).`,
+              ),
           this.stepper(
             t,
             "st-font_weight",
@@ -639,35 +727,46 @@ export default class PlusSettings extends View {
       )
       .children(
         [
-          ["terminal_line_height", "终端行高", 0.8, 2, 0.1],
-          ["terminal_cell_width", "终端字符宽度", 0.8, 2, 0.05],
-          ["terminal_scroll_speed", "终端滚动速度", 0.1, 5, 0.1],
+          ["terminal_line_height", tr("终端行高", "Line Height"), 0.8, 2, 0.1],
+          ["terminal_cell_width", tr("终端字符宽度", "Cell Width"), 0.8, 2, 0.05],
+          ["terminal_scroll_speed", tr("终端滚动速度", "Scroll Speed"), 0.1, 5, 0.1],
         ].map(([key, title, min, max, st]) => {
           const by = (d) => (_e, cx) =>
             this.change((q) => (q[key] = Math.max(min, Math.min(max, Math.round(Math.round(((q[key] ?? s[key]) + d) / st) * st * 100) / 100))), cx);
           return this.row(
             t,
             title,
-            own(key, s[key], 1) ? "当前布局已单独指定此项；你的设置将在其他布局中生效。" : null,
+            own(key, s[key], 1) ? ownHint : null,
             this.stepper(t, `st-${key}`, `${Math.round(s[key] * 100)}%`, by(-st), by(st)),
           );
         }),
       )
-      .child(fontRow("ui_font", null, "界面字体", s.ui_font_family, DEFAULT_UI_FONT));
+      .child(fontRow("ui_font", null, tr("界面字体", "UI Font"), s.ui_font_family, DEFAULT_UI_FONT));
   }
 
   keyboard(t) {
     const choices = [
-      ["auto", "自动（美式键盘下作为 Alt）"],
-      ["on", "始终作为 Alt"],
-      ["off", "输入特殊字符"],
-      ["left", "左 Option 作为 Alt"],
-      ["right", "右 Option 作为 Alt"],
+      ["auto", tr("自动（美式键盘下作为 Alt）", "Auto (Alt on US layouts)")],
+      ["on", tr("始终作为 Alt", "Always as Alt")],
+      ["off", tr("输入特殊字符", "Type special characters")],
+      ["left", tr("左 Option 作为 Alt", "Left Option as Alt")],
+      ["right", tr("右 Option 作为 Alt", "Right Option as Alt")],
     ];
     return v_flex()
       .w_full()
-      .child(this.heading(t, "Option 键行为"))
-      .child(div().pb(12).text_size(13).text_color(t.dim).child("选择将 Option 键用作终端快捷键 (Alt)，或用于输入重音及特殊字符。"))
+      .child(this.heading(t, tr("Option 键行为", "Option Key Behavior")))
+      .child(
+        div()
+          .pb(12)
+          .text_size(13)
+          .text_color(t.dim)
+          .child(
+            tr(
+              "选择将 Option 键用作终端快捷键 (Alt)，或用于输入重音及特殊字符。",
+              "Choose whether Option acts as terminal Alt or types accented/special characters.",
+            ),
+          ),
+      )
       .children(
         choices.map(([value, label]) => {
           const on = (this.person.option_as_alt ?? "auto") === value;
@@ -696,9 +795,9 @@ export default class PlusSettings extends View {
     this.machineLoading = true;
     try {
       const r = await hc(["machine", "ls", "--json"]);
-      if (r.code !== 0) throw new Error(r.stderr || r.stdout || "无法读取远程主机列表。");
+      if (r.code !== 0) throw new Error(r.stderr || r.stdout || tr("无法读取远程主机列表。", "Failed to load machines."));
       const list = JSON.parse(r.stdout).machines;
-      if (!Array.isArray(list)) throw new Error("无法读取远程主机列表。");
+      if (!Array.isArray(list)) throw new Error(tr("无法读取远程主机列表。", "Failed to load machines."));
       this.machineList = list.filter((m) => !m.temporary);
       this.machineError = null;
     } catch (e) {
@@ -725,13 +824,19 @@ export default class PlusSettings extends View {
         try {
           payload = JSON.parse(r.stdout || r.stderr);
         } catch {}
-        if (r.code !== 0) throw new Error(payload?.error?.message || (r.stderr || r.stdout || "操作失败。").trim());
+        if (r.code !== 0) throw new Error(payload?.error?.message || (r.stderr || r.stdout || tr("操作失败。", "Action failed.")).trim());
         const message =
           action === "update"
-            ? `已更新 ${machine}${payload?.version ? ` 至 hc ${payload.version}` : ""}；原有终端继续运行。`
+            ? tr(
+                `已更新 ${machine}${payload?.version ? ` 至 hc ${payload.version}` : ""}；原有终端继续运行。`,
+                `Updated ${machine}${payload?.version ? ` to hc ${payload.version}` : ""}; running terminals stay alive.`,
+              )
             : action === "rename"
-              ? `已将 ${machine} 重命名为 ${name.trim()}。`
-              : `已移除 ${machine}；远程端上的终端将继续保持运行。`;
+              ? tr(`已将 ${machine} 重命名为 ${name.trim()}。`, `Renamed ${machine} to ${name.trim()}.`)
+              : tr(
+                  `已移除 ${machine}；远程端上的终端将继续保持运行。`,
+                  `Removed ${machine}; remote terminals will keep running.`,
+                );
         if (action === "update") this.machineResults[machine] = { message, ok: true };
         else this.machineNotice = message;
       } catch (e) {
@@ -775,14 +880,25 @@ export default class PlusSettings extends View {
     if (busy) {
       controls
         .child(svg(I("spinner")).size(12).text_color(t.working).spin(900))
-        .child(div().text_size(12).text_color(t.muted).child(busy === "update" ? "正在更新…" : busy === "rename" ? "正在重命名…" : "正在移除…"));
+        .child(
+          div()
+            .text_size(12)
+            .text_color(t.muted)
+            .child(
+              busy === "update"
+                ? tr("正在更新…", "Updating…")
+                : busy === "rename"
+                  ? tr("正在重命名…", "Renaming…")
+                  : tr("正在移除…", "Removing…"),
+            ),
+        );
     } else {
       if (this.olderCore(m.version, localVersion)) {
-        controls.child(this.button(t, `st-m-update-${m.name}`, "更新核心", (_e, cx) => this.machineAction(m.name, "update", cx)));
+        controls.child(this.button(t, `st-m-update-${m.name}`, tr("更新核心", "Update Core"), (_e, cx) => this.machineAction(m.name, "update", cx)));
       }
       for (const [action, label] of [
-        ["rename", "重命名"],
-        ["rm", "移除"],
+        ["rename", tr("重命名", "Rename")],
+        ["rm", tr("移除", "Remove")],
       ]) {
         controls.child(
           this.button(t, `st-m-${action}-${m.name}`, label, (_e, cx) => {
@@ -815,7 +931,12 @@ export default class PlusSettings extends View {
               .min_w(0)
               .gap(3)
               .child(div().text_size(14).text_color(t.foreground).child(m.name))
-              .child(div().text_size(12.5).text_color(t.dim).child(`${m.target ?? ""} · ${state} · ${m.version ? `hc ${m.version}` : "hc 版本未知"}`)),
+              .child(
+                div()
+                  .text_size(12.5)
+                  .text_color(t.dim)
+                  .child(`${m.target ?? ""} · ${state} · ${m.version ? `hc ${m.version}` : tr("hc 版本未知", "hc unknown")}`),
+              ),
           )
           .when(m.keeps_running_after_logout === false, (el) =>
             el.child(
@@ -823,7 +944,7 @@ export default class PlusSettings extends View {
                 .id(`st-m-logout-${m.name}`)
                 .text_color(t.blocked)
                 .cursor_pointer()
-                .tooltip("断开连接后智能体会停止运行，点击查看解决方案")
+                .tooltip(tr("断开连接后智能体会停止运行，点击查看解决方案", "Agents stop after disconnect; click for instructions"))
                 .on_click(() => {
                   closeOverlay(props()?.overlay);
                   run("mod.open", { name: "plus-machine-add" });
@@ -838,25 +959,37 @@ export default class PlusSettings extends View {
       row.child(
         v_flex()
           .gap(5)
-          .child(div().text_size(12.5).text_color(t.blocked).child("需要登录，请在终端执行："))
+          .child(div().text_size(12.5).text_color(t.blocked).child(tr("需要登录，请在终端执行：", "Login required — run in terminal:")))
           .child(
             h_flex()
               .gap(8)
               .items_center()
               .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.foreground).child(command))
               .child(
-                this.button(t, `st-m-login-copy-${m.name}`, this.copiedLogin === command ? "已复制" : "复制", (_e, cx) => {
-                  cx.write_to_clipboard(command);
-                  this.copiedLogin = command;
-                  cx.notify();
-                }),
+                this.button(
+                  t,
+                  `st-m-login-copy-${m.name}`,
+                  this.copiedLogin === command ? tr("已复制", "Copied") : tr("复制", "Copy"),
+                  (_e, cx) => {
+                    cx.write_to_clipboard(command);
+                    this.copiedLogin = command;
+                    cx.notify();
+                  },
+                ),
               ),
           ),
       );
     }
-    if (busy === "update") row.child(div().text_size(12.5).text_color(t.dim).child("正在推送本机 herdr-core，原有终端会继续运行。"));
+    if (busy === "update") {
+      row.child(
+        div()
+          .text_size(12.5)
+          .text_color(t.dim)
+          .child(tr("正在推送本机 herdr-core，原有终端会继续运行。", "Pushing local herdr-core; running terminals stay alive.")),
+      );
+    }
     if (edit && !busy) {
-      const cancel = this.button(t, `st-m-cancel-${m.name}`, "取消", (_e, cx) => {
+      const cancel = this.button(t, `st-m-cancel-${m.name}`, tr("取消", "Cancel"), (_e, cx) => {
         this.machineEdit = null;
         this.handle.focus();
         cx.notify();
@@ -865,21 +998,53 @@ export default class PlusSettings extends View {
         row.child(
           v_flex()
             .gap(8)
-            .child(div().text_size(12.5).text_color(t.muted).child(`确认移除 ${m.name}？远程端正在运行的终端不会终止。`))
-            .child(h_flex().gap(6).child(cancel).child(this.button(t, `st-m-confirm-${m.name}`, "确认移除", (_e, cx) => this.machineAction(m.name, "rm", cx)))),
+            .child(
+              div()
+                .text_size(12.5)
+                .text_color(t.muted)
+                .child(
+                  tr(
+                    `确认移除 ${m.name}？远程端正在运行的终端不会终止。`,
+                    `Remove ${m.name}? Remote terminals will keep running.`,
+                  ),
+                ),
+            )
+            .child(
+              h_flex()
+                .gap(6)
+                .child(cancel)
+                .child(this.button(t, `st-m-confirm-${m.name}`, tr("确认移除", "Remove"), (_e, cx) => this.machineAction(m.name, "rm", cx))),
+            ),
         );
       } else {
         row.child(
           v_flex()
             .gap(6)
-            .child(div().text_size(12).text_color(t.dim).child("新主机名称（改名后使用旧前缀的地址将失效）"))
+            .child(
+              div()
+                .text_size(12)
+                .text_color(t.dim)
+                .child(tr("新主机名称（改名后使用旧前缀的地址将失效）", "New machine name (old address prefix will change)")),
+            )
             .child(
               h_flex()
                 .gap(6)
                 .items_center()
-                .child(Input.new(this.renameInput).flex_1().min_w(0).h(32).px(10).rounded(7).border_1().border_color(this.renameFocused ? t.accent : t.input).bg(t.background).text_size(13).text_color(t.foreground))
+                .child(
+                  Input.new(this.renameInput)
+                    .flex_1()
+                    .min_w(0)
+                    .h(32)
+                    .px(10)
+                    .rounded(7)
+                    .border_1()
+                    .border_color(this.renameFocused ? t.accent : t.input)
+                    .bg(t.background)
+                    .text_size(13)
+                    .text_color(t.foreground),
+                )
                 .child(cancel)
-                .child(this.button(t, `st-m-save-${m.name}`, "保存", (_e, cx) => this.machineAction(m.name, "rename", cx, edit.name))),
+                .child(this.button(t, `st-m-save-${m.name}`, tr("保存", "Save"), (_e, cx) => this.machineAction(m.name, "rename", cx, edit.name))),
             ),
         );
       }
@@ -892,21 +1057,49 @@ export default class PlusSettings extends View {
     const version = updates().core.version;
     return v_flex()
       .w_full()
-      .child(this.heading(t, "远程主机"))
-      .child(div().pb(8).text_size(12.5).line_height("18px").text_color(t.dim).child("通过 SSH 连接远程服务器或开发机；断开连接后远程终端仍继续运行。"))
-      .child(this.row(t, "本机", `已连接 · ${version ? `hc ${version}` : "hc 版本未知"}`, div().w(7).h(7).rounded(4).bg(t.ansi2)))
+      .child(this.heading(t, tr("远程主机", "Machines")))
+      .child(
+        div()
+          .pb(8)
+          .text_size(12.5)
+          .line_height("18px")
+          .text_color(t.dim)
+          .child(
+            tr(
+              "通过 SSH 连接远程服务器或开发机；断开连接后远程终端仍继续运行。",
+              "Connect remote dev servers over SSH; remote terminals persist when disconnected.",
+            ),
+          ),
+      )
+      .child(
+        this.row(
+          t,
+          tr("本机", "Local Machine"),
+          `${tr("已连接", "Connected")} · ${version ? `hc ${version}` : tr("hc 版本未知", "hc unknown")}`,
+          div().w(7).h(7).rounded(4).bg(t.ansi2),
+        ),
+      )
       .children((this.machineList ?? []).map((m) => this.machineRow(t, m, version)))
       .when(this.machineList === null && !this.machineError, (el) =>
-        el.child(h_flex().py(14).gap(8).items_center().child(svg(I("spinner")).size(12).text_color(t.working).spin(900)).child(div().text_size(12.5).text_color(t.dim).child("正在读取远程主机…"))),
+        el.child(
+          h_flex()
+            .py(14)
+            .gap(8)
+            .items_center()
+            .child(svg(I("spinner")).size(12).text_color(t.working).spin(900))
+            .child(div().text_size(12.5).text_color(t.dim).child(tr("正在读取远程主机…", "Loading machines…"))),
+        ),
       )
-      .when(this.machineList?.length === 0, (el) => el.child(div().py(14).text_size(12.5).text_color(t.dim).child("暂未添加其他远程主机。")))
+      .when(this.machineList?.length === 0, (el) =>
+        el.child(div().py(14).text_size(12.5).text_color(t.dim).child(tr("暂未添加其他远程主机。", "No remote machines added yet."))),
+      )
       .when(Boolean(this.machineError), (el) => el.child(div().py(10).text_size(12.5).text_color(t.blocked).child(this.machineError)))
       .when(Boolean(this.machineNotice), (el) => el.child(div().py(10).text_size(12.5).text_color(t.ansi2).child(this.machineNotice)))
       .child(
         h_flex()
           .pt(16)
           .child(
-            this.button(t, "st-m-add", "添加远程主机", () => {
+            this.button(t, "st-m-add", tr("添加远程主机", "Add Machine"), () => {
               closeOverlay(props()?.overlay);
               run("mod.open", { name: "plus-machine-add" });
             }),
@@ -917,21 +1110,36 @@ export default class PlusSettings extends View {
   alerts(t) {
     const sounds = this.person.sounds ?? {};
     const on = sounds.enabled !== false;
-    const file = (f) => (f ? f.split(/[\\/]/).pop() : "Herdr 默认音效");
+    const file = (f) => (f ? f.split(/[\\/]/).pop() : tr("Herdr 默认音效", "Herdr default sound"));
     return v_flex()
       .w_full()
-      .child(this.heading(t, "提示音"))
+      .child(this.heading(t, tr("提示音", "Sounds")))
       .child(
         this.row(
           t,
-          "播放提示音",
-          "当智能体需要你确认或在后台完成任务时播放音效（角落通知始终显示）。",
+          tr("播放提示音", "Play alert sounds"),
+          tr(
+            "当智能体需要你确认或在后台完成任务时播放音效（角落通知始终显示）。",
+            "Play audio cues when an agent needs input or finishes in the background (toasts stay on).",
+          ),
           this.toggle(t, "st-sounds", on, (_e, cx) => this.change((p) => (p.sounds = { ...(p.sounds ?? {}), enabled: !on }), cx)),
         ),
       )
-      .child(this.row(t, "智能体待确认时", file(sounds.blocked), this.button(t, "st-play-blocked", "试听", () => playSound("blocked"))))
-      .child(this.row(t, "智能体完成任务时", file(sounds.done), this.button(t, "st-play-done", "试听", () => playSound("done"))))
-      .child(div().pt(12).text_size(12.5).line_height("18px").text_color(t.dim).child("想使用自定义提示音？在 settings.json 中将 sounds.done 和 sounds.blocked 指向你的 MP3 文件即可。"));
+      .child(this.row(t, tr("智能体待确认时", "When an agent needs input"), file(sounds.blocked), this.button(t, "st-play-blocked", tr("试听", "Play"), () => playSound("blocked"))))
+      .child(this.row(t, tr("智能体完成任务时", "When an agent finishes"), file(sounds.done), this.button(t, "st-play-done", tr("试听", "Play"), () => playSound("done"))))
+      .child(
+        div()
+          .pt(12)
+          .text_size(12.5)
+          .line_height("18px")
+          .text_color(t.dim)
+          .child(
+            tr(
+              "想使用自定义提示音？在 settings.json 中将 sounds.done 和 sounds.blocked 指向你的 MP3 文件即可。",
+              "Want custom sounds? Point sounds.done and sounds.blocked in settings.json to your own MP3 files.",
+            ),
+          ),
+      );
   }
 
   updates(t) {
@@ -940,17 +1148,21 @@ export default class PlusSettings extends View {
       const d = new Date(secs * 1000);
       return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
     };
-    const checked = u.checked ? ` 上次检查 ${at(u.checked)}。` : "";
-    const result = u.checking ? "正在检查更新…" : u.checked ? `已是最新版本。${checked}` : "暂未完成检查，请检查网络连接后重试。";
+    const checked = u.checked ? tr(` 上次检查 ${at(u.checked)}。`, ` Last checked at ${at(u.checked)}.`) : "";
+    const result = u.checking
+      ? tr("正在检查更新…", "Checking for updates…")
+      : u.checked
+        ? tr(`已是最新版本。${checked}`, `Up to date.${checked}`)
+        : tr("暂未完成检查，请检查网络连接后重试。", "Not checked yet — check your connection and try again.");
     const asked = this.asked && Date.now() - this.asked < 3000;
     const check = (id) =>
       !u.checks
         ? null
         : u.checking && this.asked
-          ? div().px(12).py(5).text_size(13).text_color(t.dim).child("正在检查…")
+          ? div().px(12).py(5).text_size(13).text_color(t.dim).child(tr("正在检查…", "Checking…"))
           : asked && u.checked && !u.checking
-            ? div().px(12).py(5).text_size(13).text_color(t.ansi2).child("✓ 已是最新")
-            : this.button(t, id, "立即检查", (_e, cx) => {
+            ? div().px(12).py(5).text_size(13).text_color(t.ansi2).child(tr("✓ 已是最新", "✓ Up to date"))
+            : this.button(t, id, tr("立即检查", "Check now"), (_e, cx) => {
                 this.asked = Date.now();
                 run("app.check_updates");
                 cx.notify();
@@ -970,25 +1182,37 @@ export default class PlusSettings extends View {
         .on_click(f)
         .child(label);
     const app = !u.app.updates
-      ? ["源码构建版本：请通过 Git 拉取更新。", null]
+      ? [tr("源码构建版本：请通过 Git 拉取更新。", "Built from source — pull updates via Git."), null]
       : u.app.ready
-        ? [`新版本 ${u.app.ready} 已就绪，可立即重启更新（或退出时自动更新）。`, primary("st-app-update", "重启并更新", () => run("app.update"))]
+        ? [
+            tr(`新版本 ${u.app.ready} 已就绪，可立即重启更新（或退出时自动更新）。`, `Version ${u.app.ready} is ready to install on restart.`),
+            primary("st-app-update", tr("重启并更新", "Restart & Update"), () => run("app.update")),
+          ]
         : [result, check("st-check-app")];
     const c = u.core;
     const core = c.managed
-      ? [`由 ${c.managed} 托管：请通过包管理器更新。${c.ready ? ` 已有新版本 ${c.ready}。` : ""}`, u.checks ? check("st-check-core") : null]
+      ? [
+          tr(
+            `由 ${c.managed} 托管：请通过包管理器更新。${c.ready ? ` 已有新版本 ${c.ready}。` : ""}`,
+            `Managed by ${c.managed}: update via your package manager.${c.ready ? ` ${c.ready} available.` : ""}`,
+          ),
+          u.checks ? check("st-check-core") : null,
+        ]
       : c.updating
-        ? ["正在更新…你的终端会保持运行。", null]
+        ? [tr("正在更新…你的终端会保持运行。", "Updating… your terminals stay running."), null]
         : c.error
-          ? [`更新失败：${c.error}`, primary("st-core-retry", "重试", () => run("app.update_core"))]
+          ? [tr(`更新失败：${c.error}`, `Update failed: ${c.error}`), primary("st-core-retry", tr("重试", "Retry"), () => run("app.update_core"))]
           : c.ready
-            ? [`新版本 ${c.ready} 已就绪，更新期间终端保持运行。`, primary("st-core-update", "更新 herdr-core", () => run("app.update_core"))]
+            ? [
+                tr(`新版本 ${c.ready} 已就绪，更新期间终端保持运行。`, `Version ${c.ready} is ready; terminals stay alive during update.`),
+                primary("st-core-update", tr("更新 herdr-core", "Update herdr-core"), () => run("app.update_core")),
+              ]
             : u.checks
               ? [result, check("st-check-core")]
-              : ["未检查：源码构建版本不自动检查更新。", null];
+              : [tr("未检查：源码构建版本不自动检查更新。", "Not checked: source builds do not auto-check updates."), null];
     return v_flex()
       .w_full()
-      .child(this.heading(t, "Herdr 客户端"))
+      .child(this.heading(t, tr("Herdr 客户端", "Herdr App")))
       .child(
         this.row(
           t,
@@ -998,7 +1222,7 @@ export default class PlusSettings extends View {
             .gap(8)
             .flex_none()
             .child(
-              this.button(t, "st-whats-new", "更新日志", () => {
+              this.button(t, "st-whats-new", tr("更新日志", "What's New"), () => {
                 closeOverlay(props()?.overlay);
                 run("app.whats_new");
               }),
@@ -1007,9 +1231,21 @@ export default class PlusSettings extends View {
         ),
       )
       .child(div().h(18))
-      .child(this.heading(t, "herdr-core 后台核心"))
+      .child(this.heading(t, tr("herdr-core 后台核心", "herdr-core Daemon")))
       .child(this.row(t, `herdr-core ${c.version ?? ""}`, core[0], core[1] ?? div()))
-      .child(div().pt(12).text_size(12.5).line_height("18px").text_color(t.dim).child("Herdr 每小时自动检测客户端与核心更新；herdr-core 负责托管终端进程，更新过程不会中断正在运行的终端。"));
+      .child(
+        div()
+          .pt(12)
+          .text_size(12.5)
+          .line_height("18px")
+          .text_color(t.dim)
+          .child(
+            tr(
+              "Herdr 每小时自动检测客户端与核心更新；herdr-core 负责托管终端进程，更新过程不会中断正在运行的终端。",
+              "Herdr checks for app and core updates hourly; herdr-core hosts terminal processes so updates keep terminals alive.",
+            ),
+          ),
+      );
   }
 
   report(t, id, title, about, report) {
@@ -1038,15 +1274,19 @@ export default class PlusSettings extends View {
     const s = telemetry();
     const on = s ? s.setting : this.person.telemetry !== false;
     const at = (secs) => new Date(secs * 1000).toLocaleString();
-    const why = s?.off_because ? `已通过环境变量关闭：${s.off_because}。` : null;
+    const why = s?.off_because ? tr(`已通过环境变量关闭：${s.off_because}。`, `Disabled by environment variable: ${s.off_because}.`) : null;
     const body = v_flex()
       .w_full()
-      .child(this.heading(t, "匿名使用统计"))
+      .child(this.heading(t, tr("匿名使用统计", "Anonymous Telemetry")))
       .child(
         this.row(
           t,
-          "分享匿名使用统计",
-          why ?? "每天一次：仅统计使用的智能体、功能、工作区数量及系统/版本信息；绝不采集终端内容、文件名或目录路径。",
+          tr("分享匿名使用统计", "Share anonymous usage data"),
+          why ??
+            tr(
+              "每天一次：仅统计使用的智能体、功能、工作区数量及系统/版本信息；绝不采集终端内容、文件名或目录路径。",
+              "Once daily: counts of agents, features, spaces, and OS/version only. Never terminal content, filenames, or paths.",
+            ),
           this.toggle(t, "st-telemetry", on, (_e, cx) =>
             this.change((p) => {
               if (on) p.telemetry = false;
@@ -1058,20 +1298,54 @@ export default class PlusSettings extends View {
       .child(
         this.row(
           t,
-          "发送的数据内容",
-          s && !s.sends ? "当前为源码构建，不会实际发送；但你仍可查看上报格式。" : "查看从本机发出的完整统计数据结构。",
-          this.button(t, "st-telemetry-show", this.showData ? "收起" : "查看", (_e, cx) => {
+          tr("发送的数据内容", "Inspect payload"),
+          s && !s.sends
+            ? tr("当前为源码构建，不会实际发送；但你仍可查看上报格式。", "Source builds never send telemetry; you can still inspect the format.")
+            : tr("查看从本机发出的完整统计数据结构。", "Inspect the exact reports queued or sent from this machine."),
+          this.button(t, "st-telemetry-show", this.showData ? tr("收起", "Hide") : tr("查看", "View"), (_e, cx) => {
             this.showData = !this.showData;
             cx.notify();
           }),
         ),
       );
     if (!this.showData) return body;
-    if (!s?.enabled) return body.child(div().pt(14).text_size(13).text_color(t.dim).child("已关闭匿名统计，当前未收集或发送任何数据。"));
+    if (!s?.enabled) {
+      return body.child(
+        div()
+          .pt(14)
+          .text_size(13)
+          .text_color(t.dim)
+          .child(tr("已关闭匿名统计，当前未收集或发送任何数据。", "Telemetry is off; nothing is collected or sent.")),
+      );
+    }
     return body
-      .children(s.queued.map((r, i) => this.report(t, `st-tq-${i}`, `待发送：${r.day}`, "稍后将按原样发出。", r)))
-      .when(Boolean(s.draft), (el) => el.child(this.report(t, "st-td", "今日草稿", "当天 (UTC) 结束前会持续更新，日终发出。", s.draft)))
-      .when(Boolean(s.last_sent), (el) => el.child(this.report(t, "st-tl", `上次发送：${s.last_sent.report.day}`, `发送于 ${at(s.last_sent.at)}。`, s.last_sent.report)));
+      .children(
+        s.queued.map((r, i) =>
+          this.report(t, `st-tq-${i}`, tr(`待发送：${r.day}`, `Queued: ${r.day}`), tr("稍后将按原样发出。", "Will be sent as shown."), r),
+        ),
+      )
+      .when(Boolean(s.draft), (el) =>
+        el.child(
+          this.report(
+            t,
+            "st-td",
+            tr("今日草稿", "Today's draft"),
+            tr("当天 (UTC) 结束前会持续更新，日终发出。", "Updates through the end of the UTC day."),
+            s.draft,
+          ),
+        ),
+      )
+      .when(Boolean(s.last_sent), (el) =>
+        el.child(
+          this.report(
+            t,
+            "st-tl",
+            tr(`上次发送：${s.last_sent.report.day}`, `Last sent: ${s.last_sent.report.day}`),
+            tr(`发送于 ${at(s.last_sent.at)}。`, `Sent at ${at(s.last_sent.at)}.`),
+            s.last_sent.report,
+          ),
+        ),
+      );
   }
 
   render(cx) {
@@ -1080,7 +1354,7 @@ export default class PlusSettings extends View {
     const waiting = Boolean(u.app.ready || (u.core.ready && !u.core.managed));
     const nav = v_flex()
       .flex_none()
-      .w(190)
+      .w(204)
       .p(10)
       .gap(2)
       .border_r(1)
@@ -1092,7 +1366,7 @@ export default class PlusSettings extends View {
           .pb(12)
           .items_center()
           .justify_between()
-          .child(div().text_size(16).font_semibold().text_color(t.foreground).child("设置"))
+          .child(div().text_size(16).font_semibold().text_color(t.foreground).child(tr("设置", "Settings")))
           .child(
             div()
               .id("st-esc")
@@ -1134,7 +1408,7 @@ export default class PlusSettings extends View {
               cx.notify();
             })
             .child(svg(I(s.icon)).size(15).text_color(on ? t.accent : t.dim))
-            .child(div().flex_1().text_size(13.5).text_color(on ? t.foreground : t.muted).child(s.title))
+            .child(div().flex_1().truncate().text_size(13).text_color(on ? t.foreground : t.muted).child(tr(s.zh, s.en)))
             .when(s.id === "updates" && waiting, (el) => el.child(div().w(7).h(7).rounded(4).bg(t.accent)));
         }),
       );
@@ -1180,13 +1454,13 @@ export default class PlusSettings extends View {
             v_flex()
               .gap(6)
               .child(
-                this.button(t, "st-help", "快捷键列表", () => {
+                this.button(t, "st-help", tr("快捷键列表", "Shortcuts"), () => {
                   closeOverlay(props()?.overlay);
                   run("mod.open", { name: "plus-help" });
                 }),
               )
               .child(
-                this.button(t, "st-feedback", "发送反馈", () => {
+                this.button(t, "st-feedback", tr("发送反馈", "Send Feedback"), () => {
                   closeOverlay(props()?.overlay);
                   run("app.feedback");
                 }),

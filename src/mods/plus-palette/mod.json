@@ -1,0 +1,5 @@
+{
+  "place": "none",
+  "title": "命令面板 / Command Palette",
+  "overlay": { "kind": "popup", "at": "top", "offset": 40, "width": 580 }
+}

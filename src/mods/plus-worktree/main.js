@@ -2,6 +2,7 @@ import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar } from "gpui-base";
 import { run, props, closeOverlay, theme, spaces, panes, terminals, exec, home, appHome, readTextFile, checking } from "herdr";
 import { effectiveSpaceFolder } from "./shared/utils.js";
+import { tr } from "./shared/i18n.js";
 
 function place(s, all = panes()) {
   return effectiveSpaceFolder(s, all) || null;
@@ -10,10 +11,10 @@ function place(s, all = panes()) {
 async function root(userHome) {
   const raw = await readTextFile(`${appHome()}/settings.json`);
   const directory = (raw === null ? {} : JSON.parse(raw))?.worktrees?.directory ?? "~/.herdr/worktrees";
-  if (typeof directory !== "string" || !directory.trim()) throw new Error("worktrees.directory 必须为非空路径。");
+  if (typeof directory !== "string" || !directory.trim()) throw new Error(tr("worktrees.directory 必须为非空路径。", "worktrees.directory must be a non-empty path."));
   let path = directory.replace(/\\/g, "/");
   if (path === "~" || path.startsWith("~/")) path = userHome.replace(/\\/g, "/").replace(/\/$/, "") + path.slice(1);
-  if (!path.startsWith("/") && !/^[A-Za-z]:\//.test(path)) throw new Error("worktrees.directory 必须为绝对路径或以 ~/ 开头。");
+  if (!path.startsWith("/") && !/^[A-Za-z]:\//.test(path)) throw new Error(tr("worktrees.directory 必须为绝对路径或以 ~/ 开头。", "worktrees.directory must be an absolute path or start with ~/."));
   return path.replace(/\/+$/, "");
 }
 
@@ -33,7 +34,20 @@ const slug = (branch) => {
 
 const ago = (s) => {
   const d = Date.now() / 1000 - s;
-  return d < 3600 ? `${Math.max(1, Math.round(d / 60))}分` : d < 86400 ? `${Math.round(d / 3600)}小时` : d < 86400 * 60 ? `${Math.round(d / 86400)}天` : `${Math.round(d / 86400 / 30)}个月`;
+  if (d < 3600) {
+    const m = Math.max(1, Math.round(d / 60));
+    return tr(`${m}分`, `${m}m`);
+  }
+  if (d < 86400) {
+    const h = Math.round(d / 3600);
+    return tr(`${h}小时`, `${h}h`);
+  }
+  if (d < 86400 * 60) {
+    const days = Math.round(d / 86400);
+    return tr(`${days}天`, `${days}d`);
+  }
+  const mo = Math.round(d / 86400 / 30);
+  return tr(`${mo}个月`, `${mo}mo`);
 };
 
 async function git(cwd, args, on, timeout) {
@@ -89,12 +103,12 @@ async function modules(gitDir, config, on, out = [], parent = "") {
 
 async function submodules(top, on) {
   const gitDir = await git(top, ["rev-parse", "--absolute-git-dir"], on);
-  if (!gitDir.ok) throw new Error(gitDir.err || "git rev-parse 执行失败。");
+  if (!gitDir.ok) throw new Error(gitDir.err || tr("git rev-parse 执行失败。", "git rev-parse failed."));
   const mods = await modules(gitDir.out, ["--file", `${top}/.gitmodules`], on);
   const unpushed = [];
   for (const m of mods) {
     const local = await git(gitDir.out, ["--git-dir", m.dir, "rev-list", "-n1", "--all", "--not", "--remotes", ...(m.pinned ? [m.pinned] : [])], on);
-    if (!local.ok) throw new Error(local.err || `无法检查子模块 ${m.name}。`);
+    if (!local.ok) throw new Error(local.err || tr(`无法检查子模块 ${m.name}。`, `Could not inspect submodule ${m.name}.`));
     if (local.out) unpushed.push(m.name);
   }
   return { mods, unpushed };
@@ -118,7 +132,10 @@ export default class PlusWorktree extends View {
     this.text = props()?.branch ?? "";
     this.list = undefined;
     this.at = 0;
-    this.input = InputState.new({ value: this.text, placeholder: this.opening ? "筛选工作树…" : "输入分支名称…" });
+    this.input = InputState.new({
+      value: this.text,
+      placeholder: this.opening ? tr("筛选工作树…", "Filter worktrees…") : tr("输入分支名称…", "Branch name…"),
+    });
     this.input.on("change", (_e, cx) => {
       this.text = this.input.value();
       this.error = "";
@@ -153,7 +170,7 @@ export default class PlusWorktree extends View {
           if (!result || result.code !== 0 || !result.stdout.trim()) {
             result = await exec("powershell.exe", ["-NoProfile", "-Command", "[Console]::Write($HOME)"], { on: this.on });
           }
-          if (result.code !== 0 || !result.stdout.trim()) throw new Error("无法获取远程主机的用户目录。");
+          if (result.code !== 0 || !result.stdout.trim()) throw new Error(tr("无法获取远程主机的用户目录。", "Could not resolve home directory on remote machine."));
           this.userHome = result.stdout.trim().replace(/\\/g, "/");
         }
         if (!this.opening && props()?.action !== "remove") this.root = await root(this.userHome);
@@ -209,12 +226,12 @@ export default class PlusWorktree extends View {
 
   async create() {
     const branch = this.text.trim();
-    if (!branch) return "请输入分支名称。";
+    if (!branch) return tr("请输入分支名称。", "Enter a branch name.");
     const path = `${this.root}/${this.repo.name}/${slug(branch)}`;
     const exists = (await git(this.repo.main, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], this.on)).ok;
     const add = exists ? ["worktree", "add", path, branch] : ["worktree", "add", "-b", branch, path, "HEAD"];
     const r = await git(this.repo.top, add, this.on, 600_000);
-    if (!r.ok) return r.err || "git worktree add 执行失败。";
+    if (!r.ok) return r.err || tr("git worktree add 执行失败。", "git worktree add failed.");
     const p = props();
     run("space.new", { folder: path, machine: this.on ?? "", tab: p.tab, argv: p.argv });
     return "";
@@ -236,17 +253,17 @@ export default class PlusWorktree extends View {
   async remove(cx) {
     const s = this.space();
     const status = await git(this.repo.top, ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain"], this.on);
-    if (!status.ok) return status.err || "git status 执行失败。";
+    if (!status.ok) return status.err || tr("git status 执行失败。", "git status failed.");
     const { mods, unpushed } = await submodules(this.repo.top, this.on);
     const changed = (status.out && !this.dirty) || unpushed.some((name) => !this.unpushed.includes(name));
     this.dirty ||= status.out !== "";
     this.unpushed = [...new Set([...this.unpushed, ...unpushed])];
-    if (changed) return "工作区刚有新改动，再次按 Enter 将继续强制移除。";
+    if (changed) return tr("工作区刚有新改动，再次按 Enter 将继续强制移除。", "New changes detected; press Enter again to force remove.");
     const list = await git(this.repo.main, ["-c", "core.quotePath=false", "worktree", "list", "--porcelain"], this.on);
-    if (!list.ok) return list.err || "git worktree list 执行失败。";
+    if (!list.ok) return list.err || tr("git worktree list 执行失败。", "git worktree list failed.");
     const checkout = list.out.split(/\n\n+/).map((record) => record.split("\n")).find(([path]) => path === `worktree ${this.repo.top}`);
     const lock = checkout?.find((field) => field === "locked" || field.startsWith("locked "));
-    if (lock) return lock === "locked" ? "该工作树已被锁定。" : `该工作树已被锁定：${lock.slice(7)}`;
+    if (lock) return lock === "locked" ? tr("该工作树已被锁定。", "This worktree is locked.") : tr(`该工作树已被锁定：${lock.slice(7)}`, `This worktree is locked: ${lock.slice(7)}`);
 
     if (s?.id) {
       const tabs = new Set(s.tabs.map((tab) => tab.id));
@@ -255,12 +272,12 @@ export default class PlusWorktree extends View {
     }
     const deadline = Date.now() + 10_000;
     while (this.closingTerminals?.size && terminals().some((t) => t.state === "live" && this.closingTerminals.has(t.address))) {
-      if (Date.now() >= deadline) return "工作区终端尚未完全退出，请按 Enter 重试。";
+      if (Date.now() >= deadline) return tr("工作区终端尚未完全退出，请按 Enter 重试。", "Workspace terminals are still closing; press Enter to retry.");
       await cx.sleep(50);
     }
     const force = this.dirty || mods.length > 0;
     const r = await git(this.repo.main, ["worktree", "remove", ...(force ? ["--force"] : []), this.repo.top], this.on, 600_000);
-    if (!r.ok) return r.err || "git worktree remove 执行失败。";
+    if (!r.ok) return r.err || tr("git worktree remove 执行失败。", "git worktree remove failed.");
     return "";
   }
 
@@ -301,14 +318,17 @@ export default class PlusWorktree extends View {
           h_flex()
             .gap(8)
             .items_center()
-            .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(c.branch ?? "游离 HEAD"))
-            .when(c.main, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child("主工作区")))
-            .when(Boolean(there), (el) => el.child(div().flex_none().text_size(11).text_color(t.accent).child("已打开")))
+            .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(c.branch ?? tr("游离 HEAD", "Detached HEAD")))
+            .when(c.main, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(tr("主工作区", "Main"))))
+            .when(Boolean(there), (el) => el.child(div().flex_none().text_size(11).text_color(t.accent).child(tr("已打开", "Open"))))
             .when(!there && c.at > 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(ago(c.at)))),
         )
         .child(div().truncate().text_size(11.5).text_color(t.dim).child(tilde(c.path, this.userHome ?? "")));
     };
-    const count = rows.length === all.length ? `共 ${all.length} 个工作树` : `${rows.length}/${all.length} 个工作树`;
+    const count =
+      rows.length === all.length
+        ? tr(`共 ${all.length} 个工作树`, `${all.length} ${all.length === 1 ? "worktree" : "worktrees"}`)
+        : tr(`${rows.length}/${all.length} 个工作树`, `${rows.length}/${all.length} worktrees`);
     return v_flex()
       .id("plus-worktree")
       .track_focus(this.handle)
@@ -318,9 +338,9 @@ export default class PlusWorktree extends View {
       .gap(10)
       .bg(t.popover)
       .text_size(13)
-      .child(h_flex().child(div().flex_1().font_semibold().text_color(t.foreground).child(`打开 Git 工作树${r ? ` · ${r.name}` : ""}`)).child(div().text_size(11).text_color(t.dim).child(r ? count : "")))
-      .when(r === undefined || (r && this.list === undefined), (el) => el.child(div().text_color(t.muted).child("正在加载…")))
-      .when(r === null, (el) => el.child(div().text_color(t.muted).child(`${this.folder ? tilde(this.folder, this.userHome ?? "") : "当前目录"} 不在 Git 仓库中。`)))
+      .child(h_flex().child(div().flex_1().font_semibold().text_color(t.foreground).child(tr(`打开 Git 工作树${r ? ` · ${r.name}` : ""}`, `Open Git Worktree${r ? ` · ${r.name}` : ""}`))).child(div().text_size(11).text_color(t.dim).child(r ? count : "")))
+      .when(r === undefined || (r && this.list === undefined), (el) => el.child(div().text_color(t.muted).child(tr("正在加载…", "Loading…"))))
+      .when(r === null, (el) => el.child(div().text_color(t.muted).child(tr(`${this.folder ? tilde(this.folder, this.userHome ?? "") : "当前目录"} 不在 Git 仓库中。`, `${this.folder ? tilde(this.folder, this.userHome ?? "") : "Current folder"} is not inside a Git repository.`))))
       .when(Boolean(r && this.list), (el) =>
         el
           .child(Input.new(this.input).h(32).px(10).items_center().rounded(6).border(1).border_color(this.inputFocused ? t.accent : t.input).bg(t.background).text_color(t.foreground))
@@ -335,12 +355,12 @@ export default class PlusWorktree extends View {
                   .size_full()
                   .overflow_y_scroll()
                   .children(rows.map(row))
-                  .when(rows.length === 0, (el) => el.child(div().p(10).text_color(t.dim).child("没有匹配的工作树。"))),
+                  .when(rows.length === 0, (el) => el.child(div().p(10).text_color(t.dim).child(tr("没有匹配的工作树。", "No matching worktrees.")))),
               )
               .child(Scrollbar.vertical("wt-list").absolute().inset_0()),
           ),
       )
-      .child(h_flex().justify_end().text_size(11).text_color(t.dim).child("↑↓ 选择 · ↵ 打开 · Esc 关闭"));
+      .child(h_flex().justify_end().text_size(11).text_color(t.dim).child(tr("↑↓ 选择 · ↵ 打开 · Esc 关闭", "↑↓ select · ↵ open · Esc close")));
   }
 
   render() {
@@ -349,17 +369,19 @@ export default class PlusWorktree extends View {
     const remove = props()?.action === "remove";
     const s = this.space();
     const r = this.repo;
-    const title = remove ? `移除工作树 ${s?.name ?? ""}？` : `新建 Git 工作树${r ? ` · ${r.name}` : ""}`;
+    const title = remove
+      ? tr(`移除工作树 ${s?.name ?? ""}？`, `Remove worktree ${s?.name ?? ""}?`)
+      : tr(`新建 Git 工作树${r ? ` · ${r.name}` : ""}`, `New Git Worktree${r ? ` · ${r.name}` : ""}`);
     const detail =
       r === undefined
-        ? "正在读取仓库信息…"
+        ? tr("正在读取仓库信息…", "Reading repository…")
         : r === null
-          ? `${this.folder ? tilde(this.folder, this.userHome) : "当前目录"} 不在 Git 仓库中。`
+          ? tr(`${this.folder ? tilde(this.folder, this.userHome ?? "") : "当前目录"} 不在 Git 仓库中。`, `${this.folder ? tilde(this.folder, this.userHome ?? "") : "Current folder"} is not inside a Git repository.`)
           : remove
             ? !r.linked
-              ? "当前是仓库主目录，不是附加工作树。"
-              : `将关闭该工作区并删除目录 ${tilde(r.top, this.userHome)}，分支本身仍保留。`
-            : `将在 ${tilde(this.root, this.userHome)}/${r.name}/ 下创建工作树并打开新工作区；已有分支将直接检出。`;
+              ? tr("当前是仓库主目录，不是附加工作树。", "This is the main repository checkout, not a linked worktree.")
+              : tr(`将关闭该工作区并删除目录 ${tilde(r.top, this.userHome ?? "")}，分支本身仍保留。`, `Closes this workspace and deletes ${tilde(r.top, this.userHome ?? "")}. The branch itself is kept.`)
+            : tr(`将在 ${tilde(this.root, this.userHome ?? "")}/${r.name}/ 下创建工作树并打开新工作区；已有分支将直接检出。`, `Creates a worktree under ${tilde(this.root, this.userHome ?? "")}/${r.name}/ in a new workspace; existing branches are checked out directly.`);
     const blocked = !r || (remove && !r.linked);
     return v_flex()
       .id("plus-worktree")
@@ -372,8 +394,8 @@ export default class PlusWorktree extends View {
       .text_size(13)
       .child(div().font_semibold().text_color(t.foreground).child(title))
       .child(div().text_color(t.muted).child(detail))
-      .when(remove && this.dirty, (el) => el.child(div().text_color(t.blocked).child("工作树包含未提交修改，移除后将丢失。")))
-      .when(remove && this.unpushed.length > 0, (el) => el.child(div().text_color(t.blocked).child(`子模块 ${this.unpushed.join(", ")} 存在未推送的提交，移除后可能丢失。`)))
+      .when(remove && this.dirty, (el) => el.child(div().text_color(t.blocked).child(tr("工作树包含未提交修改，移除后将丢失。", "This worktree has uncommitted changes that will be lost."))))
+      .when(remove && this.unpushed.length > 0, (el) => el.child(div().text_color(t.blocked).child(tr(`子模块 ${this.unpushed.join(", ")} 存在未推送的提交，移除后可能丢失。`, `Submodules ${this.unpushed.join(", ")} have unpushed commits that may be lost.`))))
       .when(!remove && !blocked, (el) =>
         el.child(
           Input.new(this.input)
@@ -396,7 +418,7 @@ export default class PlusWorktree extends View {
           .text_color(t.dim)
           .gap(6)
           .when(this.busy, (el) => el.child(div().frames(["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"], 90)))
-          .child(this.busy ? "正在处理…" : blocked ? "Esc 关闭" : remove ? "↵ 确认移除 · Esc 取消" : "↵ 创建 · Esc 取消"),
+          .child(this.busy ? tr("正在处理…", "Working…") : blocked ? tr("Esc 关闭", "Esc close") : remove ? tr("↵ 确认移除 · Esc 取消", "↵ remove · Esc cancel") : tr("↵ 创建 · Esc 取消", "↵ create · Esc cancel")),
       );
   }
 }

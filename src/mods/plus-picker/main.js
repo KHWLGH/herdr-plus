@@ -1,6 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { agents, spaces, terminals, run, hc, theme, settings, props, closeOverlay, openOverlay, shared, setShared, checking } from "herdr";
+import { tr } from "./shared/i18n.js";
 
 const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
 const PROJECT_COLORS = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
@@ -33,7 +34,12 @@ function spaceAvatar(name) {
 export default class PlusPicker extends View {
   init(_props, cx) {
     this.filter = "";
-    this.input = InputState.new({ placeholder: "搜索标签页、工作区或智能体 (↑/↓ 选择，Enter 跳转，Ctrl+D 关闭标签)…" });
+    this.input = InputState.new({
+      placeholder: tr(
+        "搜索标签页、工作区或智能体 (↑/↓ 选择，Enter 跳转，Ctrl+D 关闭标签)…",
+        "Search tabs, workspaces, or agents (↑/↓ select, Enter jump, Ctrl+D close)…",
+      ),
+    });
     this.input.on("change", (_e, cx) => {
       this.filter = this.input.value();
       this.at = this.filter ? Math.max(0, this.rows().filter((r) => r.kind !== "head").findIndex((r) => r.kind === "ctx")) : 0;
@@ -185,11 +191,21 @@ export default class PlusPicker extends View {
           .when(r === sel, (el) => el.bg(t.hover).text_color(t.foreground))
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => this.go(r, cx))
-          .child(`更早：${r.count} 个空闲工作区 ${this.showEarlier ? "▴" : "▾"}`);
+          .child(
+            tr(
+              `更早：${r.count} 个空闲工作区 ${this.showEarlier ? "▴" : "▾"}`,
+              `Earlier: ${r.count} idle ${r.count === 1 ? "workspace" : "workspaces"} ${this.showEarlier ? "▴" : "▾"}`,
+            ),
+          );
       }
       const on = r === sel;
       if (r.kind === "new" || r.kind === "space") {
-        const label = r.kind === "new" ? "在当前工作区新建标签页" : r.machine ? `在 ${r.machine} 上新建工作区` : "打开 / 新建本机工作区…";
+        const label =
+          r.kind === "new"
+            ? tr("在当前工作区新建标签页", "New tab in current workspace")
+            : r.machine
+              ? tr(`在 ${r.machine} 上新建工作区`, `New workspace on ${r.machine}`)
+              : tr("打开 / 新建本机工作区…", "Open / New local workspace…");
         return h_flex()
           .id(r.kind === "new" ? "pk-new" : `pk-space-${r.machine ?? "here"}`)
           .mx(4)
@@ -207,7 +223,7 @@ export default class PlusPicker extends View {
           .child(div().w(12).child("+"))
           .child(label);
       }
-      const who = r.mine.map((a) => a.program?.name ?? "智能体").join(" · ");
+      const who = r.mine.map((a) => a.program?.name ?? tr("智能体", "Agent")).join(" · ");
       const here = r.w.active && r.ctx.active;
       return h_flex()
         .id(`pk-${r.ctx.id}`)
@@ -223,8 +239,8 @@ export default class PlusPicker extends View {
         .on_click(() => this.go(r))
         .child(this.glyph(t, r.ctx.status))
         .child(div().flex_1().truncate().text_color(t.foreground).when(here, (d) => d.font_semibold()).child(r.ctx.name))
-        .when(r.ctx.status === "blocked", (el) => el.child(div().text_size(11).text_color(t.blocked).child("待确认")))
-        .when(r.ctx.status === "done", (el) => el.child(div().text_size(11).text_color(t.done).child("已完成")))
+        .when(r.ctx.status === "blocked", (el) => el.child(div().text_size(11).text_color(t.blocked).child(tr("待确认", "Waiting"))))
+        .when(r.ctx.status === "done", (el) => el.child(div().text_size(11).text_color(t.done).child(tr("已完成", "Done"))))
         .child(div().text_size(11).text_color(t.dim).child(who + (r.team ? `  +${r.team}` : "")));
     };
 
@@ -254,7 +270,7 @@ export default class PlusPicker extends View {
       .child(
         h_flex()
           .items_center()
-          .child(div().flex_1().text_size(15).font_semibold().text_color(t.foreground).child("快速跳转"))
+          .child(div().flex_1().text_size(15).font_semibold().text_color(t.foreground).child(tr("快速跳转", "Quick Jump")))
           .child(div().id("picker-esc").px(6).py(2).rounded(5).text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(() => this.close()).child("Esc")),
       )
       .child(

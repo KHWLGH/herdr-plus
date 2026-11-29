@@ -2,6 +2,7 @@ import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { theme, run, props, window, shared, setShared, updates, layout } from "herdr";
 import { findLayoutNode, withAlpha } from "./shared/utils.js";
+import { tr } from "./shared/i18n.js";
 
 const narrow = () => (findLayoutNode(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
 
@@ -65,12 +66,16 @@ export default class PlusChrome extends View {
         .text_size(13)
         .when(collapsed, (el) => el.px(0).items_center())
         .child(
-          row("settings", "settings", "设置", false, () => run("mod.open", { name: "plus-settings" })).when(
+          row("settings", "settings", tr("设置", "Settings"), false, () => run("mod.open", { name: "plus-settings" })).when(
             Boolean(updates().app.ready),
             (el) => el.child(collapsed ? ready.absolute().top(5).right(6) : ready),
           ),
         )
-        .child(row("machine", "plus", "添加远程主机", true, () => run("mod.open", { name: "plus-machine-add" })));
+        .child(
+          row("machine", "plus", tr("添加远程主机", "Add Machine"), true, () =>
+            run("mod.open", { name: "plus-machine-add" }),
+          ),
+        );
     }
     const w = window();
     return h_flex()
@@ -109,7 +114,7 @@ export default class PlusChrome extends View {
             "search",
             svg("mods/plus-chrome/assets/search.svg").size(15),
             () => run("mod.open", { name: "plus-picker" }),
-            "快速跳转 (Ctrl+Shift+K)",
+            tr("快速跳转 (Ctrl+Shift+K)", "Quick Jump (Ctrl+Shift+K)"),
           ),
         ),
       )
@@ -119,7 +124,7 @@ export default class PlusChrome extends View {
             "sidebar-toggle",
             svg("mods/plus-chrome/assets/sidebar.svg").size(15),
             toggleSidebar,
-            "折叠/展开侧栏 (Ctrl+Shift+B)",
+            tr("折叠/展开侧栏 (Ctrl+Shift+B)", "Toggle Sidebar (Ctrl+Shift+B)"),
           ),
         ),
       );

@@ -2,12 +2,13 @@ import { View, div, svg, image } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
 import { spaces, panes, run, openOverlay, theme, window, shared, setShared, layout, settings, notify } from "herdr";
 import { confirmIfNeeded, findLayoutNode, isTabBusy, openDiffTab, withAlpha } from "./shared/utils.js";
+import { tr } from "./shared/i18n.js";
 
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
 
 function label(tab, lead) {
   const prog = lead?.program?.name;
-  const base = tab.named ? tab.name : prog ?? "终端";
+  const base = tab.named ? tab.name : prog ?? tr("终端", "Terminal");
   if (!lead?.program?.agent) return base;
   const live = clean(lead.title);
   const path = /^[~/]|^[A-Za-z]:\\/.test((lead.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
@@ -109,14 +110,19 @@ export default class PlusTabs extends View {
 
     const closeTab = (c, name, isPinned, closeBusy) => {
       if (isPinned) {
-        notify({ title: "标签已固定", body: "请先右键取消固定后再关闭", level: "info", timeout: 1800 });
+        notify({
+          title: tr("标签已固定", "Tab is pinned"),
+          body: tr("请先右键取消固定后再关闭", "Right-click to unpin before closing"),
+          level: "info",
+          timeout: 1800,
+        });
         return;
       }
       confirmIfNeeded({
         busy: closeBusy,
-        title: `关闭运行中的标签页 "${name}"`,
-        detail: "该标签页内存在正在运行的 Agent 或前台进程，确认关闭吗？",
-        confirmText: "确认关闭",
+        title: tr(`关闭运行中的标签页 "${name}"`, `Close running tab "${name}"`),
+        detail: tr("该标签页内存在正在运行的 Agent 或前台进程，确认关闭吗？", "This tab has a running agent or foreground process. Close anyway?"),
+        confirmText: tr("确认关闭", "Close"),
         command: { name: "tab.close", args: { id: c.id, confirmed: true } },
       });
     };
@@ -203,7 +209,7 @@ export default class PlusTabs extends View {
               .text_color(t.accent),
           ),
         )
-        .child(div().max_w(isPinned ? 120 : 170).truncate().child(c.zoomed ? `${name} [放大]` : name))
+        .child(div().max_w(isPinned ? 120 : 170).truncate().child(c.zoomed ? tr(`${name} [放大]`, `${name} [Zoomed]`) : name))
         .when(c.status === "working", (el) =>
           el.child(svg("mods/plus-tabs/assets/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)),
         )
@@ -339,7 +345,7 @@ export default class PlusTabs extends View {
               .rounded(6)
               .text_color(t.muted)
               .cursor_pointer()
-              .tooltip("新建标签或启动 Agent")
+              .tooltip(tr("新建标签或启动 Agent", "New tab or launch agent"))
               .hover((s) => s.bg(t.hover).text_color(t.foreground))
               .on_mouse_down("left", (e, cx) => {
                 cx.stop_propagation();
@@ -357,7 +363,7 @@ export default class PlusTabs extends View {
           )
           .child(div().flex_1().h_full()),
       )
-      .when(enabled.includes("files"), (el) => el.child(panelButton("files", "文件", "file")))
+      .when(enabled.includes("files"), (el) => el.child(panelButton("files", tr("文件", "Files"), "file")))
       .child(
         h_flex()
           .id("panel-git")
@@ -372,7 +378,7 @@ export default class PlusTabs extends View {
           .bg(gitOn ? t.selected : t.chrome)
           .text_color(gitOn ? t.foreground : t.muted)
           .hover((s) => s.bg(t.hover))
-          .tooltip("切换右侧 Git 面板（变更与提交树）· Ctrl+点击打开全屏双栏视图")
+          .tooltip(tr("切换右侧 Git 面板（变更与提交树）· Ctrl+点击打开全屏双栏视图", "Toggle Git sidebar (changes & commit graph) · Ctrl+Click for full diff tab"))
           .on_mouse_down("left", stop)
           .on_click((e) => {
             if (e?.modifiers?.control || e?.modifiers?.shift) {
@@ -411,9 +417,9 @@ export default class PlusTabs extends View {
       )
       .when(w?.buttons, (el) =>
         el
-          .child(button("minimize", w.platform === "windows" ? svg("mods/plus-tabs/assets/win-min.svg").size(16) : "−", () => run("window.minimize"), "最小化"))
-          .child(button("maximize", w.platform === "windows" ? svg(`mods/plus-tabs/assets/${w.maximized ? "win-restore" : "win-max"}.svg`).size(16) : "□", () => run("window.maximize"), w.maximized ? "向下还原" : "最大化"))
-          .child(button("close-window", w.platform === "windows" ? svg("mods/plus-tabs/assets/win-close.svg").size(16) : svg("mods/plus-tabs/assets/close.svg").size(13), () => run("window.close"), "关闭窗口")),
+          .child(button("minimize", w.platform === "windows" ? svg("mods/plus-tabs/assets/win-min.svg").size(16) : "−", () => run("window.minimize"), tr("最小化", "Minimize")))
+          .child(button("maximize", w.platform === "windows" ? svg(`mods/plus-tabs/assets/${w.maximized ? "win-restore" : "win-max"}.svg`).size(16) : "□", () => run("window.maximize"), w.maximized ? tr("向下还原", "Restore") : tr("最大化", "Maximize")))
+          .child(button("close-window", w.platform === "windows" ? svg("mods/plus-tabs/assets/win-close.svg").size(16) : svg("mods/plus-tabs/assets/close.svg").size(13), () => run("window.close"), tr("关闭窗口", "Close Window"))),
       );
   }
 }

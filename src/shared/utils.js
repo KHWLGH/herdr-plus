@@ -13,6 +13,7 @@ import {
   notify,
   window as win,
 } from "herdr";
+import { tr } from "./i18n.js";
 
 export function isWindows() {
   const p = win()?.platform;
@@ -155,7 +156,7 @@ export function isSpaceBusy(space, allPanes) {
   return ps.some((p) => tabIds.has(p.tab) && isPaneBusy(p));
 }
 
-export function confirmIfNeeded({ busy, title, detail, confirmText = "确认继续", command, sharedAction, onConfirm }) {
+export function confirmIfNeeded({ busy, title, detail, confirmText = tr("确认继续", "Confirm"), command, sharedAction, onConfirm }) {
   if (!busy) {
     if (command) run(command.name, command.args ?? {});
     else if (sharedAction) setShared(sharedAction.key, sharedAction.value);
@@ -187,14 +188,18 @@ export function locationContext() {
 export async function openInExplorer(folder, on = null) {
   if (!folder) return;
   if (on) {
-    notify({ title: "远程目录", body: "远程主机目录暂不支持打开本地资源管理器", level: "warning" });
+    notify({
+      title: tr("远程目录", "Remote folder"),
+      body: tr("远程主机目录暂不支持打开本地资源管理器", "Cannot open a remote folder in local file explorer"),
+      level: "warning",
+    });
     return;
   }
   if (isWindows()) {
     try {
       await exec("explorer.exe", [toNativePath(folder)]);
     } catch (e) {
-      notify({ title: "打开资源管理器失败", body: String(e), level: "error" });
+      notify({ title: tr("打开资源管理器失败", "Failed to open Explorer"), body: String(e), level: "error" });
     }
   } else {
     const cmd = win()?.platform === "macos" ? "open" : "xdg-open";
@@ -205,7 +210,11 @@ export async function openInExplorer(folder, on = null) {
 export async function openInAntigravity(targetPath, on = null) {
   if (!targetPath) return;
   if (on) {
-    notify({ title: "远程目录", body: "仅支持打开本机目录", level: "warning" });
+    notify({
+      title: tr("远程目录", "Remote folder"),
+      body: tr("仅支持打开本机目录", "Only local folders can be opened"),
+      level: "warning",
+    });
     return;
   }
   const target = isWindows() ? toNativePath(targetPath) : targetPath;
@@ -215,7 +224,7 @@ export async function openInAntigravity(targetPath, on = null) {
       : await exec("agy", [target]);
     if (r.code !== 0) throw new Error(r.stderr || r.stdout || `exit ${r.code}`);
   } catch (e) {
-    notify({ title: "未能打开 Antigravity", body: String(e.message ?? e), level: "warning" });
+    notify({ title: tr("未能打开 Antigravity", "Failed to open Antigravity"), body: String(e.message ?? e), level: "warning" });
   }
 }
 
@@ -238,7 +247,7 @@ export async function openExternalTerminal(folder, on = null) {
         `Set-Location -LiteralPath '${escaped}'`,
       ]);
     } catch (e) {
-      notify({ title: "打开外部终端失败", body: String(e.message ?? e), level: "error" });
+      notify({ title: tr("打开外部终端失败", "Failed to open external terminal"), body: String(e.message ?? e), level: "error" });
     }
   }
 }
@@ -270,7 +279,11 @@ export function findTargetTerminalForSpace(spaceId) {
 export async function sendToActiveAgent(text, spaceId = null, { switchFocus = false } = {}) {
   const target = findTargetTerminalForSpace(spaceId);
   if (!target) {
-    notify({ title: "没有可用的终端或 Agent", body: "请先在当前工作区打开一个终端或 Agent", level: "warning" });
+    notify({
+      title: tr("没有可用的终端或 Agent", "No active terminal or agent"),
+      body: tr("请先在当前工作区打开一个终端或 Agent", "Open a terminal or agent in the current workspace first"),
+      level: "warning",
+    });
     return false;
   }
   try {
@@ -278,7 +291,7 @@ export async function sendToActiveAgent(text, spaceId = null, { switchFocus = fa
     if (r.code !== 0) throw new Error(r.stderr || r.stdout || `exit ${r.code}`);
     const preview = text.trim().replace(/\s+/g, " ").slice(0, 90);
     notify({
-      title: `已发送至 ${target}`,
+      title: tr(`已发送至 ${target}`, `Sent to ${target}`),
       body: preview + (text.length > 90 ? "…" : ""),
       level: "success",
       timeout: 3500,
@@ -286,7 +299,7 @@ export async function sendToActiveAgent(text, spaceId = null, { switchFocus = fa
     if (switchFocus) run("pane.focus", { terminal: target });
     return true;
   } catch (e) {
-    notify({ title: "发送到 Agent 失败", body: String(e.message ?? e), level: "error" });
+    notify({ title: tr("发送到 Agent 失败", "Failed to send to agent"), body: String(e.message ?? e), level: "error" });
     return false;
   }
 }

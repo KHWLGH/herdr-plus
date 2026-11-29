@@ -2,6 +2,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextView } from "gpui-base";
 import { hc, exec, home, readTextFile, theme, props, closeOverlay, checking } from "herdr";
 import { withAlpha } from "./shared/utils.js";
+import { tr } from "./shared/i18n.js";
 
 const I = (name) => `mods/plus-machine-add/assets/${name}.svg`;
 const shellArg = (target) => (/^[a-z0-9_@%+=:,./-]+$/i.test(target) ? target : "'" + target.replace(/'/g, "'\\''") + "'");
@@ -49,7 +50,7 @@ export default class PlusMachineAdd extends View {
     this.pending = new Set();
     this.refreshing = false;
     this.typed = "";
-    this.input = InputState.new({ placeholder: "user@host 或 SSH 别名" });
+    this.input = InputState.new({ placeholder: tr("user@host 或 SSH 别名", "user@host or SSH alias") });
     this.input.on("change", (_e, cx) => {
       this.typed = this.input.value();
       cx.notify();
@@ -125,7 +126,7 @@ export default class PlusMachineAdd extends View {
       try {
         why = r.code === 0 ? null : (JSON.parse(r.stdout || r.stderr).error ?? { message: (r.stderr || r.stdout).trim() });
       } catch {
-        why = { message: (r.stderr || r.stdout || "未响应").trim() };
+        why = { message: (r.stderr || r.stdout || tr("未响应", "No response")).trim() };
       }
       if (!why) {
         delete this.state[target];
@@ -139,9 +140,12 @@ export default class PlusMachineAdd extends View {
       ) {
         const quoted = shellArg(target);
         this.pending.add(target);
-        this.state[target] = `未能自动添加 ${target}：需要交互确认（密码、新主机密钥或安装 herdr-core）。请在终端执行 \`hc machine add ${quoted}\`。`;
+        this.state[target] = tr(
+          `未能自动添加 ${target}：需要交互确认（密码、新主机密钥或安装 herdr-core）。请在终端执行 \`hc machine add ${quoted}\`。`,
+          `Could not add ${target} automatically: interactive confirmation is required (password, host key, or herdr-core setup). Run \`hc machine add ${quoted}\` in a terminal.`,
+        );
       } else {
-        this.state[target] = why.message || "添加失败";
+        this.state[target] = why.message || tr("添加失败", "Failed to add");
       }
       await this.refresh();
       cx.notify();
@@ -168,9 +172,9 @@ export default class PlusMachineAdd extends View {
       .bg(withAlpha(t.blocked, "14"))
       .border_1()
       .border_color(withAlpha(t.blocked, "40"))
-      .child(div().text_size(12.8).font_semibold().text_color(t.foreground).child(`断开连接后 ${m.name} 上的智能体会停止`))
-      .child(div().text_size(12.5).line_height("18px").text_color(t.muted).child("当最后一个登录会话结束（如笔记本休眠）时，该服务器会终止后台进程。"))
-      .child(div().text_size(12.5).text_color(t.muted).child(`请在 ${m.name} 上执行一次以下命令启用驻留：`))
+      .child(div().text_size(12.8).font_semibold().text_color(t.foreground).child(tr(`断开连接后 ${m.name} 上的智能体会停止`, `Agents on ${m.name} will stop after disconnect`)))
+      .child(div().text_size(12.5).line_height("18px").text_color(t.muted).child(tr("当最后一个登录会话结束（如笔记本休眠）时，该服务器会终止后台进程。", "This server terminates background processes when your last login session ends (e.g. when your laptop sleeps).")))
+      .child(div().text_size(12.5).text_color(t.muted).child(tr(`请在 ${m.name} 上执行一次以下命令启用驻留：`, `Run this once on ${m.name} to enable lingering:`)))
       .child(
         h_flex()
           .gap(8)
@@ -192,7 +196,7 @@ export default class PlusMachineAdd extends View {
                 this.copiedCommand = command;
                 cx.notify();
               })
-              .child(this.copiedCommand === command ? "已复制" : "复制"),
+              .child(this.copiedCommand === command ? tr("已复制", "Copied") : tr("复制", "Copy")),
           ),
       );
   }
@@ -208,13 +212,13 @@ export default class PlusMachineAdd extends View {
       .bg(withAlpha(t.blocked, "14"))
       .border_1()
       .border_color(withAlpha(t.blocked, "40"))
-      .child(div().text_size(12.8).font_semibold().text_color(t.foreground).child(`${mac.name} 为 macOS：请授予完全磁盘访问权限`))
+      .child(div().text_size(12.8).font_semibold().text_color(t.foreground).child(tr(`${mac.name} 为 macOS：请授予完全磁盘访问权限`, `${mac.name} is macOS: grant Full Disk Access`)))
       .child(
         div()
           .text_size(12.5)
           .line_height("18px")
           .text_color(t.muted)
-          .child("读取桌面/文稿/下载目录时 macOS 会弹窗授权，请在列表中添加以下可执行文件："),
+          .child(tr("读取桌面/文稿/下载目录时 macOS 会弹窗授权，请在列表中添加以下可执行文件：", "macOS prompts for permission when accessing Desktop/Documents/Downloads. Add this executable to the list:")),
       )
       .child(div().px(8).py(4).rounded(6).bg(t.background).border_1().border_color(t.border).text_size(12).text_color(t.foreground).child(mac.core))
       .child(
@@ -240,9 +244,9 @@ export default class PlusMachineAdd extends View {
                 this.opened[target] = true;
                 cx.notify();
               })
-              .child(`在 ${mac.name} 打开系统设置`),
+              .child(tr(`在 ${mac.name} 打开系统设置`, `Open System Settings on ${mac.name}`)),
           )
-          .when(Boolean(this.opened[target]), (el) => el.child(div().text_size(12).text_color(t.dim).child("已在远程 Mac 上打开设置窗口。"))),
+          .when(Boolean(this.opened[target]), (el) => el.child(div().text_size(12).text_color(t.dim).child(tr("已在远程 Mac 上打开设置窗口。", "Opened System Settings on the remote Mac.")))),
       );
   }
 
@@ -281,7 +285,7 @@ export default class PlusMachineAdd extends View {
                 this.copiedCommand = command;
                 cx.notify();
               })
-              .child(this.copiedCommand === command ? "已复制" : "复制命令"),
+              .child(this.copiedCommand === command ? tr("已复制", "Copied") : tr("复制命令", "Copy Command")),
           ),
         ),
       );
@@ -292,9 +296,9 @@ export default class PlusMachineAdd extends View {
     const done = this.isAdded(target);
     const machine = this.added.find((m) => m.target === target || m.name === target || m.host === target);
     const right = done
-      ? h_flex().gap(5).items_center().text_size(12).text_color(t.ansi2).child(svg(I("circle-check")).size(13)).child("已添加")
+      ? h_flex().gap(5).items_center().text_size(12).text_color(t.ansi2).child(svg(I("circle-check")).size(13)).child(tr("已添加", "Added"))
       : st === "adding"
-        ? h_flex().gap(6).items_center().text_size(12).text_color(t.muted).child(svg(I("spinner")).size(12).text_color(t.working).spin(900)).child("连接中…")
+        ? h_flex().gap(6).items_center().text_size(12).text_color(t.muted).child(svg(I("spinner")).size(12).text_color(t.working).spin(900)).child(tr("连接中…", "Connecting…"))
         : div()
             .id(`ma-add-${target}`)
             .px(10)
@@ -310,7 +314,7 @@ export default class PlusMachineAdd extends View {
             .cursor_pointer()
             .hover((s) => s.bg(t.hover))
             .on_click((_e, cx) => this.add(target, cx))
-            .child("添加");
+            .child(tr("添加", "Add"));
     const idle = !done && !st;
     return v_flex()
       .flex_none()
@@ -349,7 +353,7 @@ export default class PlusMachineAdd extends View {
       .child(
         h_flex()
           .items_center()
-          .child(div().flex_1().text_size(15).font_semibold().child("添加远程主机"))
+          .child(div().flex_1().text_size(15).font_semibold().child(tr("添加远程主机", "Add Remote Machine")))
           .child(div().id("ma-esc").px(6).py(2).rounded(5).text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(() => this.close()).child("Esc")),
       )
       .child(
@@ -358,9 +362,17 @@ export default class PlusMachineAdd extends View {
           .text_size(12.8)
           .line_height("19px")
           .text_color(t.muted)
-          .child("通过 SSH 连接远程服务器、Mac 或开发机；即使本机休眠，远程主机上的智能体也会继续运行。"),
+          .child(tr("通过 SSH 连接远程服务器、Mac 或开发机；即使本机休眠，远程主机上的智能体也会继续运行。", "Connect a remote server, Mac, or dev box over SSH. Agents keep running there even when this computer sleeps.")),
       )
-      .child(div().pt(16).pb(6).text_size(11.5).font_medium().text_color(t.dim).child(hosts.length ? "来自 ~/.ssh/config 的主机" : "未在 ~/.ssh/config 中发现主机配置"))
+      .child(
+        div()
+          .pt(16)
+          .pb(6)
+          .text_size(11.5)
+          .font_medium()
+          .text_color(t.dim)
+          .child(hosts.length ? tr("来自 ~/.ssh/config 的主机", "Hosts from ~/.ssh/config") : tr("未在 ~/.ssh/config 中发现主机配置", "No hosts found in ~/.ssh/config")),
+      )
       .child(
         v_flex()
           .id("ma-hosts")
@@ -370,10 +382,17 @@ export default class PlusMachineAdd extends View {
           .overflow_y_scroll()
           .children(
             this.hosts === null
-              ? [div().px(10).py(8).text_size(12.5).text_color(t.dim).child("正在读取 ~/.ssh/config…")]
+              ? [div().px(10).py(8).text_size(12.5).text_color(t.dim).child(tr("正在读取 ~/.ssh/config…", "Reading ~/.ssh/config…"))]
               : hosts
                   .filter((h) => !this.isAdded(h.alias))
-                  .map((h) => this.row(t, h.alias, h.alias, [h.user, h.hostname].filter(Boolean).join("@") || (h.aliases.length ? `别名 ${h.aliases.join(", ")}` : ""))),
+                  .map((h) =>
+                    this.row(
+                      t,
+                      h.alias,
+                      h.alias,
+                      [h.user, h.hostname].filter(Boolean).join("@") || (h.aliases.length ? tr(`别名 ${h.aliases.join(", ")}`, `Alias ${h.aliases.join(", ")}`) : ""),
+                    ),
+                  ),
           ),
       )
       .when(this.added.length > 0, (el) =>
@@ -386,7 +405,7 @@ export default class PlusMachineAdd extends View {
             .children(this.added.map((m) => this.row(t, m.target, m.name, m.target))),
         ),
       )
-      .child(div().pt(14).pb(6).text_size(11.5).font_medium().text_color(t.dim).child("或直接输入 SSH 地址 (user@host)"))
+      .child(div().pt(14).pb(6).text_size(11.5).font_medium().text_color(t.dim).child(tr("或直接输入 SSH 地址 (user@host)", "Or enter an SSH target (user@host)")))
       .child(
         h_flex()
           .gap(8)
@@ -419,7 +438,7 @@ export default class PlusMachineAdd extends View {
               .when(!this.typed.trim(), (el) => el.opacity(0.4))
               .cursor_pointer()
               .on_click((_e, cx) => this.add(this.typed, cx))
-              .child("添加"),
+              .child(tr("添加", "Add")),
           ),
       )
       .when(Boolean(this.typed.trim() && this.state[this.typed.trim()]), (el) => el.child(div().pt(6).child(this.message(t, this.typed.trim()))));

@@ -2,6 +2,7 @@ import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { theme, spaces, panes, knownAgents, run, closeOverlay, props, window, keys, shared, setShared, checking } from "herdr";
 import { effectiveSpaceFolder } from "./shared/utils.js";
+import { tr } from "./shared/i18n.js";
 
 const KNOWN = "new-menu.agents";
 
@@ -105,12 +106,20 @@ export default class PlusNewMenu extends View {
         this.row(
           "terminal",
           svg("icons/shell.svg").size(14),
-          "新建终端",
+          tr("新建终端", "New Terminal"),
           () => run("tab.new", { space: space?.id, ...(folder ? { folder } : {}) }),
           shortcut("tab.new"),
         ),
       )
-      .child(div().px(9).pt(7).pb(4).text_size(11).text_color(t.dim).child("启动 Agent (按 1-9 快速启动)"))
+      .child(
+        div()
+          .px(9)
+          .pt(7)
+          .pb(4)
+          .text_size(11)
+          .text_color(t.dim)
+          .child(tr("启动 Agent (按 1-9 快速启动)", "Start Agent (press 1-9)")),
+      )
       .child(
         v_flex()
           .flex_1()
@@ -123,13 +132,23 @@ export default class PlusNewMenu extends View {
                 a.tint ? svg(a.icon).size(14).text_color(t.foreground) : image(a.icon).size(14),
                 a.name,
                 () => run("tab.new", { name: a.name, space: space?.id, ...(folder ? { folder } : {}), argv: a.run }),
-                a.installed ? (i < 9 ? String(i + 1) : "") : "未安装",
+                a.installed ? (i < 9 ? String(i + 1) : "") : tr("未安装", "Not installed"),
                 a.installed,
               ),
             ),
           )
           .when(this.failed || this.agents.length === 0, (el) =>
-            el.child(div().px(9).py(6).text_color(t.dim).child(this.failed ? "无法检测已安装的 Agent" : "正在检测已安装的 Agent…")),
+            el.child(
+              div()
+                .px(9)
+                .py(6)
+                .text_color(t.dim)
+                .child(
+                  this.failed
+                    ? tr("无法检测已安装的 Agent", "Could not detect installed agents")
+                    : tr("正在检测已安装的 Agent…", "Detecting installed agents…"),
+                ),
+            ),
           ),
       );
   }

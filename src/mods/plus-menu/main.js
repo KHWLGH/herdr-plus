@@ -19,6 +19,7 @@ import {
   syncAllSpaceFoldersFromTerminals,
   toSlash,
 } from "./shared/utils.js";
+import { tr } from "./shared/i18n.js";
 
 function place(s, ps) {
   return effectiveSpaceFolder(s, ps);
@@ -38,7 +39,7 @@ async function runGitFileAction(gitRoot, args, on, okTitle, relPath) {
     bumpGitState();
     notify({ title: okTitle, body: relPath, level: "success", timeout: 2000 });
   } catch (e) {
-    notify({ title: "Git 操作失败", body: String(e.message ?? e), level: "error" });
+    notify({ title: tr("Git 操作失败", "Git operation failed"), body: String(e.message ?? e), level: "error" });
   }
 }
 
@@ -63,42 +64,42 @@ function buildItems(p, git) {
       return [
         ...(inTab
           ? [
-              { label: "重命名分屏", cmd: "pane.rename", args: { pane: tg.pane }, icon: "square-pen" },
-              { label: "向右分屏", cmd: "pane.split", args: { direction: "right", pane: tg.pane }, icon: "split-right" },
-              { label: "向下分屏", cmd: "pane.split", args: { direction: "down", pane: tg.pane }, icon: "split-down" },
-              { label: paneObj?.zoomed ? "还原分屏大小" : "最大化分屏", cmd: "pane.zoom", args: { pane: tg.pane }, icon: paneObj?.zoomed ? "unzoom" : "zoom" },
+              { label: tr("重命名分屏", "Rename Pane"), cmd: "pane.rename", args: { pane: tg.pane }, icon: "square-pen" },
+              { label: tr("向右分屏", "Split Right"), cmd: "pane.split", args: { direction: "right", pane: tg.pane }, icon: "split-right" },
+              { label: tr("向下分屏", "Split Down"), cmd: "pane.split", args: { direction: "down", pane: tg.pane }, icon: "split-down" },
+              { label: paneObj?.zoomed ? tr("还原分屏大小", "Unzoom Pane") : tr("最大化分屏", "Zoom Pane"), cmd: "pane.zoom", args: { pane: tg.pane }, icon: paneObj?.zoomed ? "unzoom" : "zoom" },
             ]
           : []),
         ...(cwd
           ? [
               { sep: true },
-              { label: "在资源管理器中打开", fn: () => openInExplorer(cwd, machine), icon: "folder-open" },
-              { label: "在外部终端中打开", fn: () => openExternalTerminal(cwd, machine), icon: "external" },
+              { label: tr("在资源管理器中打开", "Open in Explorer"), fn: () => openInExplorer(cwd, machine), icon: "folder-open" },
+              { label: tr("在外部终端中打开", "Open in External Terminal"), fn: () => openExternalTerminal(cwd, machine), icon: "external" },
             ]
           : []),
         ...(term
           ? [
               { sep: true },
               toProgram
-                ? { label: "使用 Herdr 右键菜单", cmd: "terminal.right_click", args: { terminal: term.address, to: "menu" }, icon: "terminal" }
-                : { label: "将右键传递给终端程序", cmd: "terminal.right_click", args: { terminal: term.address, to: "program" }, icon: "terminal" },
+                ? { label: tr("使用 Herdr 右键菜单", "Use Herdr Context Menu"), cmd: "terminal.right_click", args: { terminal: term.address, to: "menu" }, icon: "terminal" }
+                : { label: tr("将右键传递给终端程序", "Pass Right-Click to Program"), cmd: "terminal.right_click", args: { terminal: term.address, to: "program" }, icon: "terminal" },
             ]
           : []),
-        ...(parent ? [{ label: `收起回父终端 (${parent.name || parent.address})`, cmd: "terminal.park", args: { terminal: term.address }, icon: "archive" }] : []),
+        ...(parent ? [{ label: tr(`收起回父终端 (${parent.name || parent.address})`, `Park to Parent (${parent.name || parent.address})`), cmd: "terminal.park", args: { terminal: term.address }, icon: "archive" }] : []),
         ...(inTab
           ? [
               { sep: true },
               {
-                label: "关闭分屏",
+                label: tr("关闭分屏", "Close Pane"),
                 shortcutCmd: "pane.close",
                 icon: "x",
                 danger: true,
                 fn: () =>
                   confirmIfNeeded({
                     busy: isPaneBusy(paneObj),
-                    title: "关闭运行中的分屏",
-                    detail: "当前分屏中有正在运行的 Agent 或程序，确定强制关闭吗？",
-                    confirmText: "确认关闭",
+                    title: tr("关闭运行中的分屏", "Close Running Pane"),
+                    detail: tr("当前分屏中有正在运行的 Agent 或程序，确定强制关闭吗？", "This pane has a running agent or program. Force close anyway?"),
+                    confirmText: tr("确认关闭", "Close"),
                     command: { name: "pane.close", args: { pane: tg.pane } },
                   }),
               },
@@ -114,7 +115,7 @@ function buildItems(p, git) {
       const folder = effectiveSpaceFolder(space, ps);
       return [
         {
-          label: isPinned ? "取消固定标签" : "固定标签",
+          label: isPinned ? tr("取消固定标签", "Unpin Tab") : tr("固定标签", "Pin Tab"),
           icon: isPinned ? "pin-off" : "pin",
           fn: () => {
             const cur = shared("plus.tabs.pinned") ?? [];
@@ -122,20 +123,20 @@ function buildItems(p, git) {
             setShared("plus.tabs.pinned", next);
           },
         },
-        { label: "重命名标签", cmd: "tab.rename", args: { id: tg.id }, icon: "square-pen" },
-        { label: "新建标签", cmd: "tab.new", args: { space: tg.space, ...(folder ? { folder } : {}) }, icon: "plus" },
+        { label: tr("重命名标签", "Rename Tab"), cmd: "tab.rename", args: { id: tg.id }, icon: "square-pen" },
+        { label: tr("新建标签", "New Tab"), cmd: "tab.new", args: { space: tg.space, ...(folder ? { folder } : {}) }, icon: "plus" },
         { sep: true },
         {
-          label: "关闭标签",
+          label: tr("关闭标签", "Close Tab"),
           shortcutCmd: "tab.close",
           icon: "x",
           danger: true,
           fn: () =>
             confirmIfNeeded({
               busy: isTabBusy(tg.id, ps),
-              title: "关闭运行中的标签页",
-              detail: "该标签页内存在正在运行的 Agent 或前台进程，确定关闭吗？",
-              confirmText: "确认关闭",
+              title: tr("关闭运行中的标签页", "Close Running Tab"),
+              detail: tr("该标签页内存在正在运行的 Agent 或前台进程，确定关闭吗？", "This tab has a running agent or foreground process. Close anyway?"),
+              confirmText: tr("确认关闭", "Close"),
               command: { name: "tab.close", args: { id: tg.id, confirmed: true } },
             }),
         },
@@ -150,9 +151,9 @@ function buildItems(p, git) {
       const machine = space?.machine ?? null;
 
       return [
-        { label: "重命名工作区", cmd: "space.rename", args: { id: tg.id }, icon: "square-pen" },
+        { label: tr("重命名工作区", "Rename Workspace"), cmd: "space.rename", args: { id: tg.id }, icon: "square-pen" },
         {
-          label: "修改 / 选择绑定目录…",
+          label: tr("修改 / 选择绑定目录…", "Change / Bind Folder…"),
           icon: "folder-plus",
           fn: () =>
             openOverlay({
@@ -166,23 +167,26 @@ function buildItems(p, git) {
         ...(liveCwd
           ? [
               {
-                label: `同步目录 (${shortPath(liveCwd)})`,
+                label: tr(`同步目录 (${shortPath(liveCwd)})`, `Sync Folder (${shortPath(liveCwd)})`),
                 icon: "refresh",
                 fn: () => {
                   setSpaceFolderOverride(tg.id, liveCwd);
-                  notify({ title: "已同步工作区目录", body: liveCwd, level: "success", timeout: 2500 });
+                  notify({ title: tr("已同步工作区目录", "Workspace folder synced"), body: liveCwd, level: "success", timeout: 2500 });
                 },
               },
             ]
           : []),
         {
-          label: "一键校准全部工作区目录",
+          label: tr("一键校准全部工作区目录", "Sync All Workspace Folders"),
           icon: "check",
           fn: () => {
             const count = syncAllSpaceFoldersFromTerminals();
             notify({
-              title: "已完成工作区目录校准",
-              body: count > 0 ? `已校准 ${count} 个工作区的绑定目录` : "所有工作区目录均已同步",
+              title: tr("已完成工作区目录校准", "Workspace folders synced"),
+              body:
+                count > 0
+                  ? tr(`已校准 ${count} 个工作区的绑定目录`, `Updated ${count} ${count === 1 ? "workspace" : "workspaces"}`)
+                  : tr("所有工作区目录均已同步", "All workspace folders are already in sync"),
               level: "info",
               timeout: 2500,
             });
@@ -191,32 +195,32 @@ function buildItems(p, git) {
         ...(folder
           ? [
               { sep: true },
-              { label: "在资源管理器中打开", icon: "folder-open", fn: () => openInExplorer(folder, machine) },
-              { label: "在 Antigravity 中打开", icon: "sparkles", fn: () => openInAntigravity(folder, machine) },
-              { label: "在外部终端中打开", icon: "external", fn: () => openExternalTerminal(folder, machine) },
+              { label: tr("在资源管理器中打开", "Open in Explorer"), icon: "folder-open", fn: () => openInExplorer(folder, machine) },
+              { label: tr("在 Antigravity 中打开", "Open in Antigravity"), icon: "sparkles", fn: () => openInAntigravity(folder, machine) },
+              { label: tr("在外部终端中打开", "Open in External Terminal"), icon: "external", fn: () => openExternalTerminal(folder, machine) },
             ]
           : []),
         ...(git
           ? [
               { sep: true },
-              { label: "新建 Git 工作树…", overlay: { mod: "plus-worktree", kind: "dialog", width: 440, height: 260, props: { space: tg.id, folder, action: "new" } }, icon: "git-branch" },
-              { label: "打开 Git 工作树…", overlay: { mod: "plus-worktree", kind: "dialog", width: 560, height: 480, props: { space: tg.id, folder, action: "open" } }, icon: "git-branch" },
+              { label: tr("新建 Git 工作树…", "New Git Worktree…"), overlay: { mod: "plus-worktree", kind: "dialog", width: 440, height: 260, props: { space: tg.id, folder, action: "new" } }, icon: "git-branch" },
+              { label: tr("打开 Git 工作树…", "Open Git Worktree…"), overlay: { mod: "plus-worktree", kind: "dialog", width: 560, height: 480, props: { space: tg.id, folder, action: "open" } }, icon: "git-branch" },
             ]
           : []),
         ...(git === "linked"
-          ? [{ label: "移除当前工作树…", overlay: { mod: "plus-worktree", kind: "dialog", width: 440, height: 260, props: { space: tg.id, folder, action: "remove" } }, icon: "git-branch" }]
+          ? [{ label: tr("移除当前工作树…", "Remove Current Worktree…"), overlay: { mod: "plus-worktree", kind: "dialog", width: 440, height: 260, props: { space: tg.id, folder, action: "remove" } }, icon: "git-branch" }]
           : []),
         { sep: true },
         {
-          label: "关闭工作区",
+          label: tr("关闭工作区", "Close Workspace"),
           icon: "x",
           danger: true,
           fn: () =>
             confirmIfNeeded({
               busy: isSpaceBusy(space, ps),
-              title: `关闭工作区 "${space?.name ?? ""}"`,
-              detail: "该工作区中存在正在运行的 Agent 或终端，关闭将终止其所有终端。",
-              confirmText: "确认关闭",
+              title: tr(`关闭工作区 "${space?.name ?? ""}"`, `Close Workspace "${space?.name ?? ""}"`),
+              detail: tr("该工作区中存在正在运行的 Agent 或终端，关闭将终止其所有终端。", "This workspace has running agents or terminals. Closing it will terminate all of them."),
+              confirmText: tr("确认关闭", "Close"),
               command: { name: "space.close", args: { id: tg.id, confirmed: true } },
             }),
         },
@@ -234,31 +238,31 @@ function buildItems(p, git) {
       const repoRel = gitInfo?.repoRel;
       const mark = gitInfo?.mark;
       const copyPathItem = {
-        label: "复制相对路径",
+        label: tr("复制相对路径", "Copy Relative Path"),
         icon: "copy",
         fn: (cx) => {
           cx?.write_to_clipboard(relPath);
-          notify({ title: "已复制相对路径", body: relPath, level: "info", timeout: 1500 });
+          notify({ title: tr("已复制相对路径", "Copied relative path"), body: relPath, level: "info", timeout: 1500 });
         },
       };
 
       if (tg.dir) {
         return [
-          { label: "发送 @目录 给 Agent", icon: "send", fn: () => sendToActiveAgent(`@${relPath}/ `, spaceId) },
+          { label: tr("发送 @目录 给 Agent", "Send @folder to Agent"), icon: "send", fn: () => sendToActiveAgent(`@${relPath}/ `, spaceId) },
           ...(inGit && repoRel !== null
             ? [
                 { sep: true },
                 ...(gitInfo?.hasFolderChanges
                   ? [
                       {
-                        label: "暂存此目录全部更改",
+                        label: tr("暂存此目录全部更改", "Stage All in Folder"),
                         icon: "plus",
-                        fn: () => runGitFileAction(gitInfo.gitRoot, ["add", "--", repoRel || "."], on, "已暂存目录更改", relPath),
+                        fn: () => runGitFileAction(gitInfo.gitRoot, ["add", "--", repoRel || "."], on, tr("已暂存目录更改", "Folder changes staged"), relPath),
                       },
                     ]
                   : []),
                 {
-                  label: "查看此目录提交历史",
+                  label: tr("查看此目录提交历史", "View Folder Commit History"),
                   icon: "clock",
                   fn: () => openDiffTab(spaceId, repoRel || ".", "history"),
                 },
@@ -266,21 +270,21 @@ function buildItems(p, git) {
             : []),
           { sep: true },
           copyPathItem,
-          ...(!on ? [{ label: "在资源管理器中打开", icon: "folder-open", fn: () => openInExplorer(absPath, on) }] : []),
+          ...(!on ? [{ label: tr("在资源管理器中打开", "Open in Explorer"), icon: "folder-open", fn: () => openInExplorer(absPath, on) }] : []),
         ];
       }
 
       return [
-        { label: "打开文件", icon: "file-text", fn: () => openViewerTabOrPane({ root, file: relPath, on, split: false }) },
-        { label: "在右侧分屏打开", icon: "split-right", fn: () => openViewerTabOrPane({ root, file: relPath, on, split: true }) },
-        { label: "发送 @路径 给 Agent", icon: "send", fn: () => sendToActiveAgent(`@${relPath} `, spaceId) },
+        { label: tr("打开文件", "Open File"), icon: "file-text", fn: () => openViewerTabOrPane({ root, file: relPath, on, split: false }) },
+        { label: tr("在右侧分屏打开", "Open in Split Right"), icon: "split-right", fn: () => openViewerTabOrPane({ root, file: relPath, on, split: true }) },
+        { label: tr("发送 @路径 给 Agent", "Send @path to Agent"), icon: "send", fn: () => sendToActiveAgent(`@${relPath} `, spaceId) },
         ...(inGit && repoRel
           ? [
               { sep: true },
               ...(mark
                 ? [
                     {
-                      label: "查看 Git 变更 (Diff)",
+                      label: tr("查看 Git 变更 (Diff)", "View Git Diff"),
                       icon: "git-compare",
                       fn: () => openDiffTab(spaceId, repoRel, mark.staged && !mark.unstaged ? "staged" : "unstaged"),
                     },
@@ -289,35 +293,35 @@ function buildItems(p, git) {
               ...(mark && (mark.unstaged || mark.untracked)
                 ? [
                     {
-                      label: "暂存文件 (Git Stage)",
+                      label: tr("暂存文件 (Git Stage)", "Stage File"),
                       icon: "plus",
-                      fn: () => runGitFileAction(gitInfo.gitRoot, ["add", "--", repoRel], on, "已暂存文件", repoRel),
+                      fn: () => runGitFileAction(gitInfo.gitRoot, ["add", "--", repoRel], on, tr("已暂存文件", "File staged"), repoRel),
                     },
                   ]
                 : []),
               ...(mark?.staged
                 ? [
                     {
-                      label: "取消暂存 (Unstage)",
+                      label: tr("取消暂存 (Unstage)", "Unstage File"),
                       icon: "minus",
-                      fn: () => runGitFileAction(gitInfo.gitRoot, ["reset", "HEAD", "--", repoRel], on, "已取消暂存", repoRel),
+                      fn: () => runGitFileAction(gitInfo.gitRoot, ["reset", "HEAD", "--", repoRel], on, tr("已取消暂存", "File unstaged"), repoRel),
                     },
                   ]
                 : []),
               ...(mark && (mark.unstaged || mark.untracked)
                 ? [
                     {
-                      label: "丢弃文件更改…",
+                      label: tr("丢弃文件更改…", "Discard Changes…"),
                       icon: "discard",
                       danger: true,
                       fn: () =>
                         confirmIfNeeded({
                           busy: true,
-                          title: "丢弃文件更改",
+                          title: tr("丢弃文件更改", "Discard File Changes"),
                           detail: mark.untracked
-                            ? `将永久删除未跟踪文件 "${relPath}"，此操作不可撤销。`
-                            : `将丢弃 "${relPath}" 的未暂存修改并还原到上次提交，确定继续吗？`,
-                          confirmText: "确认丢弃",
+                            ? tr(`将永久删除未跟踪文件 "${relPath}"，此操作不可撤销。`, `This will permanently delete untracked file "${relPath}". This cannot be undone.`)
+                            : tr(`将丢弃 "${relPath}" 的未暂存修改并还原到上次提交，确定继续吗？`, `Discard unstaged changes to "${relPath}" and revert to the last commit?`),
+                          confirmText: tr("确认丢弃", "Discard"),
                           sharedAction: {
                             key: "plus.files.discard",
                             value: {
@@ -333,7 +337,7 @@ function buildItems(p, git) {
                   ]
                 : []),
               {
-                label: "查看文件提交历史",
+                label: tr("查看文件提交历史", "View File Commit History"),
                 icon: "clock",
                 fn: () => openDiffTab(spaceId, repoRel, "history"),
               },
@@ -341,20 +345,20 @@ function buildItems(p, git) {
           : []),
         { sep: true },
         copyPathItem,
-        ...(!on ? [{ label: "在资源管理器中打开", icon: "folder-open", fn: () => openInExplorer(root, on) }] : []),
+        ...(!on ? [{ label: tr("在资源管理器中打开", "Open in Explorer"), icon: "folder-open", fn: () => openInExplorer(root, on) }] : []),
       ];
     }
 
     default:
       return [
-        { label: "快捷键列表", icon: "terminal", fn: () => run("mod.open", { name: "plus-help" }) },
-        { label: "打开设置…", icon: "settings", fn: () => run("mod.open", { name: "plus-settings" }) },
+        { label: tr("快捷键列表", "Keyboard Shortcuts"), icon: "terminal", fn: () => run("mod.open", { name: "plus-help" }) },
+        { label: tr("打开设置…", "Open Settings…"), icon: "settings", fn: () => run("mod.open", { name: "plus-settings" }) },
         { sep: true },
-        { label: "主题：纸张浅色 (Paper)", cmd: "app.theme", args: { name: "paper" }, icon: "settings" },
-        { label: "主题：石墨黑 (Graphite)", cmd: "app.theme", args: { name: "graphite" }, icon: "settings" },
-        { label: "主题：深墨蓝 (Ink)", cmd: "app.theme", args: { name: "ink" }, icon: "settings" },
-        { label: "主题：苔藓绿 (Moss)", cmd: "app.theme", args: { name: "moss" }, icon: "settings" },
-        { label: "主题：Atom One Dark", cmd: "app.theme", args: { name: "atom-one-dark" }, icon: "settings" },
+        { label: tr("主题：纸张浅色 (Paper)", "Theme: Paper"), cmd: "app.theme", args: { name: "paper" }, icon: "settings" },
+        { label: tr("主题：石墨黑 (Graphite)", "Theme: Graphite"), cmd: "app.theme", args: { name: "graphite" }, icon: "settings" },
+        { label: tr("主题：深墨蓝 (Ink)", "Theme: Ink"), cmd: "app.theme", args: { name: "ink" }, icon: "settings" },
+        { label: tr("主题：苔藓绿 (Moss)", "Theme: Moss"), cmd: "app.theme", args: { name: "moss" }, icon: "settings" },
+        { label: tr("主题：Atom One Dark", "Theme: Atom One Dark"), cmd: "app.theme", args: { name: "atom-one-dark" }, icon: "settings" },
       ];
   }
 }

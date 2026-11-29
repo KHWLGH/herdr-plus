@@ -28,6 +28,7 @@ import {
   toSlash,
   withAlpha,
 } from "./shared/utils.js";
+import { tr } from "./shared/i18n.js";
 
 function defaultScanRoots() {
   const h = home();
@@ -38,8 +39,12 @@ function defaultScanRoots() {
 export default class PlusSpaceNew extends View {
   init(_props, cx) {
     this.filter = "";
-    this.searchInput = InputState.new({ placeholder: "搜索项目名称或路径… (↑/↓ 选择，Enter 打开)" });
-    this.taskInput = InputState.new({ placeholder: "首条任务指令（可选，留空直接进入 Agent 交互界面）…" });
+    this.searchInput = InputState.new({
+      placeholder: tr("搜索项目名称或路径… (↑/↓ 选择，Enter 打开)", "Search project name or path… (↑/↓ select, Enter open)"),
+    });
+    this.taskInput = InputState.new({
+      placeholder: tr("首条任务指令（可选，留空直接进入 Agent 交互界面）…", "Initial task prompt (optional, leave blank for interactive agent)…"),
+    });
     this.searchInput.on("change", (_e, cx) => {
       this.filter = this.searchInput.value();
       this.at = 0;
@@ -197,7 +202,7 @@ export default class PlusSpaceNew extends View {
     if (p.mode === "rebind" && p.spaceId) {
       setSpaceFolderOverride(p.spaceId, folder);
       closeOverlay(p.overlay);
-      notify({ title: "已更新工作区目录", body: shortPath(folder), level: "success", timeout: 2500 });
+      notify({ title: tr("已更新工作区目录", "Workspace folder updated"), body: shortPath(folder), level: "success", timeout: 2500 });
       return;
     }
 
@@ -225,7 +230,7 @@ export default class PlusSpaceNew extends View {
     cx.spawn(async (cx) => {
       try {
         const chosen = await pickFolder({
-          prompt: props()?.mode === "rebind" ? "绑定该目录到工作区" : "选择文件夹作为工作区",
+          prompt: props()?.mode === "rebind" ? tr("绑定该目录到工作区", "Bind folder to workspace") : tr("选择文件夹作为工作区", "Choose folder as workspace"),
         });
         if (chosen) {
           this.activateItem({ name: baseName(chosen), path: chosen, openSpace: null }, true);
@@ -246,7 +251,7 @@ export default class PlusSpaceNew extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const chosen = await pickFolder({ prompt: "添加到扫描父目录" });
+        const chosen = await pickFolder({ prompt: tr("添加到扫描父目录", "Add parent folder to scan") });
         if (chosen) {
           const cur = this.getScanRoots();
           const key = toSlash(chosen).toLowerCase();
@@ -272,7 +277,7 @@ export default class PlusSpaceNew extends View {
     if (this.at >= list.length) this.at = Math.max(0, list.length - 1);
     const targetSpace = isRebind ? spaces().find((s) => s.id === p.spaceId) : null;
     const launchChoices = [
-      { key: "terminal", name: "终端", icon: "mods/plus-space-new/assets/terminal.svg", tint: true },
+      { key: "terminal", name: tr("终端", "Terminal"), icon: "mods/plus-space-new/assets/terminal.svg", tint: true },
       ...this.agents.slice(0, 5),
     ];
     const selectedAgent = this.agents.find((a) => a.key === this.launchKey);
@@ -319,7 +324,11 @@ export default class PlusSpaceNew extends View {
               .flex_1()
               .text_size(15.5)
               .font_semibold()
-              .child(isRebind ? `修改工作区绑定目录 · ${targetSpace?.name ?? ""}` : "打开或新建项目工作区"),
+              .child(
+                isRebind
+                  ? tr(`修改工作区绑定目录 · ${targetSpace?.name ?? ""}`, `Change workspace folder · ${targetSpace?.name ?? ""}`)
+                  : tr("打开或新建项目工作区", "Open or create workspace"),
+              ),
           )
           .child(
             div()
@@ -355,7 +364,7 @@ export default class PlusSpaceNew extends View {
               .hover((s) => s.opacity(0.9))
               .on_click((_e, cx) => this.browseFolder(cx))
               .child(svg("mods/plus-space-new/assets/folder-open.svg").size(14))
-              .child(this.picking ? "等待选择…" : "浏览本地文件夹…"),
+              .child(this.picking ? tr("等待选择…", "Waiting for selection…") : tr("浏览本地文件夹…", "Browse local folder…")),
           )
           .child(
             h_flex()
@@ -374,14 +383,14 @@ export default class PlusSpaceNew extends View {
               .hover((s) => s.bg(t.hover).text_color(t.foreground))
               .on_click((_e, cx) => this.addScanRoot(cx))
               .child(svg("mods/plus-space-new/assets/plus.svg").size(13))
-              .child("添加扫描目录"),
+              .child(tr("添加扫描目录", "Add scan folder")),
           )
           .child(div().flex_1())
           .child(
             div()
               .text_size(11)
               .text_color(t.dim)
-              .child(`${list.length} 个项目`),
+              .child(tr(`${list.length} 个项目`, `${list.length} ${list.length === 1 ? "project" : "projects"}`)),
           ),
       )
       .child(
@@ -415,10 +424,21 @@ export default class PlusSpaceNew extends View {
           .overflow_y_scrollbar()
           .track_scroll(this.scroll)
           .when(this.loading && list.length === 0, (el) =>
-            el.child(div().p(12).text_size(12).text_color(t.dim).child("正在扫描项目目录…")),
+            el.child(div().p(12).text_size(12).text_color(t.dim).child(tr("正在扫描项目目录…", "Scanning project folders…"))),
           )
           .when(!this.loading && list.length === 0, (el) =>
-            el.child(div().p(12).text_size(12).text_color(t.dim).child("未找到匹配文件夹，请点击左上角「浏览本地文件夹…」直接选择")),
+            el.child(
+              div()
+                .p(12)
+                .text_size(12)
+                .text_color(t.dim)
+                .child(
+                  tr(
+                    "未找到匹配文件夹，请点击左上角「浏览本地文件夹…」直接选择",
+                    'No matching folders found. Click "Browse local folder…" above to choose one.',
+                  ),
+                ),
+            ),
           )
           .children(
             list.map((it, idx) => {
@@ -459,7 +479,7 @@ export default class PlusSpaceNew extends View {
                               .bg(t.raised)
                               .text_size(10)
                               .text_color(t.dim)
-                              .child("最近"),
+                              .child(tr("最近", "Recent")),
                           ),
                         ),
                     )
@@ -475,7 +495,7 @@ export default class PlusSpaceNew extends View {
                         .bg(withAlpha(t.ansi2, "22"))
                         .text_size(10.5)
                         .text_color(t.ansi2)
-                        .child("已打开 · 跳转"),
+                        .child(tr("已打开 · 跳转", "Open · Switch")),
                     )
                     .child(
                       div()
@@ -491,7 +511,7 @@ export default class PlusSpaceNew extends View {
                           cx.stop_propagation();
                           this.activateItem(it, true);
                         })
-                        .child("+ 副本"),
+                        .child(tr("+ 副本", "+ Duplicate")),
                     ),
                 );
             }),
@@ -508,7 +528,7 @@ export default class PlusSpaceNew extends View {
                   .gap(6)
                   .items_center()
                   .flex_wrap()
-                  .child(div().text_size(11.5).text_color(t.dim).child("新建后默认启动："))
+                  .child(div().text_size(11.5).text_color(t.dim).child(tr("新建后默认启动：", "Launch on open:")))
                   .children(
                     launchChoices.map((a) => {
                       const active = this.launchKey === a.key;

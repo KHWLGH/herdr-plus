@@ -17,6 +17,7 @@ import {
   toSlash,
   withAlpha,
 } from "./shared/utils.js";
+import { tr, getLang } from "./shared/i18n.js";
 
 const scans = (globalThis[Symbol.for("herdr.plus.repoStatus.v2")] ??= new Map());
 
@@ -93,12 +94,12 @@ const key = () => JSON.stringify(location());
 const PER_FOLDER = 500;
 const TOTAL = 5000;
 const MARK_TIPS = {
-  U: "未跟踪新文件",
-  A: "已暂存新增",
-  M: "已修改",
-  D: "已删除",
-  R: "已重命名",
-  "!": "存在合并冲突",
+  U: { zh: "未跟踪新文件", en: "Untracked" },
+  A: { zh: "已暂存新增", en: "Staged (added)" },
+  M: { zh: "已修改", en: "Modified" },
+  D: { zh: "已删除", en: "Deleted" },
+  R: { zh: "已重命名", en: "Renamed" },
+  "!": { zh: "存在合并冲突", en: "Merge conflict" },
 };
 const COLOR_PRIO = { ansi1: 4, blocked: 3, ansi4: 2, ansi2: 1 };
 
@@ -115,7 +116,7 @@ async function directory(path, on) {
       ],
       { on },
     );
-    if (r.code !== 0) throw new Error(r.stderr || "无法读取该目录");
+    if (r.code !== 0) throw new Error(r.stderr || tr("无法读取该目录", "Unable to read directory"));
     const result = JSON.parse(r.stdout || "[]");
     return Array.isArray(result) ? result : [result];
   };
@@ -126,7 +127,7 @@ async function directory(path, on) {
       ["/d", "/c", "chcp 65001>nul & dir /b /ad . 2>nul & echo //FILES//& dir /b /a-d . 2>nul & exit /b 0"],
       { cwd: toNativePath(path) },
     );
-    if (r.code !== 0) throw new Error(r.stderr || "无法读取该目录");
+    if (r.code !== 0) throw new Error(r.stderr || tr("无法读取该目录", "Unable to read directory"));
     const out = [];
     let inFiles = false;
     for (const raw of r.stdout.split(/\r?\n/)) {
@@ -152,7 +153,7 @@ async function directory(path, on) {
     if (on && String(e).includes("cannot start sh: program not found")) return windowsPowershellDir();
     throw e;
   }
-  if (r.code !== 0) throw new Error(r.stderr || "无法读取该目录");
+  if (r.code !== 0) throw new Error(r.stderr || tr("无法读取该目录", "Unable to read directory"));
   const fields = r.stdout.split("\0");
   const out = [];
   for (let i = 0; i + 1 < fields.length; i += 2) out.push({ name: fields[i + 1], dir: fields[i] === "d" });
@@ -210,17 +211,35 @@ export default class PlusFiles extends View {
     this.lastBumpAt = shared("plus.git.bump") ?? 0;
     this.lastDiscardToken = shared("plus.files.discard")?.token ?? null;
 
-    this.searchInput = InputState.new({ placeholder: "搜索文件 (支持路径模糊匹配)…" });
-    this.searchInput.on("change", (_e, cx) => {
-      this.query = this.searchInput.value().trim();
-      this.rowLimit = 400;
-      if (this.query && !this.allFiles && !this.indexing) this.loadAllFiles(cx);
-      cx.notify();
-    });
+    this.inputLang = getLang();
+    this.rebuildingInput = false;
+    this.searchFocused = false;
+    this.searchInput = this.createSearchInput("");
     if (checking()) return;
     this.wasVisible = this.isPanelVisible();
     this.refresh(cx);
     cx.timer.every(500, (cx) => this.refreshIfDue(cx));
+  }
+
+  createSearchInput(value = "") {
+    const input = InputState.new({
+      placeholder: tr("搜索文件 (支持路径模糊匹配)…", "Search files (fuzzy path match)…"),
+      value,
+    });
+    input.on("change", (_e, cx) => {
+      if (this.searchInput !== input) return;
+      this.query = input.value().trim();
+      this.rowLimit = 400;
+      if (this.query && !this.allFiles && !this.indexing) this.loadAllFiles(cx);
+      cx.notify();
+    });
+    input.on("focus", () => {
+      if (this.searchInput === input) this.searchFocused = true;
+    });
+    input.on("blur", () => {
+      if (this.searchInput === input) this.searchFocused = false;
+    });
+    return input;
   }
 
   isPanelVisible() {
@@ -571,10 +590,10 @@ export default class PlusFiles extends View {
         const r = await exec("git", args, { cwd: gitRoot, on });
         if (r.code !== 0) throw new Error(r.stderr || r.stdout || `exit ${r.code}`);
         bumpGitState();
-        notify({ title: "已丢弃文件更改", body: repoRelPath, level: "success", timeout: 2000 });
+        notify({ title: tr("已丢弃文件更改", "Changes discarded"), body: repoRelPath, level: "success", timeout: 2000 });
         if (this.current(context)) this.refresh(cx, true);
       } catch (e) {
-        notify({ title: "丢弃更改失败", body: String(e.message ?? e), level: "error" });
+        notify({ title: tr("丢弃更改失败", "Failed to discard changes"), body: String(e.message ?? e), level: "error" });
       }
     });
   }
@@ -742,24 +761,24 @@ export default class PlusFiles extends View {
         el
           .when(Boolean(mark && !ignored && mark.repoRel), (row) =>
             row.child(
-              quick("f-df-" + relPath, "git-compare", "查看 Git 变更 (Diff)", () =>
+              quick("f-df-" + relPath, "git-compare", tr("查看 Git 变更 (Diff)", "View Git diff"), () =>
                 openDiffTab(this.spaceId, mark.repoRel, mark.staged && !mark.unstaged ? "staged" : "unstaged"),
               ),
             ),
           )
           .when(Boolean(!mark && repoRel && !ignored), (row) =>
             row.child(
-              quick("f-gh-" + relPath, "clock", "查看文件 Git 提交历史", () =>
+              quick("f-gh-" + relPath, "clock", tr("查看文件 Git 提交历史", "View file Git history"), () =>
                 openDiffTab(this.spaceId, repoRel, "history"),
               ),
             ),
           )
-          .child(quick(`f-sp-${relPath}`, "split-right", "在右侧分屏打开", () => this.openFile(relPath, { splitOverride: true })))
-          .child(quick(`f-ag-${relPath}`, "send", "将 @路径 发送给 Agent", () => sendToActiveAgent(`@${relPath} `, this.spaceId))),
+          .child(quick(`f-sp-${relPath}`, "split-right", tr("在右侧分屏打开", "Open in split right"), () => this.openFile(relPath, { splitOverride: true })))
+          .child(quick(`f-ag-${relPath}`, "send", tr("将 @路径 发送给 Agent", "Send @path to Agent"), () => sendToActiveAgent(`@${relPath} `, this.spaceId))),
       )
       .when(hovered && dir && repoRel !== null && !ignored, (el) =>
         el.child(
-          quick(`f-dh-${relPath}`, "clock", "查看此目录 Git 提交历史", () =>
+          quick(`f-dh-${relPath}`, "clock", tr("查看此目录 Git 提交历史", "View folder Git history"), () =>
             openDiffTab(this.spaceId, repoRel || ".", "history"),
           ),
         ),
@@ -770,7 +789,7 @@ export default class PlusFiles extends View {
             .px(4)
             .text_size(10.5)
             .text_color(t.dim)
-            .tooltip("已被 .gitignore 忽略")
+            .tooltip(tr("已被 .gitignore 忽略", "Ignored by .gitignore"))
             .child("I"),
         ),
       )
@@ -781,7 +800,7 @@ export default class PlusFiles extends View {
             .text_size(open ? 10 : 10.5)
             .font_medium()
             .text_color(t[folderMark.colorKey] ?? t.blocked)
-            .tooltip(`包含 ${folderMark.count} 个 Git 变更文件`)
+            .tooltip(tr(`包含 ${folderMark.count} 个 Git 变更文件`, `${folderMark.count} changed ${folderMark.count === 1 ? "file" : "files"} in Git`))
             .child(open ? "●" : `● ${folderMark.count}`),
         ),
       )
@@ -792,7 +811,7 @@ export default class PlusFiles extends View {
             .text_size(11)
             .font_medium()
             .text_color(t[mark.colorKey] ?? t.blocked)
-            .tooltip(MARK_TIPS[mark.badge] ?? "Git 已修改")
+            .tooltip(MARK_TIPS[mark.badge] ? tr(MARK_TIPS[mark.badge].zh, MARK_TIPS[mark.badge].en) : tr("Git 已修改", "Git modified"))
             .child(mark.badge),
         ),
       );
@@ -857,6 +876,26 @@ export default class PlusFiles extends View {
   }
 
   render(cx) {
+    if (this.inputLang !== getLang() && !this.rebuildingInput) {
+      this.rebuildingInput = true;
+      cx.spawn(async (cx) => {
+        try {
+          await cx.sleep(1);
+          const val = this.searchInput?.value() ?? "";
+          const wasFocused = this.searchFocused;
+          const oldInput = this.searchInput;
+          const nextInput = this.createSearchInput(val);
+          this.searchInput = nextInput;
+          oldInput?.release();
+          if (wasFocused) nextInput.focus();
+          this.inputLang = getLang();
+        } finally {
+          this.rebuildingInput = false;
+          cx.notify();
+        }
+      });
+    }
+
     const visible = this.isPanelVisible();
     const becameVisible = visible && !this.wasVisible;
     this.wasVisible = visible;
@@ -918,7 +957,7 @@ export default class PlusFiles extends View {
           .items_center()
           .border_b(1)
           .border_color(t.border)
-          .child(div().font_semibold().child("文件"))
+          .child(div().font_semibold().child(tr("文件", "Files")))
           .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).tooltip(this.root || "").child(shortPath(this.root || "")))
           .when(Boolean(this.gitRoot), (el) =>
             el.child(
@@ -933,14 +972,14 @@ export default class PlusFiles extends View {
                 .text_size(10.5)
                 .text_color(this.onlyChanges ? t.foreground : changedCount > 0 ? t.accent : t.muted)
                 .cursor_pointer()
-                .tooltip("仅显示存在 Git 更改的文件")
+                .tooltip(tr("仅显示存在 Git 更改的文件", "Show only files with Git changes"))
                 .hover((s) => s.bg(t.hover).text_color(t.foreground))
                 .on_click((_e, cx) => {
                   this.onlyChanges = !this.onlyChanges;
                   this.rowLimit = 400;
                   cx.notify();
                 })
-                .child(changedCount > 0 ? `变更 (${changedCount})` : "变更"),
+                .child(changedCount > 0 ? tr(`变更 (${changedCount})`, `Changes (${changedCount})`) : tr("变更", "Changes")),
             ),
           )
           .child(
@@ -955,29 +994,29 @@ export default class PlusFiles extends View {
               .text_size(10.5)
               .text_color(t.muted)
               .cursor_pointer()
-              .tooltip("点击切换文件打开方式（新标签 / 右侧分屏）")
+              .tooltip(tr("点击切换文件打开方式（新标签 / 右侧分屏）", "Toggle open mode (Tab / Split)"))
               .hover((s) => s.bg(t.hover).text_color(t.foreground))
               .on_click((_e, cx) => {
                 this.openMode = this.openMode === "tab" ? "split" : "tab";
                 cx.notify();
               })
-              .child(this.openMode === "tab" ? "新标签" : "分屏"),
+              .child(this.openMode === "tab" ? tr("新标签", "Tab") : tr("分屏", "Split")),
           )
           .child(
-            toolBtn("files-collapse", "collapse-all", "全部折叠", (_e, cx) => {
+            toolBtn("files-collapse", "collapse-all", tr("全部折叠", "Collapse all"), (_e, cx) => {
               this.folders.clear();
               this.treeRev++;
               cx.notify();
             }),
           )
           .child(
-            toolBtn("files-refresh", "refresh", "刷新目录", (_e, cx) => {
+            toolBtn("files-refresh", "refresh", tr("刷新目录", "Refresh"), (_e, cx) => {
               this.allFiles = null;
               this.refresh(cx, true);
             }),
           )
           .when(Boolean(this.root) && !this.on, (el) =>
-            el.child(toolBtn("files-explorer", "folder-open", "在资源管理器打开", () => openInExplorer(this.root, this.on))),
+            el.child(toolBtn("files-explorer", "folder-open", tr("在资源管理器打开", "Open in Explorer"), () => openInExplorer(this.root, this.on))),
           ),
       )
       .child(
@@ -1045,7 +1084,7 @@ export default class PlusFiles extends View {
                   this.rowLimit += 400;
                   cx.notify();
                 })
-                .child(`显示更多（剩余 ${remaining} 项）…`),
+                .child(tr(`显示更多（剩余 ${remaining} 项）…`, `Show more (${remaining} remaining)…`)),
             ),
           )
           .when(rows.length === 0, (el) =>
@@ -1057,11 +1096,16 @@ export default class PlusFiles extends View {
                 .child(
                   searching
                     ? this.indexing
-                      ? "正在索引文件…"
-                      : "没有匹配的文件"
+                      ? tr("正在索引文件…", "Indexing files…")
+                      : tr("没有匹配的文件", "No matching files")
                     : this.onlyChanges
-                      ? "当前工作区无未提交变更"
-                      : this.error || (this.loading ? "正在加载文件…" : this.root ? "目录为空" : "未绑定目录"),
+                      ? tr("当前工作区无未提交变更", "No uncommitted changes in workspace")
+                      : this.error ||
+                        (this.loading
+                          ? tr("正在加载文件…", "Loading files…")
+                          : this.root
+                            ? tr("目录为空", "Empty folder")
+                            : tr("未绑定目录", "No folder bound")),
                 ),
             ),
           ),
@@ -1076,7 +1120,7 @@ export default class PlusFiles extends View {
             .border_color(t.border)
             .text_size(11)
             .text_color(t.dim)
-            .child("文件列表已限制为单目录最多 500 项、总计 5,000 项"),
+            .child(tr("文件列表已限制为单目录最多 500 项、总计 5,000 项", "List capped at 500 items per folder and 5,000 total")),
         ),
       );
   }

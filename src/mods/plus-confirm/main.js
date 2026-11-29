@@ -1,6 +1,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { run, props, closeOverlay, theme, setShared } from "herdr";
+import { tr } from "./shared/i18n.js";
 
 export default class PlusConfirm extends View {
   init(_props, cx) {
@@ -56,7 +57,7 @@ export default class PlusConfirm extends View {
       .child(
         h_flex()
           .items_center()
-          .child(div().flex_1().text_size(15).font_semibold().text_color(t.foreground).child(p.title ?? "确认操作"))
+          .child(div().flex_1().text_size(15).font_semibold().text_color(t.foreground).child(p.title ?? tr("确认操作", "Confirm Action")))
           .child(div().text_size(11).text_color(t.dim).child("Esc")),
       )
       .child(
@@ -73,8 +74,8 @@ export default class PlusConfirm extends View {
           .justify_end()
           .gap(8)
           .text_size(12.5)
-          .child(button("no", "取消", t.raised, t.foreground, () => closeOverlay(props().overlay)))
-          .child(button("yes", p.confirmText ?? "确认", t.solid, t.solid_foreground, () => this.yes())),
+          .child(button("no", tr("取消", "Cancel"), t.raised, t.foreground, () => closeOverlay(props().overlay)))
+          .child(button("yes", p.confirmText ?? tr("确认", "Confirm"), t.solid, t.solid_foreground, () => this.yes())),
       );
   }
 }

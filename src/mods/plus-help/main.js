@@ -1,66 +1,76 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { keys, props, closeOverlay, theme, checking } from "herdr";
+import { isEn, tr } from "./shared/i18n.js";
 
 const GROUPS = [
-  ["工作区", /^space\.|plus-space-new/],
-  ["标签页", /^tab\./],
-  ["分屏", /^pane\./],
-  ["智能体", /^agent\./],
-  ["终端", /^terminal\.|^send:/],
-  ["全局与视图", /./],
+  [{ zh: "工作区", en: "Workspaces" }, /^space\.|plus-space-new/],
+  [{ zh: "标签页", en: "Tabs" }, /^tab\./],
+  [{ zh: "分屏", en: "Panes" }, /^pane\./],
+  [{ zh: "智能体", en: "Agents" }, /^agent\./],
+  [{ zh: "终端", en: "Terminal" }, /^terminal\.|^send:/],
+  [{ zh: "全局与视图", en: "Global & Views" }, /./],
 ];
 
 const EXACT_LABELS = {
-  "space.next": "下一个工作区",
-  "space.prev": "上一个工作区",
-  "space.rename": "重命名当前工作区",
-  "space.new": "新建工作区",
-  "tab.new": "新建标签页",
-  "tab.close": "关闭当前标签页",
-  "tab.next": "下一个标签页",
-  "tab.prev": "上一个标签页",
-  "tab.rename": "重命名当前标签页",
-  "pane.split:right": "向右分屏",
-  "pane.split:down": "向下分屏",
-  "pane.go:left": "焦点移至左侧分屏",
-  "pane.go:right": "焦点移至右侧分屏",
-  "pane.go:up": "焦点移至上方分屏",
-  "pane.go:down": "焦点移至下方分屏",
-  "pane.swap:left": "与左侧分屏交换位置",
-  "pane.swap:right": "与右侧分屏交换位置",
-  "pane.swap:up": "与上方分屏交换位置",
-  "pane.swap:down": "与下方分屏交换位置",
-  "pane.close": "关闭当前分屏",
-  "pane.zoom": "最大化 / 还原当前分屏",
-  "agent.next": "切换到下一个智能体",
-  "agent.prev": "切换到上一个智能体",
-  "terminal.copy": "复制选中文本",
-  "terminal.paste": "粘贴剪贴板文本",
-  "terminal.paste_image": "粘贴剪贴板图片",
-  "terminal.search": "搜索终端内容",
-  "mod.open:plus-space-new": "打开 / 新建工作区",
-  "mod.open:plus-picker": "快速跳转",
-  "mod.open:picker": "快速跳转",
-  "mod.open:plus-help": "查看快捷键列表",
-  "mod.open:plus-settings": "打开设置",
-  "app.help": "查看快捷键列表",
-  "app.palette": "打开命令面板",
-  "app.settings": "打开设置",
-  "app.zoom_in": "放大界面",
-  "app.zoom_out": "缩小界面",
-  "app.zoom_reset": "重置界面缩放",
-  "layout.toggle:sidebar": "折叠 / 展开侧边栏",
-  "layout.switch": "切换界面布局",
+  "space.next": ["下一个工作区", "Next space"],
+  "space.prev": ["上一个工作区", "Previous space"],
+  "space.rename": ["重命名当前工作区", "Rename space"],
+  "space.new": ["新建工作区", "New space"],
+  "tab.new": ["新建标签页", "New tab"],
+  "tab.close": ["关闭当前标签页", "Close tab"],
+  "tab.next": ["下一个标签页", "Next tab"],
+  "tab.prev": ["上一个标签页", "Previous tab"],
+  "tab.rename": ["重命名当前标签页", "Rename tab"],
+  "pane.split:right": ["向右分屏", "Split right"],
+  "pane.split:down": ["向下分屏", "Split down"],
+  "pane.go:left": ["焦点移至左侧分屏", "Focus pane left"],
+  "pane.go:right": ["焦点移至右侧分屏", "Focus pane right"],
+  "pane.go:up": ["焦点移至上方分屏", "Focus pane up"],
+  "pane.go:down": ["焦点移至下方分屏", "Focus pane down"],
+  "pane.swap:left": ["与左侧分屏交换位置", "Swap pane left"],
+  "pane.swap:right": ["与右侧分屏交换位置", "Swap pane right"],
+  "pane.swap:up": ["与上方分屏交换位置", "Swap pane up"],
+  "pane.swap:down": ["与下方分屏交换位置", "Swap pane down"],
+  "pane.close": ["关闭当前分屏", "Close pane"],
+  "pane.zoom": ["最大化 / 还原当前分屏", "Zoom / unzoom pane"],
+  "agent.next": ["切换到下一个智能体", "Next agent"],
+  "agent.prev": ["切换到上一个智能体", "Previous agent"],
+  "terminal.copy": ["复制选中文本", "Copy selection"],
+  "terminal.paste": ["粘贴剪贴板文本", "Paste clipboard text"],
+  "terminal.paste_image": ["粘贴剪贴板图片", "Paste clipboard image"],
+  "terminal.search": ["搜索终端内容", "Search terminal"],
+  "mod.open:plus-space-new": ["打开 / 新建工作区", "Open / New workspace"],
+  "mod.open:plus-picker": ["快速跳转", "Quick jump"],
+  "mod.open:picker": ["快速跳转", "Quick jump"],
+  "mod.open:plus-palette": ["打开命令面板", "Open command palette"],
+  "mod.open:plus-help": ["查看快捷键列表", "Keyboard shortcuts"],
+  "mod.open:plus-settings": ["打开设置", "Open settings"],
+  "app.help": ["查看快捷键列表", "Keyboard shortcuts"],
+  "app.palette": ["打开命令面板", "Open command palette"],
+  "app.settings": ["打开设置", "Open settings"],
+  "app.zoom_in": ["放大界面", "Zoom in"],
+  "app.zoom_out": ["缩小界面", "Zoom out"],
+  "app.zoom_reset": ["重置界面缩放", "Reset zoom"],
+  "layout.toggle:sidebar": ["折叠 / 展开侧边栏", "Toggle sidebar"],
+  "layout.switch": ["切换界面布局", "Switch layout"],
 };
 
 function label(action) {
   if (!action) return "";
-  if (EXACT_LABELS[action]) return EXACT_LABELS[action];
-  if (action.includes("plus-diff")) return "打开 Git 视图";
-  if (action.startsWith("space.select:")) return `切换到第 ${action.split(":")[1]} 个工作区`;
-  if (action.startsWith("tab.select:")) return `切换到第 ${action.split(":")[1]} 个标签页`;
-  if (action.startsWith("send:")) return "发送控制序列 " + JSON.stringify(action.slice(5));
+  if (EXACT_LABELS[action]) return isEn() ? EXACT_LABELS[action][1] : EXACT_LABELS[action][0];
+  if (action.includes("plus-diff")) return tr("打开 Git 视图", "Open Git view");
+  if (action.startsWith("space.select:")) {
+    const n = action.split(":")[1];
+    return tr(`切换到第 ${n} 个工作区`, `Switch to space #${n}`);
+  }
+  if (action.startsWith("tab.select:")) {
+    const n = action.split(":")[1];
+    return tr(`切换到第 ${n} 个标签页`, `Switch to tab #${n}`);
+  }
+  if (action.startsWith("send:")) {
+    return tr("发送控制序列 ", "Send sequence ") + JSON.stringify(action.slice(5));
+  }
   const [name, arg] = action.split(":");
   const words = name.replace(/[._]/g, " ");
   return arg ? `${words} ${arg}` : words;
@@ -69,7 +79,7 @@ function label(action) {
 export default class PlusHelp extends View {
   init(_props, cx) {
     this.filter = "";
-    this.input = InputState.new({ placeholder: "输入快捷键或功能名称筛选…" });
+    this.input = InputState.new({ placeholder: tr("输入快捷键或功能名称筛选…", "Filter shortcuts or actions…") });
     this.input.on("change", (_e, cx) => {
       this.filter = this.input.value();
       cx.notify();
@@ -88,9 +98,9 @@ export default class PlusHelp extends View {
       return k.keys.toLowerCase().includes(f) || k.action.toLowerCase().includes(f) || label(k.action).toLowerCase().includes(f);
     });
     const seen = new Set();
-    const groups = GROUPS.map(([name, re]) => {
+    const groups = GROUPS.map(([nameObj, re]) => {
       const rows = all.filter((k) => !seen.has(k) && re.test(k.action) && (seen.add(k) || true));
-      return [name, rows];
+      return [tr(nameObj.zh, nameObj.en), rows];
     }).filter(([, rows]) => rows.length > 0);
     return v_flex()
       .id("plus-help")
@@ -109,10 +119,33 @@ export default class PlusHelp extends View {
           .h(22)
           .items_center()
           .justify_between()
-          .child(div().text_size(15).font_semibold().text_color(t.foreground).child("快捷键列表"))
-          .child(div().id("help-esc").px(6).py(2).rounded(5).text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(() => closeOverlay(props().overlay)).child("Esc")),
+          .child(div().text_size(15).font_semibold().text_color(t.foreground).child(tr("快捷键列表", "Keyboard Shortcuts")))
+          .child(
+            div()
+              .id("help-esc")
+              .px(6)
+              .py(2)
+              .rounded(5)
+              .text_size(11)
+              .text_color(t.dim)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .on_click(() => closeOverlay(props().overlay))
+              .child("Esc"),
+          ),
       )
-      .child(Input.new(this.input).h(36).flex_none().px(10).rounded(9).border_1().border_color(t.accent).bg(t.background).text_size(12.8).text_color(t.foreground))
+      .child(
+        Input.new(this.input)
+          .h(36)
+          .flex_none()
+          .px(10)
+          .rounded(9)
+          .border_1()
+          .border_color(t.accent)
+          .bg(t.background)
+          .text_size(12.8)
+          .text_color(t.foreground),
+      )
       .child(
         v_flex()
           .flex_1()
@@ -132,7 +165,12 @@ export default class PlusHelp extends View {
                       .px(8)
                       .rounded(7)
                       .items_center()
-                      .child(div().w(190).text_color(t.accent).child(k.keys + (k.section !== "global" ? "  (终端)" : "")))
+                      .child(
+                        div()
+                          .w(190)
+                          .text_color(t.accent)
+                          .child(k.keys + (k.section !== "global" ? tr("  (终端)", "  (terminal)") : "")),
+                      )
                       .child(div().text_color(t.foreground).child(label(k.action))),
                   ),
                 ),

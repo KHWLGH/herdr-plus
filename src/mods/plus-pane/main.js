@@ -2,6 +2,7 @@ import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { panes, props, run, theme, layout, spaces } from "herdr";
 import { confirmIfNeeded, effectiveSpaceFolder, isPaneBusy, openInExplorer, shortPath, withAlpha } from "./shared/utils.js";
+import { tr } from "./shared/i18n.js";
 
 function paneFrame(node) {
   if (!node || node.hidden) return null;
@@ -53,7 +54,12 @@ export default class PlusPane extends View {
     const t = theme();
     const p = this.me();
     if (!p) return div();
-    const MOD_TITLES = { "plus-viewer": "文档预览", "plus-diff": "Git", "plus-files": "文件", "plus-changes": "Git" };
+    const MOD_TITLES = {
+      "plus-viewer": tr("文档预览", "Viewer"),
+      "plus-diff": "Git",
+      "plus-files": tr("文件", "Files"),
+      "plus-changes": "Git",
+    };
     const modTitle = p.mod ? (MOD_TITLES[p.mod] ?? p.mod.replace(/^plus-/, "")) : null;
     const name =
       p.name ||
@@ -61,7 +67,7 @@ export default class PlusPane extends View {
       modTitle ||
       p.title ||
       p.program?.name ||
-      "终端";
+      tr("终端", "Terminal");
     const pic = icon(p.program, 14, t.dim);
     const st = p.status;
     const pane = p.pane;
@@ -105,25 +111,25 @@ export default class PlusPane extends View {
             .text_size(10.5)
             .font_semibold()
             .text_color(t.blocked)
-            .child("待确认"),
+            .child(tr("待确认", "Waiting")),
         ),
       )
       .when(st === "done", (el) => el.child(div().size(7).flex_none().rounded(4).bg(t.done)))
       .when(this.hovered, (el) =>
         el
           .when(Boolean(cwd) && !machine, (x) =>
-            x.child(this.btn(t, `ph-exp-${pane}`, "folder-open", "在资源管理器打开目录", () => openInExplorer(cwd, machine))),
+            x.child(this.btn(t, `ph-exp-${pane}`, "folder-open", tr("在资源管理器打开目录", "Open folder in Explorer"), () => openInExplorer(cwd, machine))),
           )
-          .child(this.btn(t, `ph-r-${pane}`, "split-right", "向右分屏", () => run("pane.split", { direction: "right", pane })))
-          .child(this.btn(t, `ph-d-${pane}`, "split-down", "向下分屏", () => run("pane.split", { direction: "down", pane })))
-          .child(this.btn(t, `ph-z-${pane}`, p.zoomed ? "unzoom" : "zoom", p.zoomed ? "还原分屏" : "最大化分屏", () => run("pane.zoom", { pane })))
+          .child(this.btn(t, `ph-r-${pane}`, "split-right", tr("向右分屏", "Split right"), () => run("pane.split", { direction: "right", pane })))
+          .child(this.btn(t, `ph-d-${pane}`, "split-down", tr("向下分屏", "Split down"), () => run("pane.split", { direction: "down", pane })))
+          .child(this.btn(t, `ph-z-${pane}`, p.zoomed ? "unzoom" : "zoom", p.zoomed ? tr("还原分屏", "Unzoom pane") : tr("最大化分屏", "Zoom pane"), () => run("pane.zoom", { pane })))
           .child(
-            this.btn(t, `ph-x-${pane}`, "close", "关闭分屏", () =>
+            this.btn(t, `ph-x-${pane}`, "close", tr("关闭分屏", "Close pane"), () =>
               confirmIfNeeded({
                 busy: isPaneBusy(p),
-                title: "关闭运行中的分屏",
-                detail: "该分屏中有正在运行的 Agent 或程序，确定强制关闭吗？",
-                confirmText: "确认关闭",
+                title: tr("关闭运行中的分屏", "Close running pane"),
+                detail: tr("该分屏中有正在运行的 Agent 或程序，确定强制关闭吗？", "An agent or program is still running in this pane. Force close it?"),
+                confirmText: tr("确认关闭", "Close"),
                 command: { name: "pane.close", args: { pane } },
               }),
             ),
