@@ -1,26 +1,30 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { spaces, panes, focused, exec, watchFolder, theme, window, checking, openOverlay } from "herdr";
+import { spaces, panes, focused, layout, exec, watchFolder, theme, window, checking, openOverlay, shared, notify } from "herdr";
 import {
   baseName,
+  bumpGitState,
   effectiveSpaceFolder,
+  findLayoutNode,
   isWindows,
   joinPath,
+  openDiffTab,
   openInExplorer,
   openViewerTabOrPane,
   sendToActiveAgent,
   shortPath,
   toNativePath,
   toSlash,
+  withAlpha,
 } from "./shared/utils.js";
 
-const scans = (globalThis[Symbol.for("herdr.plus.repoStatus.v1")] ??= new Map());
+const scans = (globalThis[Symbol.for("herdr.plus.repoStatus.v2")] ??= new Map());
 
 async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, cx, current) {
   const repo = JSON.stringify([on, root]);
   const now = Date.now();
-  for (const [key, scan] of scans) {
-    if (scan.pollAt <= now || (!scan.pollAt && scan.task.is_done())) scans.delete(key);
+  for (const [k, scan] of scans) {
+    if (scan.pollAt <= now || (!scan.pollAt && scan.task.is_done())) scans.delete(k);
   }
   while (current()) {
     let scan = scans.get(repo);
@@ -39,7 +43,17 @@ async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, 
         try {
           next.status = await exec(
             "git",
-            ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"],
+            [
+              "--no-optional-locks",
+              "-c",
+              "core.fsmonitor=false",
+              "status",
+              "--porcelain=v1",
+              "-z",
+              "--no-renames",
+              "--ignored=matching",
+              "--untracked-files=all",
+            ],
             { cwd: root, on },
           );
         } catch (error) {
@@ -71,15 +85,25 @@ function location() {
   const ps = panes();
   const pane = f?.pane ? ps.find((p) => p.pane === f.pane) : null;
   const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
-  const cwd = pane?.cwd || f?.cwd || effectiveSpaceFolder(space, ps);
-  return { cwd, on, space: space?.id };
+  const rawCwd = effectiveSpaceFolder(space, ps) || pane?.cwd || f?.cwd || "";
+  return { cwd: toSlash(rawCwd), on, space: space?.id ?? null };
 }
+
 const key = () => JSON.stringify(location());
 const PER_FOLDER = 500;
 const TOTAL = 5000;
+const MARK_TIPS = {
+  U: "未跟踪新文件",
+  A: "已暂存新增",
+  M: "已修改",
+  D: "已删除",
+  R: "已重命名",
+  "!": "存在合并冲突",
+};
+const COLOR_PRIO = { ansi1: 4, blocked: 3, ansi4: 2, ansi2: 1 };
 
 async function directory(path, on) {
-  const windowsDirectory = async () => {
+  const windowsPowershellDir = async () => {
     const r = await exec(
       "powershell",
       [
@@ -95,14 +119,37 @@ async function directory(path, on) {
     const result = JSON.parse(r.stdout || "[]");
     return Array.isArray(result) ? result : [result];
   };
-  if (!on && isWindows()) return windowsDirectory();
+
+  if (!on && isWindows()) {
+    const r = await exec(
+      "cmd",
+      ["/d", "/c", "chcp 65001>nul & dir /b /ad . 2>nul & echo //FILES//& dir /b /a-d . 2>nul & exit /b 0"],
+      { cwd: toNativePath(path) },
+    );
+    if (r.code !== 0) throw new Error(r.stderr || "无法读取该目录");
+    const out = [];
+    let inFiles = false;
+    for (const raw of r.stdout.split(/\r?\n/)) {
+      const name = raw.replace(/\r$/, "");
+      if (!name) continue;
+      if (name === "//FILES//") {
+        inFiles = true;
+        continue;
+      }
+      if (name === ".git") continue;
+      out.push({ name, dir: !inFiles });
+      if (out.length >= PER_FOLDER + 1) break;
+    }
+    return out;
+  }
+
   const script =
     'n=0; for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; name=${p##*/}; [ "$name" = .git ] && continue; if [ -d "$p" ]; then kind=d; else kind=f; fi; printf "%s\\0%s\\0" "$kind" "$name"; n=$((n+1)); [ "$n" -gt 500 ] && break; done; test -d "$1"';
   let r;
   try {
     r = await exec("sh", ["-c", script, "files", path], { on });
   } catch (e) {
-    if (on && String(e).includes("cannot start sh: program not found")) return windowsDirectory();
+    if (on && String(e).includes("cannot start sh: program not found")) return windowsPowershellDir();
     throw e;
   }
   if (r.code !== 0) throw new Error(r.stderr || "无法读取该目录");
@@ -136,37 +183,77 @@ export default class PlusFiles extends View {
     this.folders = new Set();
     this.pending = new Set();
     this.marks = {};
+    this.folderMarks = {};
+    this.changedList = [];
+    this.ignoredDirs = new Set();
+    this.ignoredFiles = new Set();
+    this.gitRoot = null;
     this.allFiles = null;
     this.indexing = false;
     this.query = "";
+    this.onlyChanges = false;
     this.openMode = "tab"; // "tab" | "split"
     this.hoveredPath = null;
     this.activeFile = null;
     this.context = null;
     this.root = null;
     this.on = null;
+    this.spaceId = null;
     this.error = null;
     this.limited = false;
     this.loading = false;
+    this.wasVisible = false;
+    this.rowLimit = 400;
+    this.treeRev = 0;
+    this.rowCacheKey = "";
+    this.cachedRows = [];
+    this.lastBumpAt = shared("plus.git.bump") ?? 0;
+    this.lastDiscardToken = shared("plus.files.discard")?.token ?? null;
+
     this.searchInput = InputState.new({ placeholder: "搜索文件 (支持路径模糊匹配)…" });
     this.searchInput.on("change", (_e, cx) => {
       this.query = this.searchInput.value().trim();
+      this.rowLimit = 400;
       if (this.query && !this.allFiles && !this.indexing) this.loadAllFiles(cx);
       cx.notify();
     });
     if (checking()) return;
+    this.wasVisible = this.isPanelVisible();
     this.refresh(cx);
     cx.timer.every(500, (cx) => this.refreshIfDue(cx));
   }
 
+  isPanelVisible() {
+    const rootNode = layout();
+    const panel = findLayoutNode(rootNode, "panel");
+    const body = findLayoutNode(rootNode, "panel-body");
+    return !panel || (!panel.hidden && (!body || body.active === "files"));
+  }
+
+  saveSnapshot() {
+    if (!this.context?.key) return;
+    this.saved.set(this.context.key, {
+      folders: new Set(this.folders),
+      entries: new Map(this.entries),
+      marks: this.marks,
+      folderMarks: this.folderMarks,
+      changedList: this.changedList,
+      ignoredDirs: new Set(this.ignoredDirs),
+      ignoredFiles: new Set(this.ignoredFiles),
+      gitRoot: this.context.gitRoot,
+      allFiles: this.allFiles,
+    });
+  }
+
   refreshIfDue(cx) {
     const active = window()?.active !== false;
+    const visible = this.isPanelVisible();
     const context = this.context;
     const refocused = active && this.windowActive === false;
     this.windowActive = active;
     if (!context) return;
     if (refocused && (context.dirtyAt || !context.watch)) context.catchUp = true;
-    if (!active || this.loading) return;
+    if (!active || !visible || this.loading) return;
     const now = Date.now();
     if (context.catchUp || (context.dirtyAt && now >= context.watchAt) || now >= context.pollAt) this.refresh(cx);
   }
@@ -184,7 +271,7 @@ export default class PlusFiles extends View {
           if (paths.length && context.watch === watch && this.current(context)) {
             context.dirtyAt = Date.now() + 1;
             this.allFiles = null;
-            this.refreshIfDue(cx);
+            if (this.isPanelVisible()) this.refreshIfDue(cx);
           }
         }
       } catch {
@@ -223,15 +310,46 @@ export default class PlusFiles extends View {
         if (g?.code === 0) {
           list = g.stdout.split("\0").filter(Boolean).slice(0, 5000);
         } else if (!on && isWindows()) {
-          const esc = toNativePath(root).replace(/'/g, "''");
-          const ps = `[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); $b=(Resolve-Path -LiteralPath '${esc}').Path.TrimEnd('\\'); Get-ChildItem -LiteralPath '${esc}' -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\\\(\\.git|node_modules|target|dist)\\\\' } | Select-Object -First 3000 | ForEach-Object { $_.FullName.Substring($b.Length + 1).Replace('\\','/') }`;
-          const r = await exec("powershell", ["-NoProfile", "-Command", ps]);
-          if (r.code === 0) list = r.stdout.split(/\r?\n/).filter(Boolean);
+          const r = await exec(
+            "cmd",
+            ["/d", "/c", "chcp 65001>nul & dir /s /b /a-d . 2>nul & exit /b 0"],
+            { cwd: toNativePath(root) },
+          );
+          if (r.code === 0) {
+            const rootPrefix = (toSlash(root).replace(/\/+$/, "") + "/").toLowerCase();
+            for (const raw of r.stdout.split(/\r?\n/)) {
+              const s = toSlash(raw.replace(/\r$/, ""));
+              if (!s) continue;
+              const rel = s.toLowerCase().startsWith(rootPrefix) ? s.slice(rootPrefix.length) : s;
+              const lower = rel.toLowerCase();
+              if (
+                lower.startsWith(".git/") ||
+                lower.startsWith("node_modules/") ||
+                lower.startsWith("target/") ||
+                lower.startsWith("dist/") ||
+                lower.includes("/.git/") ||
+                lower.includes("/node_modules/") ||
+                lower.includes("/target/") ||
+                lower.includes("/dist/")
+              ) {
+                continue;
+              }
+              list.push(rel);
+              if (list.length >= 3000) break;
+            }
+          }
         } else {
-          const r = await exec("find", [".", "-maxdepth", "6", "-type", "f", "-not", "-path", "*/.git/*", "-not", "-path", "*/node_modules/*"], { cwd: root, on });
+          const r = await exec(
+            "find",
+            [".", "-maxdepth", "6", "-type", "f", "-not", "-path", "*/.git/*", "-not", "-path", "*/node_modules/*"],
+            { cwd: root, on },
+          );
           if (r.code === 0) list = r.stdout.split("\n").filter(Boolean).map((p) => p.replace(/^\.\//, "")).slice(0, 3000);
         }
-        if (this.current(context)) this.allFiles = list;
+        if (this.current(context)) {
+          this.allFiles = list;
+          this.saveSnapshot();
+        }
       } catch {}
       finally {
         if (this.current(context)) this.indexing = false;
@@ -245,23 +363,28 @@ export default class PlusFiles extends View {
     const next = key();
     const visiting = next !== this.context?.key;
     if (visiting) {
-      if (this.context) {
-        this.saved.set(this.context.key, { folders: this.folders });
-        this.context.watch?.pending?.cancel();
-      }
+      this.saveSnapshot();
+      this.context?.watch?.pending?.cancel();
       const saved = this.saved.get(next);
-      this.context = { key: next, cwd, on, space, dirtyAt: 0 };
+      this.context = { key: next, cwd, on, space, gitRoot: saved?.gitRoot, dirtyAt: 0 };
       this.root = cwd;
       this.on = on;
       this.spaceId = space;
-      this.entries = new Map();
-      this.folders = new Set(saved?.folders);
+      this.entries = saved ? new Map(saved.entries) : new Map();
+      this.folders = saved ? new Set(saved.folders) : new Set();
       this.pending = new Set();
-      this.marks = {};
-      this.allFiles = null;
+      this.marks = saved?.marks ?? {};
+      this.folderMarks = saved?.folderMarks ?? {};
+      this.changedList = saved?.changedList ?? [];
+      this.ignoredDirs = saved ? new Set(saved.ignoredDirs) : new Set();
+      this.ignoredFiles = saved ? new Set(saved.ignoredFiles) : new Set();
+      this.gitRoot = saved?.gitRoot ?? null;
+      this.allFiles = saved?.allFiles ?? null;
       this.error = null;
       this.limited = false;
       this.loading = false;
+      this.rowLimit = 400;
+      this.treeRev++;
     }
     const context = this.context;
     const now = Date.now();
@@ -271,11 +394,16 @@ export default class PlusFiles extends View {
       context.pollAt = now + 10000;
       return;
     }
+    if (!force && !this.isPanelVisible()) {
+      context.catchUp = true;
+      context.pollAt = context.watchAt = now + 10000;
+      return;
+    }
     if (this.loading) return;
     if (force || (context.catchUp && !context.dirtyAt)) context.dirtyAt = now + 1;
     const request = {
-      after: visiting ? now + 1 : context.dirtyAt || (context.lastStatus ?? -1) + 1,
-      visiting,
+      after: visiting || force ? now + 1 : context.dirtyAt || (context.lastStatus ?? -1) + 1,
+      visiting: visiting || force,
       urgent: force || visiting || context.catchUp,
       allowInactive: force || visiting,
     };
@@ -287,16 +415,44 @@ export default class PlusFiles extends View {
       try {
         this.watch(cwd, context, cx);
         const dirtyAtListing = context.dirtyAt;
-        for (const path of ["", ...this.folders]) {
-          if (!this.current(context)) return;
-          await this.loadFolder(path, context);
-        }
-        const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
+
+        // Phase 1: load root + expanded folders concurrently and paint immediately
+        const targets = ["", ...this.folders];
+        let cursor = 0;
+        const workerCount = Math.min(4, Math.max(1, targets.length));
+        await Promise.all(
+          Array.from({ length: workerCount }, async () => {
+            while (cursor < targets.length && this.current(context)) {
+              const p = targets[cursor++];
+              await this.loadFolder(p, context);
+            }
+          }),
+        );
         if (!this.current(context)) return;
+        this.treeRev++;
+        this.error = null;
+        cx.notify();
+
+        // Phase 2: resolve gitRoot once per context and load status + ignored entries
+        if (context.gitRoot === undefined) {
+          const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
+          if (!this.current(context)) return;
+          context.gitRoot = top?.code === 0 ? toSlash(top.stdout.trim()) : null;
+        }
+        this.gitRoot = context.gitRoot;
+
         const marks = {};
+        const folderMarks = {};
+        const changedList = [];
+        const ignoredDirs = new Set();
+        const ignoredFiles = new Set();
         let covered = dirtyAtListing;
-        if (top?.code === 0) {
-          const gitRoot = toSlash(top.stdout.trim());
+
+        if (context.gitRoot) {
+          const gitRoot = context.gitRoot;
+          const gitRootLow = gitRoot.toLowerCase();
+          const rootSlash = toSlash(cwd).replace(/\/+$/, "");
+          const rootLow = rootSlash.toLowerCase();
           const scan = await repoStatus(gitRoot, on, request, cx, () => this.context === context);
           if (!scan || !this.current(context)) return;
           const { status, started, pollAt, watchAt } = scan;
@@ -305,25 +461,120 @@ export default class PlusFiles extends View {
           context.watchAt = watchAt;
           covered = Math.min(dirtyAtListing, started);
           if (request.urgent && request.after > started) context.catchUp = true;
+
           if (status?.code === 0) {
-            for (const entry of status.stdout.split("\0").filter(Boolean).slice(0, TOTAL)) {
+            const tokens = status.stdout.split("\0");
+            let parsed = 0;
+            for (let i = 0; i < tokens.length; i++) {
+              const entry = tokens[i];
+              if (!entry) continue;
               const xy = entry.slice(0, 2);
-              const abs = `${gitRoot}/${entry.slice(3)}`.toLowerCase();
-              marks[abs] = xy === "??" || xy.includes("A") ? "A" : xy.includes("U") ? "U" : xy.includes("D") ? "D" : "M";
+              const rawRel = entry.slice(3);
+              if (!rawRel) continue;
+              if (xy[0] === "R" || xy[0] === "C" || xy[1] === "R" || xy[1] === "C") {
+                i++; // skip source path in -z output
+              }
+              const repoRel = toSlash(rawRel).replace(/^\/+/, "");
+              if (xy === "!!") {
+                if (repoRel.endsWith("/")) {
+                  ignoredDirs.add(`${gitRootLow}/${repoRel.slice(0, -1).toLowerCase()}`);
+                } else {
+                  const ignAbs = `${gitRootLow}/${repoRel.toLowerCase()}`;
+                  ignoredFiles.add(ignAbs);
+                  ignoredDirs.add(ignAbs);
+                }
+                continue;
+              }
+              if (parsed >= TOTAL) continue;
+              parsed++;
+
+              let info;
+              if (xy.includes("U") || xy === "AA" || xy === "DD") {
+                info = { badge: "!", colorKey: "ansi1", staged: true, unstaged: true, untracked: false, repoRel };
+              } else if (xy === "??") {
+                info = { badge: "U", colorKey: "ansi2", staged: false, unstaged: false, untracked: true, repoRel };
+              } else if (xy[0] === "A") {
+                info = { badge: "A", colorKey: "ansi2", staged: true, unstaged: xy[1] !== " ", untracked: false, repoRel };
+              } else if (xy[0] === "D" || xy[1] === "D") {
+                info = { badge: "D", colorKey: "ansi1", staged: xy[0] !== " ", unstaged: xy[1] !== " ", untracked: false, repoRel };
+              } else if (xy[0] === "R") {
+                info = { badge: "R", colorKey: "ansi4", staged: true, unstaged: xy[1] !== " ", untracked: false, repoRel };
+              } else {
+                info = { badge: "M", colorKey: "blocked", staged: xy[0] !== " " && xy[0] !== "?", unstaged: xy[1] !== " ", untracked: false, repoRel };
+              }
+
+              const absLow = `${gitRootLow}/${repoRel.toLowerCase()}`;
+              marks[absLow] = info;
+
+              // Propagate change count & highest-priority color up parent directories
+              const segs = repoRel.split("/");
+              for (let s = 1; s < segs.length; s++) {
+                const dirLow = `${gitRootLow}/${segs.slice(0, s).join("/").toLowerCase()}`;
+                const existing = folderMarks[dirLow];
+                if (!existing) {
+                  folderMarks[dirLow] = { count: 1, colorKey: info.colorKey };
+                } else {
+                  existing.count++;
+                  if ((COLOR_PRIO[info.colorKey] ?? 0) > (COLOR_PRIO[existing.colorKey] ?? 0)) {
+                    existing.colorKey = info.colorKey;
+                  }
+                }
+              }
+
+              // Track changes under current workspace root for "仅看变更" filter
+              const absSlash = `${gitRoot}/${repoRel}`;
+              const absNormLow = absSlash.toLowerCase();
+              if (absNormLow.startsWith(rootLow + "/")) {
+                const relToRoot = absSlash.slice(rootSlash.length + 1);
+                const slash = relToRoot.lastIndexOf("/");
+                changedList.push({
+                  relPath: relToRoot,
+                  name: baseName(relToRoot),
+                  depth: 0,
+                  dir: false,
+                  subLabel: slash > 0 ? relToRoot.slice(0, slash) : "",
+                });
+              }
             }
           }
+          changedList.sort((a, b) => a.relPath.localeCompare(b.relPath));
         } else {
           context.watchAt = Date.now();
         }
+
         if (!this.current(context)) return;
         if (context.dirtyAt <= covered) context.dirtyAt = 0;
         this.marks = marks;
+        this.folderMarks = folderMarks;
+        this.changedList = changedList;
+        this.ignoredDirs = ignoredDirs;
+        this.ignoredFiles = ignoredFiles;
+        this.treeRev++;
         this.error = null;
+        this.saveSnapshot();
       } catch (e) {
         if (this.current(context)) this.error = String(e);
       } finally {
         if (this.context === context) this.loading = false;
         cx.notify();
+      }
+    });
+  }
+
+  executeFileDiscard(req, cx) {
+    if (!req?.gitRoot || !req?.repoRelPath) return;
+    const { gitRoot, repoRelPath, untracked, on } = req;
+    const context = this.context;
+    cx.spawn(async (cx) => {
+      try {
+        const args = untracked ? ["clean", "-f", "--", repoRelPath] : ["checkout", "--", repoRelPath];
+        const r = await exec("git", args, { cwd: gitRoot, on });
+        if (r.code !== 0) throw new Error(r.stderr || r.stdout || `exit ${r.code}`);
+        bumpGitState();
+        notify({ title: "已丢弃文件更改", body: repoRelPath, level: "success", timeout: 2000 });
+        if (this.current(context)) this.refresh(cx, true);
+      } catch (e) {
+        notify({ title: "丢弃更改失败", body: String(e.message ?? e), level: "error" });
       }
     });
   }
@@ -336,15 +587,26 @@ export default class PlusFiles extends View {
           this.entries.delete(folder);
         }
       }
+      this.treeRev++;
     } else {
       this.folders.add(path);
+      this.treeRev++;
       if (!this.entries.has(path) && !this.pending.has(path)) {
         const context = this.context;
         this.pending.add(path);
         cx.spawn(async (cx) => {
-          try { await this.loadFolder(path, context); }
-          catch (e) { if (this.current(context)) this.error = String(e); }
-          finally { if (this.context === context) this.pending.delete(path); cx.notify(); }
+          try {
+            await this.loadFolder(path, context);
+            if (this.current(context)) {
+              this.treeRev++;
+              this.saveSnapshot();
+            }
+          } catch (e) {
+            if (this.current(context)) this.error = String(e);
+          } finally {
+            if (this.context === context) this.pending.delete(path);
+            cx.notify();
+          }
         });
       }
     }
@@ -357,15 +619,28 @@ export default class PlusFiles extends View {
     openViewerTabOrPane({ root: this.root, file: relPath, on: this.on, split, forceNewTab });
   }
 
-  fileRow({ relPath, name, depth, dir, subLabel, t }) {
-    const absKey = `${toSlash(this.root)}/${relPath}`.toLowerCase();
-    const mark = this.marks[absKey];
+  isIgnored(absLower) {
+    if (!this.ignoredFiles.size && !this.ignoredDirs.size) return false;
+    if (this.ignoredFiles.has(absLower) || this.ignoredDirs.has(absLower)) return true;
+    for (const dirLow of this.ignoredDirs) {
+      if (absLower.startsWith(dirLow + "/")) return true;
+    }
+    return false;
+  }
+
+  repoRelFor(absSlash) {
+    if (!this.gitRoot) return null;
+    const gLow = this.gitRoot.toLowerCase();
+    const aLow = absSlash.toLowerCase();
+    if (aLow === gLow) return "";
+    if (aLow.startsWith(gLow + "/")) return absSlash.slice(this.gitRoot.length + 1);
+    return null;
+  }
+
+  fileRow(row, t) {
+    const { relPath, name, depth, dir, subLabel, absPath, dragPath, ignored, mark, folderMark, repoRel, fileIcon } = row;
     const hovered = this.hoveredPath === relPath;
     const selected = this.activeFile === relPath;
-    const absPath = joinPath(this.root, relPath);
-    const isMd = /\.(md|mdx|markdown)$/i.test(name);
-    const isImg = /\.(png|jpe?g|webp|gif|svg|bmp|ico)$/i.test(name);
-    const fileIcon = dir ? "folder" : isMd ? "file-text" : isImg ? "image" : "file";
 
     const quick = (id, iconName, tip, fn) =>
       div()
@@ -381,10 +656,16 @@ export default class PlusFiles extends View {
         .tooltip(tip)
         .hover((s) => s.bg(t.raised).text_color(t.foreground))
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .on_click((_e, cx) => { cx.stop_propagation(); fn(); })
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          fn();
+        })
         .child(svg(`mods/plus-files/assets/${iconName}.svg`).size(12));
 
     const open = this.folders.has(relPath);
+    const nameColor = ignored ? t.dim : mark?.badge === "D" ? t.ansi1 : t.foreground;
+    const iconColor = ignored ? t.dim : row.isMd ? t.accent : row.isImg ? t.ansi5 : t.muted;
+
     return h_flex()
       .id(`file-${relPath}`)
       .h(28)
@@ -397,11 +678,13 @@ export default class PlusFiles extends View {
       .cursor_pointer()
       .when(selected, (el) => el.bg(t.selected))
       .when(!selected, (el) => el.hover((s) => s.bg(t.hover)))
-      .when(!dir, (el) => el.drag_paths([isWindows() ? toNativePath(absPath) : absPath], { on: this.on }))
+      .when(Boolean(dragPath), (el) => el.drag_paths([dragPath], { on: this.on }))
       .on_hover((on, cx) => {
-        if (on) this.hoveredPath = relPath;
-        else if (this.hoveredPath === relPath) this.hoveredPath = null;
-        cx.notify();
+        const next = on ? relPath : this.hoveredPath === relPath ? null : this.hoveredPath;
+        if (next !== this.hoveredPath) {
+          this.hoveredPath = next;
+          cx.notify();
+        }
       })
       .on_click((e, cx) => {
         if (dir) this.toggle(relPath, cx);
@@ -416,11 +699,25 @@ export default class PlusFiles extends View {
         openOverlay({
           mod: "plus-menu",
           kind: "popup",
-          width: 240,
-          height: 260,
+          width: 248,
+          height: 340,
           props: {
             tab: "file",
-            target: { root: this.root, relPath, absPath, dir, on: this.on, spaceId: this.spaceId },
+            target: {
+              root: this.root,
+              relPath,
+              absPath,
+              dir,
+              on: this.on,
+              spaceId: this.spaceId,
+              gitInfo: {
+                gitRoot: this.gitRoot,
+                repoRel,
+                ignored,
+                mark: mark ?? null,
+                hasFolderChanges: Boolean(folderMark),
+              },
+            },
           },
         });
       })
@@ -429,50 +726,90 @@ export default class PlusFiles extends View {
           ? svg(`mods/plus-files/assets/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim)
           : div().w(12).flex_none(),
       )
-      .child(
-        svg(`mods/plus-files/assets/${fileIcon}.svg`)
-          .size(14)
-          .flex_none()
-          .text_color(isMd ? t.accent : isImg ? t.ansi5 : t.muted),
-      )
+      .child(svg(`mods/plus-files/assets/${fileIcon}.svg`).size(14).flex_none().text_color(iconColor))
       .child(
         h_flex()
           .flex_1()
           .min_w(0)
           .gap(6)
           .items_center()
-          .child(div().truncate().text_color(t.foreground).child(name))
-          .when(Boolean(subLabel), (el) => el.child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(subLabel))),
+          .child(div().truncate().text_color(nameColor).child(name))
+          .when(Boolean(subLabel), (el) =>
+            el.child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(subLabel)),
+          ),
       )
       .when(hovered && !dir, (el) =>
         el
+          .when(Boolean(mark && !ignored && mark.repoRel), (row) =>
+            row.child(
+              quick("f-df-" + relPath, "git-compare", "查看 Git 变更 (Diff)", () =>
+                openDiffTab(this.spaceId, mark.repoRel, mark.staged && !mark.unstaged ? "staged" : "unstaged"),
+              ),
+            ),
+          )
+          .when(Boolean(!mark && repoRel && !ignored), (row) =>
+            row.child(
+              quick("f-gh-" + relPath, "clock", "查看文件 Git 提交历史", () =>
+                openDiffTab(this.spaceId, repoRel, "history"),
+              ),
+            ),
+          )
           .child(quick(`f-sp-${relPath}`, "split-right", "在右侧分屏打开", () => this.openFile(relPath, { splitOverride: true })))
           .child(quick(`f-ag-${relPath}`, "send", "将 @路径 发送给 Agent", () => sendToActiveAgent(`@${relPath} `, this.spaceId))),
       )
-      .when(Boolean(mark), (el) =>
+      .when(hovered && dir && repoRel !== null && !ignored, (el) =>
+        el.child(
+          quick(`f-dh-${relPath}`, "clock", "查看此目录 Git 提交历史", () =>
+            openDiffTab(this.spaceId, repoRel || ".", "history"),
+          ),
+        ),
+      )
+      .when(ignored, (el) =>
+        el.child(
+          div()
+            .px(4)
+            .text_size(10.5)
+            .text_color(t.dim)
+            .tooltip("已被 .gitignore 忽略")
+            .child("I"),
+        ),
+      )
+      .when(!ignored && dir && Boolean(folderMark), (el) =>
+        el.child(
+          div()
+            .px(4)
+            .text_size(open ? 10 : 10.5)
+            .font_medium()
+            .text_color(t[folderMark.colorKey] ?? t.blocked)
+            .tooltip(`包含 ${folderMark.count} 个 Git 变更文件`)
+            .child(open ? "●" : `● ${folderMark.count}`),
+        ),
+      )
+      .when(!ignored && !dir && Boolean(mark), (el) =>
         el.child(
           div()
             .px(4)
             .text_size(11)
             .font_medium()
-            .text_color(mark === "A" ? t.ansi2 : mark === "D" || mark === "U" ? t.ansi1 : t.blocked)
-            .child(mark),
+            .text_color(t[mark.colorKey] ?? t.blocked)
+            .tooltip(MARK_TIPS[mark.badge] ?? "Git 已修改")
+            .child(mark.badge),
         ),
       );
   }
 
-  treeRows(prefix, depth, out, t) {
+  treeDescriptors(prefix, depth, out) {
     if (out.length >= TOTAL || depth > 40) return out;
     for (const entry of this.entries.get(prefix) ?? []) {
       if (out.length >= TOTAL) break;
       const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
-      out.push(this.fileRow({ relPath, name: entry.name, depth, dir: entry.dir, subLabel: null, t }));
-      if (entry.dir && this.folders.has(relPath)) this.treeRows(relPath, depth + 1, out, t);
+      out.push({ relPath, name: entry.name, depth, dir: entry.dir, subLabel: null });
+      if (entry.dir && this.folders.has(relPath)) this.treeDescriptors(relPath, depth + 1, out);
     }
     return out;
   }
 
-  searchRows(t) {
+  searchDescriptors() {
     const q = this.query;
     const files = this.allFiles ?? [];
     const scored = [];
@@ -487,13 +824,57 @@ export default class PlusFiles extends View {
     return scored.slice(0, 120).map((it) => {
       const idx = it.rel.lastIndexOf("/");
       const parent = idx > 0 ? it.rel.slice(0, idx) : "";
-      return this.fileRow({ relPath: it.rel, name: it.name, depth: 0, dir: false, subLabel: parent, t });
+      return { relPath: it.rel, name: it.name, depth: 0, dir: false, subLabel: parent };
     });
   }
 
+  visibleRows() {
+    const cacheKey = `${this.treeRev}|${this.query}|${this.onlyChanges}|${this.allFiles?.length ?? -1}`;
+    if (cacheKey === this.rowCacheKey) return this.cachedRows;
+    let raw;
+    if (this.query) raw = this.searchDescriptors();
+    else if (this.onlyChanges) raw = this.changedList;
+    else raw = this.treeDescriptors("", 0, []);
+
+    const rootSlash = toSlash(this.root || "");
+    const next = raw.map((it) => {
+      const absSlash = `${rootSlash}/${it.relPath}`;
+      const absKey = absSlash.toLowerCase();
+      const absPath = joinPath(this.root, it.relPath);
+      const dragPath = !it.dir ? (isWindows() ? toNativePath(absPath) : absPath) : null;
+      const ignored = this.isIgnored(absKey);
+      const mark = !it.dir ? (this.marks[absKey] ?? null) : null;
+      const folderMark = it.dir ? (this.folderMarks[absKey] ?? null) : null;
+      const repoRel = this.repoRelFor(absSlash);
+      const isMd = !it.dir && /\.(md|mdx|markdown)$/i.test(it.name);
+      const isImg = !it.dir && /\.(png|jpe?g|webp|gif|svg|bmp|ico)$/i.test(it.name);
+      const fileIcon = it.dir ? "folder" : isMd ? "file-text" : isImg ? "image" : "file";
+      return { ...it, absPath, dragPath, ignored, mark, folderMark, repoRel, isMd, isImg, fileIcon };
+    });
+    this.rowCacheKey = cacheKey;
+    this.cachedRows = next;
+    return next;
+  }
+
   render(cx) {
+    const visible = this.isPanelVisible();
+    const becameVisible = visible && !this.wasVisible;
+    this.wasVisible = visible;
+
+    const bumpAt = shared("plus.git.bump") ?? 0;
+    const bumped = bumpAt && bumpAt !== this.lastBumpAt;
+    if (bumped) this.lastBumpAt = bumpAt;
+
+    const disc = shared("plus.files.discard");
+    if (disc?.token && disc.token !== this.lastDiscardToken) {
+      this.lastDiscardToken = disc.token;
+      this.executeFileDiscard(disc, cx);
+    }
+
     if (key() !== this.context?.key) this.refresh(cx);
+    else if (becameVisible || (bumped && visible)) this.refresh(cx, true);
     else this.refreshIfDue(cx);
+
     const t = theme();
     const toolBtn = (id, iconName, tip, fn) =>
       div()
@@ -512,7 +893,10 @@ export default class PlusFiles extends View {
         .child(svg(`mods/plus-files/assets/${iconName}.svg`).size(13.5));
 
     const searching = Boolean(this.query);
-    const rows = searching ? this.searchRows(t) : this.treeRows("", 0, [], t);
+    const rows = this.visibleRows();
+    const shownRows = rows.slice(0, this.rowLimit);
+    const remaining = rows.length - shownRows.length;
+    const changedCount = this.changedList.length;
 
     return v_flex()
       .id("plus-files")
@@ -536,6 +920,29 @@ export default class PlusFiles extends View {
           .border_color(t.border)
           .child(div().font_semibold().child("文件"))
           .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).tooltip(this.root || "").child(shortPath(this.root || "")))
+          .when(Boolean(this.gitRoot), (el) =>
+            el.child(
+              div()
+                .id("files-git-filter")
+                .px(6)
+                .py(2)
+                .rounded(5)
+                .border_1()
+                .border_color(this.onlyChanges ? t.accent : t.border)
+                .bg(this.onlyChanges ? withAlpha(t.accent, "22") : t.raised)
+                .text_size(10.5)
+                .text_color(this.onlyChanges ? t.foreground : changedCount > 0 ? t.accent : t.muted)
+                .cursor_pointer()
+                .tooltip("仅显示存在 Git 更改的文件")
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_click((_e, cx) => {
+                  this.onlyChanges = !this.onlyChanges;
+                  this.rowLimit = 400;
+                  cx.notify();
+                })
+                .child(changedCount > 0 ? `变更 (${changedCount})` : "变更"),
+            ),
+          )
           .child(
             div()
               .id("files-mode")
@@ -559,6 +966,7 @@ export default class PlusFiles extends View {
           .child(
             toolBtn("files-collapse", "collapse-all", "全部折叠", (_e, cx) => {
               this.folders.clear();
+              this.treeRev++;
               cx.notify();
             }),
           )
@@ -619,25 +1027,57 @@ export default class PlusFiles extends View {
           .overflow_y_scrollbar()
           .p(6)
           .gap(1)
-          .children(rows)
-          .when(searching && this.indexing, (el) =>
-            el.child(div().p(8).text_size(12).text_color(t.dim).child("正在索引文件…")),
+          .children(shownRows.map((it) => this.fileRow(it, t)))
+          .when(remaining > 0, (el) =>
+            el.child(
+              div()
+                .id("files-load-more")
+                .h(28)
+                .px(10)
+                .flex()
+                .items_center()
+                .rounded(6)
+                .cursor_pointer()
+                .text_size(11.5)
+                .text_color(t.accent)
+                .hover((s) => s.bg(t.hover))
+                .on_click((_e, cx) => {
+                  this.rowLimit += 400;
+                  cx.notify();
+                })
+                .child(`显示更多（剩余 ${remaining} 项）…`),
+            ),
           )
-          .when(searching && !this.indexing && rows.length === 0, (el) =>
-            el.child(div().p(8).text_size(12).text_color(t.dim).child("没有匹配的文件")),
-          )
-          .when(!searching && (Boolean(this.error) || !this.entries.get("")?.length), (el) =>
+          .when(rows.length === 0, (el) =>
             el.child(
               div()
                 .p(8)
                 .text_size(12)
                 .text_color(t.dim)
-                .child(this.error || (this.loading ? "正在加载文件…" : this.root ? "目录为空" : "未绑定目录")),
+                .child(
+                  searching
+                    ? this.indexing
+                      ? "正在索引文件…"
+                      : "没有匹配的文件"
+                    : this.onlyChanges
+                      ? "当前工作区无未提交变更"
+                      : this.error || (this.loading ? "正在加载文件…" : this.root ? "目录为空" : "未绑定目录"),
+                ),
             ),
-          )
-          .when(this.limited && !searching, (el) =>
-            el.child(div().p(8).text_size(11).text_color(t.dim).child("文件列表已限制为单目录最多 500 项、总计 5,000 项")),
           ),
+      )
+      .when(this.limited && !searching && !this.onlyChanges, (el) =>
+        el.child(
+          div()
+            .px(10)
+            .py(4)
+            .flex_none()
+            .border_t(1)
+            .border_color(t.border)
+            .text_size(11)
+            .text_color(t.dim)
+            .child("文件列表已限制为单目录最多 500 项、总计 5,000 项"),
+        ),
       );
   }
 }

@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, agents, theme, run, window, keys, openOverlay, panes } from "herdr";
-import { effectiveSpaceFolder, openDiffTab, shortPath } from "./shared/utils.js";
+import { spaces, agents, theme, run, window, keys, panes } from "herdr";
+import { effectiveSpaceFolder, shortPath } from "./shared/utils.js";
 
 export default class PlusStatus extends View {
   hint() {
@@ -31,20 +31,6 @@ export default class PlusStatus extends View {
         .gap(5)
         .items_center()
         .child(svg(`mods/plus-status/assets/${icon}.svg`).size(12.5))
-        .child(text);
-    const pill = (id, icon, text, action) =>
-      h_flex()
-        .id(id)
-        .px(6)
-        .py(2)
-        .gap(4)
-        .items_center()
-        .rounded(4)
-        .cursor_pointer()
-        .text_color(t.muted)
-        .hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .on_click(action)
-        .child(svg(`mods/plus-status/assets/${icon}.svg`).size(12))
         .child(text);
 
     return h_flex()
@@ -80,12 +66,6 @@ export default class PlusStatus extends View {
           ),
       )
       .child(div().flex_1())
-      .child(
-        pill("st-open-space", "folder-plus", "打开工作区", () =>
-          openOverlay({ mod: "plus-space-new", kind: "dialog", width: 620, height: 540 }),
-        ),
-      )
-      .child(pill("st-diff", "git-branch", "Git", () => openDiffTab(space?.id)))
       .child(
         div()
           .id("palette")

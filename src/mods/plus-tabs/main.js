@@ -1,6 +1,6 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, run, openOverlay, theme, window, shared, setShared, layout, settings } from "herdr";
+import { spaces, panes, run, openOverlay, theme, window, shared, setShared, layout, settings, notify } from "herdr";
 import { confirmIfNeeded, findLayoutNode, isTabBusy, openDiffTab, withAlpha } from "./shared/utils.js";
 
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
@@ -18,6 +18,8 @@ function label(tab, lead) {
 export default class PlusTabs extends View {
   init() {
     this.pressed = null;
+    this.middlePressed = null;
+    this.hoveredTab = null;
     this.scroll = ScrollHandle.new();
     try { this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}"); } catch { this.panels = {}; }
     if (!this.panels || typeof this.panels !== "object" || Array.isArray(this.panels)) this.panels = {};
@@ -105,6 +107,20 @@ export default class PlusTabs extends View {
         .on_click(action)
         .child(labelEl);
 
+    const closeTab = (c, name, isPinned, closeBusy) => {
+      if (isPinned) {
+        notify({ title: "标签已固定", body: "请先右键取消固定后再关闭", level: "info", timeout: 1800 });
+        return;
+      }
+      confirmIfNeeded({
+        busy: closeBusy,
+        title: `关闭运行中的标签页 "${name}"`,
+        detail: "该标签页内存在正在运行的 Agent 或前台进程，确认关闭吗？",
+        confirmText: "确认关闭",
+        command: { name: "tab.close", args: { id: c.id, confirmed: true } },
+      });
+    };
+
     const item = (c, i) => {
       const isPinned = pinnedSet.has(c.id);
       const tabPanes = allPanes.filter((p) => p.tab === c.id);
@@ -113,6 +129,7 @@ export default class PlusTabs extends View {
       const modName = !program?.icon && lead?.mod ? lead.mod : null;
       const name = label(c, lead);
       const closeBusy = isTabBusy(c.id, allPanes);
+      const showClose = (c.active || this.hoveredTab === c.id) && !isPinned;
 
       return h_flex()
         .id(`tab-${c.id}`)
@@ -130,6 +147,13 @@ export default class PlusTabs extends View {
         .bg(c.active ? t.raised : t.chrome)
         .text_color(c.active ? t.foreground : t.muted)
         .hover((s) => s.bg(t.hover))
+        .on_hover((on, cx) => {
+          const next = on ? c.id : this.hoveredTab === c.id ? null : this.hoveredTab;
+          if (next !== this.hoveredTab) {
+            this.hoveredTab = next;
+            cx.notify();
+          }
+        })
         .on_mouse_down("left", (e, cx) => {
           cx.stop_propagation();
           this.pressed = i;
@@ -144,6 +168,16 @@ export default class PlusTabs extends View {
           } else {
             run("tab.select", { id: c.id });
           }
+        })
+        .on_mouse_down("middle", (_e, cx) => {
+          cx.stop_propagation();
+          this.middlePressed = c.id;
+        })
+        .on_mouse_up("middle", (_e, cx) => {
+          cx.stop_propagation();
+          const match = this.middlePressed === c.id;
+          this.middlePressed = null;
+          if (match) closeTab(c, name, isPinned, closeBusy);
         })
         .on_mouse_down("right", (_e, cx) => {
           cx.stop_propagation();
@@ -176,7 +210,7 @@ export default class PlusTabs extends View {
         .when(c.status === "blocked" || c.status === "done", (el) =>
           el.child(div().size(6).rounded(3).bg(t[c.status])),
         )
-        .when(c.active && !isPinned, (el) =>
+        .when(showClose, (el) =>
           el.child(
             div()
               .id(`close-${c.id}`)
@@ -187,13 +221,7 @@ export default class PlusTabs extends View {
               .on_mouse_down("left", stop)
               .on_click((_e, cx) => {
                 cx.stop_propagation();
-                confirmIfNeeded({
-                  busy: closeBusy,
-                  title: `关闭运行中的标签页 "${name}"`,
-                  detail: "该标签页内存在正在运行的 Agent 或前台进程，确认关闭吗？",
-                  confirmText: "确认关闭",
-                  command: { name: "tab.close", args: { id: c.id, confirmed: true } },
-                });
+                closeTab(c, name, isPinned, closeBusy);
               })
               .child(svg("mods/plus-tabs/assets/close.svg").size(11.5)),
           ),
@@ -255,6 +283,8 @@ export default class PlusTabs extends View {
     };
 
     const diffActive = shown.some((tb) => tb.active && allPanes.some((p) => p.tab === tb.id && p.mod === "plus-diff"));
+    const gitPanelOn = Boolean(panel && !panel.hidden && body?.active === "changes");
+    const gitOn = gitPanelOn || diffActive;
 
     return h_flex()
       .size_full()
@@ -268,6 +298,9 @@ export default class PlusTabs extends View {
       .border_color(t.border)
       .on_mouse_up("left", () => {
         this.pressed = null;
+      })
+      .on_mouse_up("middle", () => {
+        this.middlePressed = null;
       })
       .on_scroll_wheel((e) => this.wheel(e))
       .child(
@@ -324,9 +357,10 @@ export default class PlusTabs extends View {
           )
           .child(div().flex_1().h_full()),
       )
+      .when(enabled.includes("files"), (el) => el.child(panelButton("files", "文件", "file")))
       .child(
         h_flex()
-          .id("tab-ide-diff")
+          .id("panel-git")
           .h(26)
           .px(8)
           .gap(5)
@@ -335,12 +369,31 @@ export default class PlusTabs extends View {
           .rounded(6)
           .cursor_pointer()
           .text_size(12)
-          .bg(diffActive ? t.selected : t.chrome)
-          .text_color(diffActive ? t.foreground : t.muted)
+          .bg(gitOn ? t.selected : t.chrome)
+          .text_color(gitOn ? t.foreground : t.muted)
           .hover((s) => s.bg(t.hover))
-          .tooltip("打开 Git 视图：工作区变更与提交树 (Ctrl+Shift+D / Ctrl+Shift+G)")
+          .tooltip("切换右侧 Git 面板（变更与提交树）· Ctrl+点击打开全屏双栏视图")
           .on_mouse_down("left", stop)
-          .on_click(() => openDiffTab(space?.id))
+          .on_click((e) => {
+            if (e?.modifiers?.control || e?.modifiers?.shift) {
+              openDiffTab(space?.id);
+              return;
+            }
+            if (gitPanelOn) {
+              run("layout.hide", { id: "panel" });
+            } else if (diffActive) {
+              const activeDiffTab = shown.find((tb) => tb.active && allPanes.some((p) => p.tab === tb.id && p.mod === "plus-diff"));
+              if (activeDiffTab && rawTabs.length > 1) {
+                run("tab.close", { id: activeDiffTab.id, confirmed: true });
+              } else {
+                run("layout.select", { stack: "panel-body", child: "changes" });
+                run("layout.show", { id: "panel" });
+              }
+            } else {
+              run("layout.select", { stack: "panel-body", child: "changes" });
+              run("layout.show", { id: "panel" });
+            }
+          })
           .child(svg("mods/plus-tabs/assets/git-branch.svg").size(13.5))
           .child("Git")
           .when(changeCount > 0, (el) =>
@@ -356,8 +409,6 @@ export default class PlusTabs extends View {
             ),
           ),
       )
-      .when(enabled.includes("files"), (el) => el.child(panelButton("files", "文件", "file")))
-      .when(enabled.includes("changes"), (el) => el.child(panelButton("changes", "变更", "changes", changeCount)))
       .when(w?.buttons, (el) =>
         el
           .child(button("minimize", w.platform === "windows" ? svg("mods/plus-tabs/assets/win-min.svg").size(16) : "−", () => run("window.minimize"), "最小化"))

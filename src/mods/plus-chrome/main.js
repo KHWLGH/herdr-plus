@@ -1,6 +1,6 @@
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { theme, run, props, window, shared, setShared, updates, layout, openOverlay } from "herdr";
+import { theme, run, props, window, shared, setShared, updates, layout } from "herdr";
 import { findLayoutNode, withAlpha } from "./shared/utils.js";
 
 const narrow = () => (findLayoutNode(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
@@ -101,16 +101,6 @@ export default class PlusChrome extends View {
                 .text_color(t.accent)
                 .child("PLUS"),
             ),
-        ),
-      )
-      .when(!collapsed, (el) =>
-        el.child(
-          this.button(
-            "open-space-quick",
-            svg("mods/plus-chrome/assets/folder-plus.svg").size(14),
-            () => openOverlay({ mod: "plus-space-new", kind: "dialog", width: 620, height: 540 }),
-            "打开/新建项目工作区",
-          ),
         ),
       )
       .when(!collapsed, (el) =>

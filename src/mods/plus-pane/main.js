@@ -53,7 +53,7 @@ export default class PlusPane extends View {
     const t = theme();
     const p = this.me();
     if (!p) return div();
-    const MOD_TITLES = { "plus-viewer": "文档预览", "plus-diff": "Git", "plus-files": "文件", "plus-changes": "变更" };
+    const MOD_TITLES = { "plus-viewer": "文档预览", "plus-diff": "Git", "plus-files": "文件", "plus-changes": "Git" };
     const modTitle = p.mod ? (MOD_TITLES[p.mod] ?? p.mod.replace(/^plus-/, "")) : null;
     const name =
       p.name ||

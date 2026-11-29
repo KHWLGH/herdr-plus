@@ -1,7 +1,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { theme, spaces, panes, knownAgents, run, openOverlay, closeOverlay, props, window, keys, shared, setShared, checking } from "herdr";
-import { effectiveSpaceFolder, openDiffTab } from "./shared/utils.js";
+import { theme, spaces, panes, knownAgents, run, closeOverlay, props, window, keys, shared, setShared, checking } from "herdr";
+import { effectiveSpaceFolder } from "./shared/utils.js";
 
 const KNOWN = "new-menu.agents";
 
@@ -84,7 +84,7 @@ export default class PlusNewMenu extends View {
     return v_flex()
       .min_h(0)
       .w_full()
-      .h(Math.min(490, 210 + Math.max(1, choices.length + (this.failed ? 1 : 0)) * 30))
+      .h(Math.min(420, 76 + Math.max(1, choices.length + (this.failed || this.agents.length === 0 ? 1 : 0)) * 30))
       .bg(t.popover)
       .p(5)
       .text_size(12.8)
@@ -131,36 +131,6 @@ export default class PlusNewMenu extends View {
           .when(this.failed || this.agents.length === 0, (el) =>
             el.child(div().px(9).py(6).text_color(t.dim).child(this.failed ? "无法检测已安装的 Agent" : "正在检测已安装的 Agent…")),
           ),
-      )
-      .child(div().h(1).mx(4).my(5).bg(t.border))
-      .child(
-        this.row("diff-view", svg("mods/plus-new-menu/assets/git-branch.svg").size(14), "Git 视图 (变更与提交树)", () => openDiffTab(space?.id), "Ctrl+Shift+G"),
-      )
-      .child(
-        this.row("space", svg("mods/plus-new-menu/assets/folder-plus.svg").size(14), "打开 / 新建工作区…", () =>
-          openOverlay({ mod: "plus-space-new", kind: "dialog", width: 620, height: 540 }),
-        shortcut("space.new"),
-        ),
-      )
-      .child(
-        this.row(
-          "worktree",
-          svg("mods/plus-new-menu/assets/branch.svg").size(14),
-          "新建 Git 工作树…",
-          () => openOverlay({ mod: "plus-worktree", kind: "dialog", width: 460, height: 280, props: { space: space?.id, folder, action: "new" } }),
-          "",
-          Boolean(space),
-        ),
-      )
-      .child(
-        this.row(
-          "worktree-open",
-          svg("mods/plus-new-menu/assets/branch.svg").size(14),
-          "打开 Git 工作树…",
-          () => openOverlay({ mod: "plus-worktree", kind: "dialog", width: 560, height: 480, props: { space: space?.id, folder, action: "open" } }),
-          "",
-          Boolean(space),
-        ),
       );
   }
 }

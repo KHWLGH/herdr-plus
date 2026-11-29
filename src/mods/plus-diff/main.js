@@ -19,6 +19,7 @@ import {
 import {
   baseName,
   confirmIfNeeded,
+  dockGitToSidebar,
   effectiveSpaceFolder,
   openViewerTabOrPane,
   sendToActiveAgent,
@@ -38,6 +39,20 @@ const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.a
 const ROW_H = 22;
 
 const toMono = (s) => (s ? String(s).replace(/ /g, "\u00A0") : "\u00A0");
+
+function renderFilePathLabel(filePath, t, maxNameW = 135) {
+  const slash = filePath.lastIndexOf("/");
+  const fName = slash >= 0 ? filePath.slice(slash + 1) : filePath;
+  const fDir = slash >= 0 ? filePath.slice(0, slash) : "";
+  return h_flex()
+    .flex_1()
+    .min_w(0)
+    .gap(5)
+    .items_baseline()
+    .tooltip(filePath)
+    .child(div().max_w(maxNameW).truncate().text_size(12).text_color(t.foreground).child(fName))
+    .when(Boolean(fDir), (el) => el.child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(fDir)));
+}
 
 function parseNumstatMap(stdout) {
   const map = {};
@@ -93,10 +108,11 @@ export default class PlusDiff extends View {
     this.busy = false;
     this.error = null;
     this.diffMessage = null;
-    this.lastReqAt = 0;
+    this.lastBumpAt = shared("plus.git.bump") ?? 0;
     this.lastDiscardToken = null;
     this.lastDiscardAllToken = null;
     this.composer = null; // { key, file, side, line, codeLine }
+    this.historyPath = null;
 
     this.commitInput = InputState.new({ placeholder: "输入提交说明…" });
     this.commitInput.on("change", (_e, cx) => {
@@ -120,8 +136,20 @@ export default class PlusDiff extends View {
     });
 
     const p = props() ?? {};
-    if (p.scope === "commit" || p.scope === "branch") this.tab = "graph";
-    if (p.file) {
+    const initReq = shared("plus.diff.request");
+    this.lastReqAt =
+      p.file || p.scope || p.commitSha || !initReq?.at || Date.now() - initReq.at > 5000
+        ? (initReq?.at ?? 0)
+        : 0;
+    this.requestedCommitSha = p.commitSha ?? null;
+    if (p.scope === "history") {
+      this.tab = "graph";
+      this.historyPath = p.file || null;
+      if (p.file) this.selectedCommitFile = p.file;
+    } else if (p.scope === "commit" || p.scope === "branch" || p.commitSha) {
+      this.tab = "graph";
+      if (p.file) this.selectedCommitFile = p.file;
+    } else if (p.file) {
       this.workingSelection = { path: p.file, section: p.scope === "staged" ? "staged" : "unstaged" };
     }
 
@@ -280,6 +308,7 @@ export default class PlusDiff extends View {
       "-n",
       "200",
       "--format=%H%x09%h%x09%P%x09%D%x09%an%x09%cr%x09%s",
+      ...(this.historyPath && this.historyPath !== "." ? ["--", this.historyPath] : []),
     ];
     const r = await exec("git", args, { cwd: this.root, on: this.on }).catch(() => null);
     if (!r || r.code !== 0) {
@@ -291,7 +320,11 @@ export default class PlusDiff extends View {
     this.graphCommits = commits;
     this.graphLayout = layoutGitGraph(commits);
 
-    if (this.selectedCommit) {
+    if (this.requestedCommitSha) {
+      const reqMatch = commits.find((c) => c.sha === this.requestedCommitSha);
+      this.requestedCommitSha = null;
+      this.selectedCommit = reqMatch ?? commits[0] ?? null;
+    } else if (this.selectedCommit) {
       const match = commits.find((c) => c.sha === this.selectedCommit.sha);
       this.selectedCommit = match ?? commits[0] ?? null;
     } else {
@@ -323,7 +356,11 @@ export default class PlusDiff extends View {
     }
     this.commitFiles = files;
     if (!this.selectedCommitFile || !files.some((f) => f.path === this.selectedCommitFile)) {
-      this.selectedCommitFile = files[0]?.path ?? null;
+      const histMatch = this.historyPath
+        ? files.find((f) => f.path === this.historyPath) ??
+          files.find((f) => f.path.startsWith(this.historyPath + "/"))
+        : null;
+      this.selectedCommitFile = histMatch?.path ?? files[0]?.path ?? null;
     }
   }
 
@@ -794,13 +831,10 @@ export default class PlusDiff extends View {
     const hBtn = (id, label, color, onClick) =>
       div()
         .id(id)
-        .px(7)
-        .py(2)
+        .px(5)
+        .py(1)
         .rounded(4)
-        .border_1()
-        .border_color(t.border)
-        .bg(t.background)
-        .text_size(10.5)
+        .text_size(11)
         .text_color(color)
         .cursor_pointer()
         .hover((s) => s.bg(t.hover))
@@ -810,20 +844,20 @@ export default class PlusDiff extends View {
     return h_flex()
       .id(`hk-${hunk.index}`)
       .w_full()
-      .h(26)
+      .h(24)
       .flex_none()
       .px(10)
-      .gap(8)
+      .gap(6)
       .items_center()
-      .bg(t.raised)
+      .bg(withAlpha(t.ansi4, "10"))
       .border_t(1)
       .border_b(1)
-      .border_color(t.border)
+      .border_color(withAlpha(t.border, "55"))
       .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.ansi4).child(hunk.header))
       .when(canStage, (el) =>
         el
           .child(
-            hBtn(`hk-disc-${hunk.index}`, "↺ 丢弃区块", t.ansi1, () =>
+            hBtn(`hk-disc-${hunk.index}`, "丢弃此块", t.ansi1, () =>
               confirmIfNeeded({
                 busy: true,
                 title: "丢弃区块更改",
@@ -833,10 +867,11 @@ export default class PlusDiff extends View {
               }),
             ),
           )
-          .child(hBtn(`hk-stg-${hunk.index}`, "+ 暂存区块", t.ansi2, () => this.applyHunkOp(hunk, "stage", cx))),
+          .child(div().text_size(10).text_color(t.dim).child("·"))
+          .child(hBtn(`hk-stg-${hunk.index}`, "暂存此块", t.ansi2, () => this.applyHunkOp(hunk, "stage", cx))),
       )
       .when(canUnstage, (el) =>
-        el.child(hBtn(`hk-unstg-${hunk.index}`, "− 取消暂存区块", t.blocked, () => this.applyHunkOp(hunk, "unstage", cx))),
+        el.child(hBtn(`hk-unstg-${hunk.index}`, "取消暂存此块", t.blocked, () => this.applyHunkOp(hunk, "unstage", cx))),
       );
   }
 
@@ -863,19 +898,26 @@ export default class PlusDiff extends View {
         .items_center()
         .justify_end()
         .border_r(1)
-        .border_color(withAlpha(t.border, "66"))
+        .border_color(withAlpha(t.border, "55"))
         .text_size(11)
         .text_color(t.dim)
-        .when(Boolean(onClick), (el) => el.cursor_pointer().hover((s) => s.text_color(t.accent)).on_click(onClick))
+        .when(Boolean(onClick), (el) =>
+          el
+            .cursor_pointer()
+            .tooltip("点击行号添加审查批注")
+            .hover((s) => s.text_color(t.accent))
+            .on_click(onClick),
+        )
         .child(no != null ? String(no) : "\u00A0");
 
     const signCell = (kind) =>
       h_flex()
-        .w(18)
+        .w(20)
         .h(ROW_H)
         .flex_none()
         .items_center()
         .justify_center()
+        .text_size(codeSize)
         .text_color(kind === "+" ? t.ansi2 : kind === "-" ? t.ansi1 : t.dim)
         .child(kind === "-" ? "−" : kind === "+" ? "+" : "\u00A0");
 
@@ -894,7 +936,6 @@ export default class PlusDiff extends View {
         const rBg = R?.kind === "+" ? withAlpha(t.ansi2, "18") : !R ? t.chrome : t.background;
         const targetSide = R ? "new" : "old";
         const targetLine = R?.no ?? L?.no ?? 0;
-        const targetCode = R?.text ?? L?.text ?? "";
         const rKey = `s-${i}`;
 
         out.push(
@@ -903,6 +944,7 @@ export default class PlusDiff extends View {
             .w_full()
             .h(ROW_H)
             .flex_none()
+            .text_size(codeSize)
             .child(
               h_flex()
                 .flex_1()
@@ -925,7 +967,8 @@ export default class PlusDiff extends View {
                     .flex_1()
                     .min_w(0)
                     .overflow_hidden()
-                    .pr(6)
+                    .pl(4)
+                    .pr(10)
                     .child(L ? this.renderCodeLine(L.text, L.tokens, L.kind, t) : div().child("\u00A0")),
                 ),
             )
@@ -949,23 +992,9 @@ export default class PlusDiff extends View {
                     .flex_1()
                     .min_w(0)
                     .overflow_hidden()
-                    .pr(4)
+                    .pl(4)
+                    .pr(10)
                     .child(R ? this.renderCodeLine(R.text, R.tokens, R.kind, t) : div().child("\u00A0")),
-                )
-                .child(
-                  h_flex()
-                    .id(`sbs-addc-${i}`)
-                    .w(20)
-                    .h(ROW_H)
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .text_color(t.dim)
-                    .cursor_pointer()
-                    .hover((s) => s.text_color(t.accent))
-                    .tooltip("在此行添加审查批注")
-                    .on_click((_e, cx) => this.openComposer(rKey, targetSide, targetLine, targetCode, cx))
-                    .child("+"),
                 ),
             ),
         );
@@ -983,6 +1012,7 @@ export default class PlusDiff extends View {
             .flex_none()
             .items_center()
             .bg(bg)
+            .text_size(codeSize)
             .child(lineNumCell(`uni-o-${i}`, item.oldNo, null))
             .child(lineNumCell(`uni-n-${i}`, item.newNo, (_e, cx) => this.openComposer(rKey, side, lineNo ?? 0, item.text, cx)))
             .child(signCell(item.kind))
@@ -990,23 +1020,10 @@ export default class PlusDiff extends View {
               div()
                 .flex_1()
                 .min_w(0)
-                .overflow_hidden()
-                .pr(6)
+                .overflow_x_scrollbar()
+                .pl(4)
+                .pr(10)
                 .child(this.renderCodeLine(item.text, item.tokens, item.kind, t)),
-            )
-            .child(
-              h_flex()
-                .id(`uni-addc-${i}`)
-                .w(22)
-                .h(ROW_H)
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .text_color(t.dim)
-                .cursor_pointer()
-                .hover((s) => s.text_color(t.accent))
-                .on_click((_e, cx) => this.openComposer(rKey, side, lineNo ?? 0, item.text, cx))
-                .child("+"),
             ),
         );
         out.push(...this.renderCommentCards(side, lineNo ?? 0, rKey, commentsByLine, t, cx));
@@ -1106,7 +1123,7 @@ export default class PlusDiff extends View {
           cx.spawn(async (cx) => { await this.loadActiveDiff(cx); });
         })
         .child(div().w(12).flex_none().text_size(10.5).font_medium().text_color(badgeColor).child(f.status))
-        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).tooltip(f.path).child(baseName(f.path)))
+        .child(renderFilePathLabel(f.path, t, 135))
         .when(hovered && section === "unstaged", (el) =>
           el
             .child(
@@ -1130,7 +1147,7 @@ export default class PlusDiff extends View {
     };
 
     return v_flex()
-      .w(240)
+      .w(256)
       .h_full()
       .flex_none()
       .bg(t.chrome)
@@ -1239,7 +1256,7 @@ export default class PlusDiff extends View {
               .font_medium()
               .when(canCommit, (el) => el.cursor_pointer())
               .on_click((_e, cx) => this.commitChanges(cx))
-              .child(this.busy ? "提交中…" : hasStaged ? `提交已暂存 (${this.staged.length})` : "暂存全部并提交"),
+              .child(this.busy ? "提交中…" : hasStaged ? `提交 (${this.staged.length})` : "全部提交"),
           ),
       );
   }
@@ -1334,6 +1351,33 @@ export default class PlusDiff extends View {
                   .bg(t.background)
                   .child(svg("mods/plus-diff/assets/search.svg").size(12).text_color(t.dim))
                   .child(Input.new(this.graphSearchInput).flex_1().h_full().text_size(11.5).text_color(t.foreground)),
+              )
+              .when(Boolean(this.historyPath), (el) =>
+                el.child(
+                  h_flex()
+                    .id("gr-path-filter")
+                    .h(25)
+                    .px(8)
+                    .gap(4)
+                    .items_center()
+                    .rounded(6)
+                    .border_1()
+                    .border_color(t.accent)
+                    .bg(withAlpha(t.accent, "20"))
+                    .text_size(11)
+                    .text_color(t.foreground)
+                    .cursor_pointer()
+                    .tooltip(`正在过滤路径: ${this.historyPath}（点击清除）`)
+                    .on_click((_e, cx) => {
+                      this.historyPath = null;
+                      cx.spawn(async (cx) => {
+                        await this.refreshGraph(cx);
+                        await this.loadActiveDiff(cx);
+                      });
+                    })
+                    .child(div().max_w(130).truncate().child(`路径: ${this.historyPath}`))
+                    .child(div().text_color(t.muted).child("×")),
+                ),
               )
               .child(
                 h_flex()
@@ -1510,7 +1554,7 @@ export default class PlusDiff extends View {
               .min_h(0)
               .child(
                 v_flex()
-                  .w(215)
+                  .w(240)
                   .h_full()
                   .flex_none()
                   .bg(t.chrome)
@@ -1539,7 +1583,7 @@ export default class PlusDiff extends View {
                           cx.spawn(async (cx) => { await this.loadActiveDiff(cx); });
                         })
                         .child(div().w(12).flex_none().text_size(10.5).text_color(badgeC).child(f.status))
-                        .child(div().flex_1().min_w(0).truncate().text_size(11.8).tooltip(f.path).child(baseName(f.path)))
+                        .child(renderFilePathLabel(f.path, t, 125))
                         .when(f.add > 0, (d) => d.child(div().text_size(10.5).text_color(t.ansi2).child(`+${f.add}`)))
                         .when(f.del > 0, (d) => d.child(div().text_size(10.5).text_color(t.ansi1).child(`−${f.del}`)));
                     }),
@@ -1575,14 +1619,33 @@ export default class PlusDiff extends View {
     const t = theme();
     const font = settings();
     const monoFont = font.font || font.font_family || "JetBrains Mono";
-    const codeSize = Math.max(12, (font.font_size ?? 14) - 1);
+    const splitCodeSize = Math.max(11, Math.min(12.5, (font.font_size ?? 14) - 2));
+    const uniCodeSize = Math.max(11.5, Math.min(13, (font.font_size ?? 14) - 1.5));
+    const activeCodeSize = this.viewMode === "split" && this.panelWidth >= 520 ? splitCodeSize : uniCodeSize;
 
     const req = shared("plus.diff.request");
     if (req && req.at && req.at !== this.lastReqAt && (!req.spaceId || req.spaceId === this.spaceId)) {
       this.lastReqAt = req.at;
-      if (req.scope === "commit" || req.scope === "branch") this.tab = "graph";
-      else if (req.scope) this.tab = "working";
-      if (req.file) this.workingSelection = { path: req.file, section: req.scope === "staged" ? "staged" : "unstaged" };
+      this.requestedCommitSha = req.commitSha ?? null;
+      if (req.scope === "history") {
+        this.tab = "graph";
+        this.historyPath = req.file || null;
+        if (req.file) this.selectedCommitFile = req.file;
+      } else if (req.scope === "commit" || req.scope === "branch" || req.commitSha) {
+        this.tab = "graph";
+        this.historyPath = null;
+        if (req.file) this.selectedCommitFile = req.file;
+      } else {
+        this.historyPath = null;
+        if (req.scope) this.tab = "working";
+        if (req.file) this.workingSelection = { path: req.file, section: req.scope === "staged" ? "staged" : "unstaged" };
+      }
+      this.loadRepo(cx);
+    }
+
+    const bumpAt = shared("plus.git.bump") ?? 0;
+    if (bumpAt && bumpAt !== this.lastBumpAt) {
+      this.lastBumpAt = bumpAt;
       this.loadRepo(cx);
     }
 
@@ -1622,23 +1685,25 @@ export default class PlusDiff extends View {
     const pill = (id, label, active, onClick, iconName = null, tip = null) =>
       h_flex()
         .id(id)
-        .h(26)
-        .px(8)
+        .h(25)
+        .px(7)
         .gap(5)
         .flex_none()
         .items_center()
-        .rounded(6)
-        .border_1()
-        .border_color(active ? t.accent : t.border)
-        .bg(active ? withAlpha(t.accent, "22") : t.raised)
+        .rounded(5)
+        .bg(active ? withAlpha(t.accent, "20") : "#00000000")
         .text_size(11.5)
-        .text_color(active ? t.foreground : t.muted)
+        .text_color(active ? t.accent : t.muted)
         .cursor_pointer()
         .when(Boolean(tip), (el) => el.tooltip(tip))
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_click(onClick)
         .when(Boolean(iconName), (el) => el.child(svg(`mods/plus-diff/assets/${iconName}.svg`).size(12.5)))
         .when(Boolean(label), (el) => el.child(label));
+
+    const activeSlash = activeFile ? activeFile.lastIndexOf("/") : -1;
+    const activeFileName = activeSlash >= 0 ? activeFile.slice(activeSlash + 1) : activeFile;
+    const activeFileDir = activeSlash >= 0 ? activeFile.slice(0, activeSlash + 1) : "";
 
     return v_flex()
       .id("plus-diff")
@@ -1658,10 +1723,10 @@ export default class PlusDiff extends View {
       .child(
         // Clean single-row IDE Git Header
         h_flex()
-          .h(38)
+          .h(36)
           .flex_none()
           .px(12)
-          .gap(10)
+          .gap(8)
           .items_center()
           .bg(t.chrome)
           .border_b(1)
@@ -1694,10 +1759,7 @@ export default class PlusDiff extends View {
               h_flex()
                 .gap(5)
                 .items_center()
-                .px(7)
-                .py(2)
-                .rounded(5)
-                .bg(t.surface)
+                .px(6)
                 .text_size(11.5)
                 .text_color(t.muted)
                 .child(svg("mods/plus-diff/assets/git-branch.svg").size(12).text_color(t.accent))
@@ -1734,10 +1796,28 @@ export default class PlusDiff extends View {
               "将审查批注或当前改动发送给 Agent",
             ),
           )
+          .child(
+            pill(
+              "git-dock-side",
+              "侧栏",
+              false,
+              () =>
+                dockGitToSidebar({
+                  spaceId: this.spaceId,
+                  mode: this.tab,
+                  file: this.activeFilePath(),
+                  section: this.workingSelection?.section ?? null,
+                  commitSha: this.selectedCommit?.sha ?? null,
+                  historyPath: this.historyPath,
+                }),
+              "panel-right",
+              "收起全屏视图并停靠到右侧 Git 侧栏",
+            ),
+          )
           .child(pill("git-ref", "", false, (_e, cx) => this.loadRepo(cx), "refresh", "刷新 Git 状态与提交树")),
       )
       .when(Boolean(this.error), (el) => el.child(div().p(20).text_color(t.ansi1).child(this.error)))
-      .when(!this.error && this.tab === "graph", (el) => el.child(this.renderGraphView(t, monoFont, codeSize, cx)))
+      .when(!this.error && this.tab === "graph", (el) => el.child(this.renderGraphView(t, monoFont, activeCodeSize, cx)))
       .when(!this.error && this.tab === "working", (el) =>
         el.child(
           h_flex()
@@ -1751,28 +1831,36 @@ export default class PlusDiff extends View {
                 .min_w(0)
                 .child(
                   h_flex()
-                    .h(32)
+                    .h(30)
                     .flex_none()
                     .px(12)
-                    .gap(8)
+                    .gap(6)
                     .items_center()
                     .bg(t.surface)
                     .border_b(1)
                     .border_color(t.border)
-                    .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().child(activeFile || "未选择文件"))
+                    .child(
+                      activeFile
+                        ? h_flex()
+                            .flex_1()
+                            .min_w(0)
+                            .items_baseline()
+                            .tooltip(activeFile)
+                            .when(Boolean(activeFileDir), (el) => el.child(div().truncate().text_size(11.5).text_color(t.dim).child(activeFileDir)))
+                            .child(div().flex_none().text_size(12).font_medium().text_color(t.foreground).child(activeFileName))
+                        : div().flex_1().text_size(12).text_color(t.dim).child("未选择文件"),
+                    )
                     .when(Boolean(this.workingSelection), (x) =>
                       x.child(
                         div()
                           .id("ws-toggle-stg")
-                          .px(7)
+                          .px(6)
                           .py(2)
-                          .rounded(5)
-                          .border_1()
-                          .border_color(t.border)
-                          .bg(t.raised)
+                          .rounded(4)
                           .text_size(11)
-                          .text_color(t.foreground)
+                          .text_color(this.workingSelection.section === "staged" ? t.blocked : t.ansi2)
                           .cursor_pointer()
+                          .hover((s) => s.bg(t.hover))
                           .on_click(() =>
                             this.runWorkingGitOp(
                               this.workingSelection.section === "staged"
@@ -1781,25 +1869,22 @@ export default class PlusDiff extends View {
                               cx,
                             ),
                           )
-                          .child(this.workingSelection.section === "staged" ? "− 取消暂存" : "+ 暂存"),
+                          .child(this.workingSelection.section === "staged" ? "取消暂存" : "暂存"),
                       ),
                     )
                     .when(Boolean(activeFile) && Boolean(this.root), (x) =>
                       x.child(
                         div()
                           .id("ws-edit-file")
-                          .px(7)
+                          .px(6)
                           .py(2)
-                          .rounded(5)
-                          .border_1()
-                          .border_color(t.border)
-                          .bg(t.raised)
+                          .rounded(4)
                           .text_size(11)
                           .text_color(t.muted)
                           .cursor_pointer()
                           .hover((s) => s.bg(t.hover).text_color(t.foreground))
                           .on_click(() => openViewerTabOrPane({ root: this.root, file: activeFile, on: this.on }))
-                          .child("编辑"),
+                          .child("打开源文件"),
                       ),
                     )
                     .when(this.staged.length + this.unstaged.length > 1, (x) =>
@@ -1807,7 +1892,7 @@ export default class PlusDiff extends View {
                         .child(
                           div()
                             .id("ws-prev-f")
-                            .px(6)
+                            .px(5)
                             .py(2)
                             .rounded(4)
                             .text_size(11)
@@ -1820,7 +1905,7 @@ export default class PlusDiff extends View {
                         .child(
                           div()
                             .id("ws-next-f")
-                            .px(6)
+                            .px(5)
                             .py(2)
                             .rounded(4)
                             .text_size(11)
@@ -1838,7 +1923,7 @@ export default class PlusDiff extends View {
                     .min_h(0)
                     .relative()
                     .font_family(monoFont)
-                    .text_size(codeSize)
+                    .text_size(activeCodeSize)
                     .child(
                       v_flex()
                         .id("ws-diff-canvas")
@@ -1849,7 +1934,7 @@ export default class PlusDiff extends View {
                         .when(!this.loadingDiff && Boolean(this.diffMessage), (x) =>
                           x.child(div().p(20).text_color(t.muted).child(this.diffMessage)),
                         )
-                        .when(!this.loadingDiff && !this.diffMessage, (x) => x.children(this.renderDiffBody(t, codeSize, cx))),
+                        .when(!this.loadingDiff && !this.diffMessage, (x) => x.children(this.renderDiffBody(t, activeCodeSize, cx))),
                     )
                     .child(Scrollbar.vertical("ws-diff-canvas").absolute().inset_0()),
                 ),

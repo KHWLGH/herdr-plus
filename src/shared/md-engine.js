@@ -185,20 +185,19 @@ export async function stageImageToAppCache(srcPathOrUrl, baseDir, on = null) {
       await fs.writeFile(dstPath, bytes);
     }
   } else {
-    if (isWindows()) {
-      const srcWin = toNativePath(resolved).replace(/'/g, "''");
-      const dstWin = toNativePath(dstPath).replace(/'/g, "''");
-      const r = await exec("powershell", [
-        "-NoProfile",
-        "-Command",
-        `Copy-Item -LiteralPath '${srcWin}' -Destination '${dstWin}' -Force`,
-      ]);
-      if (r.code !== 0) throw new Error(r.stderr || "复制图片失败");
-      bytes = await fs.readFile(dstPath);
-    } else {
-      const r = await exec("cp", [resolved, dstPath]);
-      if (r.code !== 0) throw new Error(r.stderr || "复制图片失败");
-      bytes = await fs.readFile(dstPath);
+    try {
+      bytes = await fs.readFile(resolved);
+      await fs.writeFile(dstPath, bytes);
+    } catch {
+      if (isWindows()) {
+        const r = await exec("cmd", ["/d", "/c", "copy", "/y", toNativePath(resolved), toNativePath(dstPath)]);
+        if (r.code !== 0) throw new Error(r.stderr || r.stdout || "复制图片失败");
+        bytes = await fs.readFile(dstPath);
+      } else {
+        const r = await exec("cp", [resolved, dstPath]);
+        if (r.code !== 0) throw new Error(r.stderr || "复制图片失败");
+        bytes = await fs.readFile(dstPath);
+      }
     }
   }
 

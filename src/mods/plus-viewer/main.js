@@ -8,6 +8,7 @@ import {
   writeTextFile,
   shared,
   run,
+  exec,
   panes,
   spaces,
   openOverlay,
@@ -18,8 +19,10 @@ import {
 } from "herdr";
 import {
   baseName,
+  bumpGitState,
   dirName,
   joinPath,
+  openDiffTab,
   sendToActiveAgent,
   shortPath,
   toSlash,
@@ -91,6 +94,9 @@ export default class PlusViewer extends View {
     this.copiedCodeIdx = -1;
     this.editor = null;
     this.lastReqAt = 0;
+    this.gitInfo = null;
+    this.gitRoots = new Map();
+    this.lastBumpAt = shared("plus.git.bump") ?? 0;
 
     const p = props() ?? {};
     if (p.lightbox) return;
@@ -154,11 +160,18 @@ export default class PlusViewer extends View {
     this.editor = null;
     this.docRev++;
 
+    const nextName = baseName(file);
     const mine = this.myPane();
-    if (mine?.tab) run("tab.rename", { id: mine.tab, name: baseName(file) });
+    if (mine?.tab) {
+      const sp = spaces().find((s) => (s.tabs ?? []).some((t) => t.id === mine.tab));
+      const tabObj = sp?.tabs?.find((t) => t.id === mine.tab);
+      if (tabObj?.name !== nextName) run("tab.rename", { id: mine.tab, name: nextName });
+    }
 
     const ext = fileExt(file);
     const fullPath = this.absPath();
+    this.gitInfo = null;
+    this.loadGitInfo(fullPath, on, cx);
 
     if (IMG_EXTS.has(ext)) {
       cx.spawn(async (cx) => {
@@ -279,11 +292,115 @@ export default class PlusViewer extends View {
         await writeTextFile(fullPath, next, expected);
         this.snapshot = next;
         this.dirty = false;
+        bumpGitState();
+        this.loadGitInfo(fullPath, this.on, cx);
         notify({ title: "已保存文件", body: baseName(fullPath), level: "success", timeout: 2000 });
       } catch (e) {
         notify({ title: "保存失败（文件可能已在外部被修改）", body: String(e.message ?? e), level: "error" });
       }
       cx.notify();
+    });
+  }
+
+  loadGitInfo(fullPath, on, cx) {
+    const root = this.root;
+    if (!root || !fullPath) return;
+    const cacheKey = JSON.stringify([on ?? null, toSlash(root)]);
+    cx.spawn(async (cx) => {
+      let gitRoot = this.gitRoots.get(cacheKey);
+      if (gitRoot === undefined) {
+        const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd: root, on }).catch(() => null);
+        gitRoot = top?.code === 0 ? toSlash(top.stdout.trim()) : null;
+        this.gitRoots.set(cacheKey, gitRoot);
+      }
+      if (!gitRoot || this.absPath() !== fullPath) return;
+      const normFull = toSlash(fullPath);
+      const gLow = gitRoot.toLowerCase();
+      if (!normFull.toLowerCase().startsWith(gLow + "/")) return;
+      const repoRel = normFull.slice(gitRoot.length + 1);
+
+      const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false"];
+      const [stRes, logRes] = await Promise.all([
+        exec("git", [...READ, "status", "--porcelain=v1", "-z", "--no-renames", "--ignored=matching", "--", repoRel], {
+          cwd: gitRoot,
+          on,
+        }).catch(() => null),
+        exec("git", ["--no-optional-locks", "log", "-n", "1", "--format=%H%x09%h%x09%cr%x09%an%x09%s", "--", repoRel], {
+          cwd: gitRoot,
+          on,
+        }).catch(() => null),
+      ]);
+      if (this.absPath() !== fullPath) return;
+
+      let badge = null;
+      let colorKey = "muted";
+      let staged = false;
+      let unstaged = false;
+      let untracked = false;
+      let ignored = false;
+
+      if (stRes?.code === 0 && stRes.stdout) {
+        const tok = stRes.stdout.split("\0").find(Boolean);
+        if (tok) {
+          const xy = tok.slice(0, 2);
+          if (xy === "!!") {
+            badge = "已忽略";
+            colorKey = "dim";
+            ignored = true;
+          } else if (xy === "??") {
+            badge = "未跟踪";
+            colorKey = "ansi2";
+            untracked = true;
+          } else if (xy.includes("U") || xy === "AA" || xy === "DD") {
+            badge = "冲突";
+            colorKey = "ansi1";
+            staged = true;
+            unstaged = true;
+          } else if (xy[0] === "A") {
+            badge = "已暂存";
+            colorKey = "ansi2";
+            staged = true;
+            unstaged = xy[1] !== " ";
+          } else if (xy[0] === "D" || xy[1] === "D") {
+            badge = "已删除";
+            colorKey = "ansi1";
+            staged = xy[0] !== " ";
+            unstaged = xy[1] !== " ";
+          } else {
+            staged = xy[0] !== " " && xy[0] !== "?";
+            unstaged = xy[1] !== " ";
+            badge = staged && !unstaged ? "已暂存" : "已修改";
+            colorKey = staged && !unstaged ? "ansi2" : "blocked";
+          }
+        }
+      }
+
+      let lastCommit = null;
+      if (logRes?.code === 0 && logRes.stdout.trim()) {
+        const [sha, shortSha, relTime, author, ...subjParts] = logRes.stdout.trim().split("\t");
+        if (sha && shortSha) {
+          lastCommit = {
+            sha,
+            shortSha,
+            relTime: relTime || "",
+            author: author || "",
+            subject: subjParts.join("\t"),
+          };
+        }
+      }
+
+      this.gitInfo = { gitRoot, repoRel, badge, colorKey, staged, unstaged, untracked, ignored, lastCommit };
+      cx.notify();
+    });
+  }
+
+  syncDiskContentIfChanged(fullPath, cx) {
+    const on = this.on;
+    const expectedOld = this.snapshot;
+    cx.spawn(async (cx) => {
+      const content = await readTextFile(fullPath, { on }).catch(() => null);
+      if (content === null || content === expectedOld || this.dirty || this.absPath() !== fullPath) return;
+      this.loadTarget(this.root, this.file, on, null, cx);
     });
   }
 
@@ -815,6 +932,21 @@ export default class PlusViewer extends View {
     const isImg = IMG_EXTS.has(ext);
     const font = settings();
 
+    const bumpAt = shared("plus.git.bump") ?? 0;
+    if (bumpAt && bumpAt !== this.lastBumpAt) {
+      this.lastBumpAt = bumpAt;
+      if (this.file) {
+        const fullPath = this.absPath();
+        this.loadGitInfo(fullPath, this.on, cx);
+        if (!this.dirty && !isImg) {
+          this.syncDiskContentIfChanged(fullPath, cx);
+        }
+      }
+    }
+
+    const gitInfo = this.gitInfo;
+    const badgeColor = gitInfo?.badge ? t[gitInfo.colorKey] ?? t.muted : t.muted;
+
     const pillBtn = (id, iconName, labelText, active, onClick, tip = null) =>
       h_flex()
         .id(id)
@@ -881,6 +1013,43 @@ export default class PlusViewer extends View {
               .tooltip(this.absPath())
               .child(this.file ? shortPath(this.relPath()) : "文档预览"),
           )
+          .when(Boolean(gitInfo?.badge), (el) =>
+            el.child(
+              div()
+                .flex_none()
+                .px(6)
+                .py(1)
+                .rounded(4)
+                .bg(withAlpha(badgeColor, "22"))
+                .text_size(10.5)
+                .font_medium()
+                .text_color(badgeColor)
+                .child(gitInfo.badge),
+            ),
+          )
+          .when(Boolean(gitInfo?.lastCommit), (el) =>
+            el.child(
+              h_flex()
+                .id("vw-git-commit")
+                .h(23)
+                .flex_none()
+                .px(7)
+                .gap(4)
+                .items_center()
+                .rounded(5)
+                .border_1()
+                .border_color(t.border)
+                .bg(t.raised)
+                .text_size(11)
+                .text_color(t.muted)
+                .cursor_pointer()
+                .tooltip(`${gitInfo.lastCommit.author}: ${gitInfo.lastCommit.subject}（点击查看该提交）`)
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_click(() => openDiffTab(this.spaceId(), gitInfo.repoRel, "commit", gitInfo.lastCommit.sha))
+                .child(svg("mods/plus-viewer/assets/git-branch.svg").size(11))
+                .child(`${gitInfo.lastCommit.shortSha} · ${gitInfo.lastCommit.relTime}`),
+            ),
+          )
           .when(this.dirty, (el) =>
             el.child(
               div()
@@ -912,6 +1081,30 @@ export default class PlusViewer extends View {
                 this.editor.set_soft_wrap(this.softWrap);
                 cx.notify();
               }),
+            ),
+          )
+          .when(Boolean(this.file && gitInfo && !gitInfo.ignored && gitInfo.badge), (el) =>
+            el.child(
+              pillBtn(
+                "vw-git-diff",
+                "git-compare",
+                "查看变更",
+                false,
+                () => openDiffTab(this.spaceId(), gitInfo.repoRel, gitInfo.staged && !gitInfo.unstaged ? "staged" : "unstaged"),
+                "在双栏 Git 视图中对比当前文件的修改",
+              ),
+            ),
+          )
+          .when(Boolean(this.file && gitInfo && !gitInfo.ignored && (gitInfo.lastCommit || !gitInfo.untracked)), (el) =>
+            el.child(
+              pillBtn(
+                "vw-git-hist",
+                "clock",
+                "历史",
+                false,
+                () => openDiffTab(this.spaceId(), gitInfo.repoRel, "history"),
+                "查看此文件的 Git 提交历史",
+              ),
             ),
           )
           .when(Boolean(this.file), (el) =>

@@ -4,6 +4,7 @@ import {
   setShared,
   panes,
   spaces,
+  layout,
   focused,
   exec,
   hc,
@@ -290,15 +291,22 @@ export async function sendToActiveAgent(text, spaceId = null, { switchFocus = fa
   }
 }
 
-export function openDiffTab(spaceId = null, file = null, scope = null) {
+export function openDiffTab(spaceId = null, file = null, scope = null, commitSha = null) {
   const sp = spaces();
   const targetSpace = sp.find((s) => s.id === spaceId) ?? sp.find((s) => s.active);
   if (!targetSpace) return;
-  if (file || scope) {
+  const root = layout();
+  const panel = findLayoutNode(root, "panel");
+  const panelBody = findLayoutNode(root, "panel-body");
+  if (panel && !panel.hidden && panelBody?.active === "changes") {
+    run("layout.hide", { id: "panel" });
+  }
+  if (file || scope || commitSha) {
     setShared("plus.diff.request", {
       spaceId: targetSpace.id,
       file: file ?? null,
       scope: scope ?? null,
+      commitSha: commitSha ?? null,
       at: Date.now(),
     });
   }
@@ -314,8 +322,40 @@ export function openDiffTab(spaceId = null, file = null, scope = null) {
     name: "Git",
     space: targetSpace.id,
     mod: "plus-diff",
-    props: { spaceId: targetSpace.id, file, scope },
+    props: { spaceId: targetSpace.id, file, scope, commitSha },
   });
+}
+
+export function bumpGitState() {
+  setShared("plus.git.bump", Date.now());
+}
+
+export function dockGitToSidebar({
+  spaceId = null,
+  mode = "working",
+  file = null,
+  section = null,
+  commitSha = null,
+  historyPath = null,
+} = {}) {
+  const sp = spaces();
+  const targetSpace = sp.find((s) => s.id === spaceId) ?? sp.find((s) => s.active);
+  setShared("plus.git.sidebar", {
+    spaceId: targetSpace?.id ?? spaceId,
+    mode,
+    file,
+    section,
+    commitSha,
+    historyPath,
+    at: Date.now(),
+  });
+  run("layout.select", { stack: "panel-body", child: "changes" });
+  run("layout.show", { id: "panel" });
+  if (targetSpace && (targetSpace.tabs ?? []).length > 1) {
+    const ps = panes();
+    const gitTab = targetSpace.tabs.find((t) => ps.some((p) => p.tab === t.id && p.mod === "plus-diff"));
+    if (gitTab) run("tab.close", { id: gitTab.id, confirmed: true });
+  }
 }
 
 export function openViewerTabOrPane({ root, file, on = null, line = null, split = false, forceNewTab = false }) {
