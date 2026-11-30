@@ -635,14 +635,14 @@ export default class PlusChanges extends View {
     });
   }
 
-  executeDiscard(payload, cx) {
+  executeDiscard(payload, cx, { fromRender = false } = {}) {
     if (!this.root || this.busy) return;
     const root = this.root;
     const on = this.on;
     const context = this.context;
     this.busy = true;
     this.note = null;
-    cx.notify();
+    if (!fromRender) cx.notify();
     cx.spawn(async (cx) => {
       try {
         if (payload.all) {
@@ -756,7 +756,7 @@ export default class PlusChanges extends View {
       );
   }
 
-  fileRow(f, section, t, cx) {
+  fileRow(f, section, t) {
     const slash = f.path.lastIndexOf("/");
     const name = slash >= 0 ? f.path.slice(slash + 1) : f.path;
     const dirPath = slash >= 0 ? f.path.slice(0, slash) : "";
@@ -779,7 +779,7 @@ export default class PlusChanges extends View {
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click((_e, cx) => {
           cx.stop_propagation();
-          fn();
+          fn(cx);
         })
         .child(svg(`mods/plus-changes/assets/${iconName}.svg`).size(12));
 
@@ -795,6 +795,7 @@ export default class PlusChanges extends View {
       .items_center()
       .rounded(6)
       .cursor_pointer()
+      .tooltip(f.path)
       .when(active, (e) => e.bg(t.selected))
       .when(!active, (e) => e.hover((s) => s.bg(t.hover)))
       .on_hover((on, cx) => {
@@ -816,7 +817,6 @@ export default class PlusChanges extends View {
           .min_w(0)
           .gap(5)
           .items_baseline()
-          .tooltip(f.path)
           .child(div().max_w(160).truncate().text_size(12.2).text_color(t.foreground).child(name))
           .when(Boolean(dirPath), (el) =>
             el.child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(dirPath)),
@@ -843,10 +843,10 @@ export default class PlusChanges extends View {
                   }),
                 ),
               )
-              .child(miniBtn(`cstg-${rowKey}`, "plus", tr("暂存更改", "Stage changes"), () => this.runGitOp(["add", "--", f.path], cx))),
+              .child(miniBtn(`cstg-${rowKey}`, "plus", tr("暂存更改", "Stage changes"), (cx) => this.runGitOp(["add", "--", f.path], cx))),
           )
           .when(section === "staged", (x) =>
-            x.child(miniBtn(`cunstg-${rowKey}`, "minus", tr("取消暂存", "Unstage changes"), () => this.runGitOp(["reset", "HEAD", "--", f.path], cx))),
+            x.child(miniBtn(`cunstg-${rowKey}`, "minus", tr("取消暂存", "Unstage changes"), (cx) => this.runGitOp(["reset", "HEAD", "--", f.path], cx))),
           ),
       )
       .when(!hovered && f.add > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi2).child(`+${f.add}`)))
@@ -893,7 +893,7 @@ export default class PlusChanges extends View {
     return div().w(graphW).h(ROW_HEIGHT).flex_none().relative().children(els);
   }
 
-  renderGraphSection(t, codeSize, cx) {
+  renderGraphSection(t, codeSize) {
     const monoFont = settings().font_family ?? "JetBrains Mono";
     const q = this.graphFilter;
     const visibleRows = q
@@ -1250,7 +1250,7 @@ export default class PlusChanges extends View {
       );
   }
 
-  renderWorkingSection(t, codeSize, cx) {
+  renderWorkingSection(t, codeSize) {
     const allFiles = [...this.staged, ...this.unstaged];
     const enabled = Boolean(this.message.trim() && this.root && !this.busy && !this.loading && allFiles.length > 0);
     const hasStaged = this.staged.length > 0;
@@ -1320,7 +1320,7 @@ export default class PlusChanges extends View {
                       ],
                     ),
                   )
-                  .when(!this.foldStaged, (x) => x.children(this.staged.map((f) => this.fileRow(f, "staged", t, cx)))),
+                  .when(!this.foldStaged, (x) => x.children(this.staged.map((f) => this.fileRow(f, "staged", t)))),
               )
               .when(this.unstaged.length > 0, (el) =>
                 el
@@ -1373,7 +1373,7 @@ export default class PlusChanges extends View {
                       ],
                     ),
                   )
-                  .when(!this.foldUnstaged, (x) => x.children(this.unstaged.map((f) => this.fileRow(f, "unstaged", t, cx)))),
+                  .when(!this.foldUnstaged, (x) => x.children(this.unstaged.map((f) => this.fileRow(f, "unstaged", t)))),
               )
               .when(allFiles.length === 0, (el) =>
                 el.child(
@@ -1583,7 +1583,7 @@ export default class PlusChanges extends View {
     const discardReq = shared("plus.changes.discard");
     if (discardReq?.token && discardReq.token !== this.lastDiscardToken) {
       this.lastDiscardToken = discardReq.token;
-      this.executeDiscard(discardReq, cx);
+      this.executeDiscard(discardReq, cx, { fromRender: true });
     }
 
     const t = theme();
@@ -1715,7 +1715,7 @@ export default class PlusChanges extends View {
           )
           .child(hdrBtn("chg-refresh", "refresh", tr("刷新 Git 状态", "Refresh Git status"), (_e, cx) => this.refresh(cx, true))),
       )
-      .when(this.mode === "working", (el) => el.child(this.renderWorkingSection(t, codeSize, cx)))
-      .when(this.mode === "graph", (el) => el.child(this.renderGraphSection(t, codeSize, cx)));
+      .when(this.mode === "working", (el) => el.child(this.renderWorkingSection(t, codeSize)))
+      .when(this.mode === "graph", (el) => el.child(this.renderGraphSection(t, codeSize)));
   }
 }

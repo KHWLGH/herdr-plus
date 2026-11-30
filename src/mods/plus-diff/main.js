@@ -18,6 +18,7 @@ import {
 } from "herdr";
 import {
   baseName,
+  bumpGitState,
   confirmIfNeeded,
   dockGitToSidebar,
   effectiveSpaceFolder,
@@ -52,7 +53,6 @@ function renderFilePathLabel(filePath, t, maxNameW = 135) {
     .min_w(0)
     .gap(5)
     .items_baseline()
-    .tooltip(filePath)
     .child(div().max_w(maxNameW).truncate().text_size(12).text_color(t.foreground).child(fName))
     .when(Boolean(fDir), (el) => el.child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(fDir)));
 }
@@ -108,6 +108,7 @@ export default class PlusDiff extends View {
     this.rowLimit = 500;
     this.loading = false;
     this.loadingDiff = false;
+    this.diffGen = 0;
     this.busy = false;
     this.error = null;
     this.diffMessage = null;
@@ -399,50 +400,79 @@ export default class PlusDiff extends View {
   }
 
   async loadActiveDiff(cx) {
+    const gen = ++this.diffGen;
     this.rowLimit = 500;
     this.composer = null;
-    if (!this.root) return;
-
-    let targetFile = null;
-    let fileObj = null;
-
-    if (this.tab === "working") {
-      if (!this.workingSelection) {
-        this.hunks = [];
-        this.sideRows = [];
-        this.uniRows = [];
-        this.diffMessage =
-          this.staged.length || this.unstaged.length
-            ? { zh: "请在左侧选择文件查看差异", en: "Select a file on the left to view diff" }
-            : { zh: "工作区干净，没有未提交更改", en: "Working tree clean, no uncommitted changes" };
-        return;
-      }
-      targetFile = this.workingSelection.path;
-      const pool = this.workingSelection.section === "staged" ? this.staged : this.unstaged;
-      fileObj = pool.find((f) => f.path === targetFile);
-    } else {
-      if (!this.selectedCommit || !this.selectedCommitFile) {
-        this.hunks = [];
-        this.sideRows = [];
-        this.uniRows = [];
-        this.diffMessage = this.selectedCommit
-          ? { zh: "该提交没有文件差异", en: "No file changes in this commit" }
-          : { zh: "暂无提交记录", en: "No commits yet" };
-        return;
-      }
-      targetFile = this.selectedCommitFile;
-      fileObj = this.commitFiles.find((f) => f.path === targetFile);
-    }
-
-    if (!fileObj) return;
-    this.loadingDiff = true;
-    this.diffMessage = null;
-    cx.notify();
-
     try {
+      if (!this.root) return;
+
+      let targetFile = null;
+      let fileObj = null;
+
+      if (this.tab === "working") {
+        if (!this.workingSelection) {
+          if (this.unstaged.length) this.workingSelection = { path: this.unstaged[0].path, section: "unstaged" };
+          else if (this.staged.length) this.workingSelection = { path: this.staged[0].path, section: "staged" };
+        }
+        if (!this.workingSelection) {
+          this.hunks = [];
+          this.sideRows = [];
+          this.uniRows = [];
+          this.diffMessage = { zh: "工作区干净，没有未提交更改", en: "Working tree clean, no uncommitted changes" };
+          return;
+        }
+        targetFile = this.workingSelection.path;
+        const pool = this.workingSelection.section === "staged" ? this.staged : this.unstaged;
+        fileObj = pool.find((f) => f.path === targetFile);
+        if (!fileObj) {
+          const fallback = this.unstaged[0]
+            ? { file: this.unstaged[0], section: "unstaged" }
+            : this.staged[0]
+              ? { file: this.staged[0], section: "staged" }
+              : null;
+          if (fallback) {
+            this.workingSelection = { path: fallback.file.path, section: fallback.section };
+            targetFile = fallback.file.path;
+            fileObj = fallback.file;
+          } else {
+            this.workingSelection = null;
+            this.hunks = [];
+            this.sideRows = [];
+            this.uniRows = [];
+            this.diffMessage = { zh: "工作区干净，没有未提交更改", en: "Working tree clean, no uncommitted changes" };
+            return;
+          }
+        }
+      } else {
+        if (!this.selectedCommit || !this.selectedCommitFile) {
+          this.hunks = [];
+          this.sideRows = [];
+          this.uniRows = [];
+          this.diffMessage = this.selectedCommit
+            ? { zh: "该提交没有文件差异", en: "No file changes in this commit" }
+            : { zh: "暂无提交记录", en: "No commits yet" };
+          return;
+        }
+        targetFile = this.selectedCommitFile;
+        fileObj = this.commitFiles.find((f) => f.path === targetFile);
+      }
+
+      if (!fileObj) {
+        this.hunks = [];
+        this.sideRows = [];
+        this.uniRows = [];
+        this.diffMessage = { zh: "未找到该文件的差异", en: "Diff not found for this file" };
+        return;
+      }
+
+      this.loadingDiff = true;
+      this.diffMessage = null;
+      cx.notify();
+
       let rawDiff = "";
       if (this.tab === "working" && fileObj.fresh) {
         const text = await readTextFile(`${this.root}/${fileObj.path}`, { on: this.on }).catch(() => null);
+        if (this.diffGen !== gen) return;
         if (text === null) {
           this.diffMessage = { zh: "无法读取该文件内容", en: "Unable to read file contents" };
           this.hunks = [];
@@ -472,6 +502,7 @@ export default class PlusDiff extends View {
           args = [...READ, "diff-tree", "--no-commit-id", "-p", "--root", ...flags, this.selectedCommit.sha, "--", targetFile];
         }
         const r = await exec("git", args, { cwd: this.root, on: this.on });
+        if (this.diffGen !== gen) return;
         if (r.code !== 0) throw new Error(r.stderr || r.stdout);
         rawDiff = r.stdout;
       }
@@ -489,13 +520,16 @@ export default class PlusDiff extends View {
         this.uniRows = buildUnifiedRows(hunks);
       }
     } catch (e) {
+      if (this.diffGen !== gen) return;
       this.diffMessage = { zh: `加载差异失败：${e.message ?? e}`, en: `Failed to load diff: ${e.message ?? e}` };
       this.hunks = [];
       this.sideRows = [];
       this.uniRows = [];
     } finally {
-      this.loadingDiff = false;
-      cx.notify();
+      if (this.diffGen === gen) {
+        this.loadingDiff = false;
+        cx.notify();
+      }
     }
   }
 
@@ -503,16 +537,17 @@ export default class PlusDiff extends View {
     return this.tab === "working" ? this.workingSelection?.path ?? null : this.selectedCommitFile ?? null;
   }
 
-  runWorkingGitOp(args, cx) {
+  runWorkingGitOp(args, cx, { fromRender = false } = {}) {
     if (!this.root || this.busy) return;
     this.busy = true;
-    cx.notify();
+    if (!fromRender) cx.notify();
     cx.spawn(async (cx) => {
       try {
         const r = await exec("git", args, { cwd: this.root, on: this.on });
         if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
         await this.refreshWorking(cx);
         await this.loadActiveDiff(cx);
+        bumpGitState();
       } catch (e) {
         notify({ title: tr("Git 操作失败", "Git operation failed"), body: String(e.message ?? e), level: "error" });
       } finally {
@@ -522,10 +557,10 @@ export default class PlusDiff extends View {
     });
   }
 
-  executeDiscardFile(payload, cx) {
+  executeDiscardFile(payload, cx, { fromRender = false } = {}) {
     if (!this.root || this.busy) return;
     this.busy = true;
-    cx.notify();
+    if (!fromRender) cx.notify();
     cx.spawn(async (cx) => {
       try {
         if (payload.all) {
@@ -540,6 +575,7 @@ export default class PlusDiff extends View {
         }
         await this.refreshWorking(cx);
         await this.loadActiveDiff(cx);
+        bumpGitState();
       } catch (e) {
         notify({ title: tr("丢弃失败", "Discard failed"), body: String(e.message ?? e), level: "error" });
       } finally {
@@ -567,6 +603,7 @@ export default class PlusDiff extends View {
         notify({ title: tr("Git 提交成功", "Git commit succeeded"), body: msg, level: "success", timeout: 2500 });
         await Promise.all([this.refreshWorking(cx), this.refreshGraph(cx)]);
         await this.loadActiveDiff(cx);
+        bumpGitState();
       } catch (e) {
         notify({ title: tr("提交失败", "Commit failed"), body: String(e.message ?? e), level: "error" });
       } finally {
@@ -576,34 +613,37 @@ export default class PlusDiff extends View {
     });
   }
 
-  async applyHunkOp(hunk, op, cx) {
+  applyHunkOp(hunk, op, cx, { fromRender = false } = {}) {
     const targetFile = this.workingSelection?.path;
     if (!targetFile || !this.root || this.busy) return;
     this.busy = true;
-    cx.notify();
-    const patchDir = `${toSlash(appHome())}/data/plus-diff`;
-    const patchPath = `${patchDir}/hunk-${Date.now()}.patch`;
-    try {
-      const patchText = buildHunkPatch(targetFile, hunk);
-      await fs.mkdir(patchDir, { recursive: true });
-      await fs.writeFile(patchPath, patchText);
-      const args =
-        op === "stage"
-          ? ["apply", "--cached", "--unidiff-zero", patchPath]
-          : op === "unstage"
-            ? ["apply", "--cached", "-R", "--unidiff-zero", patchPath]
-            : ["apply", "-R", "--unidiff-zero", patchPath];
-      const r = await exec("git", args, { cwd: this.root, on: this.on });
-      if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
-      await this.refreshWorking(cx);
-      await this.loadActiveDiff(cx);
-    } catch (e) {
-      notify({ title: tr("区块操作失败", "Hunk operation failed"), body: String(e.message ?? e), level: "error" });
-    } finally {
-      await fs.unlink(patchPath).catch(() => {});
-      this.busy = false;
-      cx.notify();
-    }
+    if (!fromRender) cx.notify();
+    cx.spawn(async (cx) => {
+      const patchDir = `${toSlash(appHome())}/data/plus-diff`;
+      const patchPath = `${patchDir}/hunk-${Date.now()}.patch`;
+      try {
+        const patchText = buildHunkPatch(targetFile, hunk);
+        await fs.mkdir(patchDir, { recursive: true });
+        await fs.writeFile(patchPath, patchText);
+        const args =
+          op === "stage"
+            ? ["apply", "--cached", "--unidiff-zero", patchPath]
+            : op === "unstage"
+              ? ["apply", "--cached", "-R", "--unidiff-zero", patchPath]
+              : ["apply", "-R", "--unidiff-zero", patchPath];
+        const r = await exec("git", args, { cwd: this.root, on: this.on });
+        if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+        await this.refreshWorking(cx);
+        await this.loadActiveDiff(cx);
+        bumpGitState();
+      } catch (e) {
+        notify({ title: tr("区块操作失败", "Hunk operation failed"), body: String(e.message ?? e), level: "error" });
+      } finally {
+        await fs.unlink(patchPath).catch(() => {});
+        this.busy = false;
+        cx.notify();
+      }
+    });
   }
 
   openComposer(key, side, line, codeLine, cx) {
@@ -700,6 +740,7 @@ export default class PlusDiff extends View {
       const idx = this.commitFiles.findIndex((f) => f.path === this.selectedCommitFile);
       this.selectedCommitFile = this.commitFiles[(idx < 0 ? 0 : idx + delta + this.commitFiles.length) % this.commitFiles.length].path;
     }
+    cx.notify();
     cx.spawn(async (cx) => {
       await this.loadActiveDiff(cx);
     });
@@ -746,7 +787,7 @@ export default class PlusDiff extends View {
       );
   }
 
-  renderCommentCards(side, line, rowKey, commentsByLine, t, cx) {
+  renderCommentCards(side, line, rowKey, commentsByLine, t) {
     const matched = commentsByLine.get(`${side}:${line}`) ?? [];
     const showComposer = this.composer?.key === rowKey;
     if (!matched.length && !showComposer) return [];
@@ -882,7 +923,7 @@ export default class PlusDiff extends View {
     return cards;
   }
 
-  renderHunkHeader(hunk, t, cx) {
+  renderHunkHeader(hunk, t) {
     const isWorking = this.tab === "working";
     const fileObj = isWorking
       ? (this.workingSelection?.section === "staged" ? this.staged : this.unstaged).find((f) => f.path === this.workingSelection?.path)
@@ -933,14 +974,14 @@ export default class PlusDiff extends View {
             ),
           )
           .child(div().text_size(10).text_color(t.dim).child("·"))
-          .child(hBtn(`hk-stg-${hunk.index}`, tr("暂存此块", "Stage Hunk"), t.ansi2, () => this.applyHunkOp(hunk, "stage", cx))),
+          .child(hBtn(`hk-stg-${hunk.index}`, tr("暂存此块", "Stage Hunk"), t.ansi2, (_e, cx) => this.applyHunkOp(hunk, "stage", cx))),
       )
       .when(canUnstage, (el) =>
-        el.child(hBtn(`hk-unstg-${hunk.index}`, tr("取消暂存此块", "Unstage Hunk"), t.blocked, () => this.applyHunkOp(hunk, "unstage", cx))),
+        el.child(hBtn(`hk-unstg-${hunk.index}`, tr("取消暂存此块", "Unstage Hunk"), t.blocked, (_e, cx) => this.applyHunkOp(hunk, "unstage", cx))),
       );
   }
 
-  renderDiffBody(t, codeSize, cx) {
+  renderDiffBody(t, codeSize) {
     const isSplit = this.viewMode === "split" && this.panelWidth >= 520;
     const rows = isSplit ? this.sideRows : this.uniRows;
     const shown = rows.slice(0, this.rowLimit);
@@ -990,7 +1031,7 @@ export default class PlusDiff extends View {
     for (let i = 0; i < shown.length; i++) {
       const item = shown[i];
       if (item.type === "hunk") {
-        out.push(this.renderHunkHeader(item.hunk, t, cx));
+        out.push(this.renderHunkHeader(item.hunk, t));
         continue;
       }
 
@@ -1063,7 +1104,7 @@ export default class PlusDiff extends View {
                 ),
             ),
         );
-        out.push(...this.renderCommentCards(targetSide, targetLine, rKey, commentsByLine, t, cx));
+        out.push(...this.renderCommentCards(targetSide, targetLine, rKey, commentsByLine, t));
       } else {
         const bg = item.kind === "+" ? withAlpha(t.ansi2, "18") : item.kind === "-" ? withAlpha(t.ansi1, "18") : t.background;
         const side = item.kind === "-" ? "old" : "new";
@@ -1091,7 +1132,7 @@ export default class PlusDiff extends View {
                 .child(this.renderCodeLine(item.text, item.tokens, item.kind, t)),
             ),
         );
-        out.push(...this.renderCommentCards(side, lineNo ?? 0, rKey, commentsByLine, t, cx));
+        out.push(...this.renderCommentCards(side, lineNo ?? 0, rKey, commentsByLine, t));
       }
     }
 
@@ -1122,7 +1163,7 @@ export default class PlusDiff extends View {
     return out;
   }
 
-  renderWorkingSidebar(t, cx) {
+  renderWorkingSidebar(t) {
     const hasStaged = this.staged.length > 0;
     const hasAny = this.staged.length > 0 || this.unstaged.length > 0;
     const canCommit = Boolean(this.commitMsg.trim() && !this.busy && hasAny);
@@ -1164,7 +1205,7 @@ export default class PlusDiff extends View {
           .tooltip(tip)
           .hover((s) => s.bg(t.raised).text_color(t.foreground))
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click((_e, cx) => { cx.stop_propagation(); fn(); })
+          .on_click((_e, cx) => { cx.stop_propagation(); fn(cx); })
           .child(svg(`mods/plus-diff/assets/${iconName}.svg`).size(11.5));
 
       return h_flex()
@@ -1176,6 +1217,7 @@ export default class PlusDiff extends View {
         .items_center()
         .rounded(6)
         .cursor_pointer()
+        .tooltip(f.path)
         .when(sel, (el) => el.bg(t.selected))
         .when(!sel, (el) => el.hover((s) => s.bg(t.hover)))
         .on_hover((on, cx) => {
@@ -1185,6 +1227,7 @@ export default class PlusDiff extends View {
         })
         .on_click((_e, cx) => {
           this.workingSelection = { path: f.path, section };
+          cx.notify();
           cx.spawn(async (cx) => { await this.loadActiveDiff(cx); });
         })
         .child(div().w(12).flex_none().text_size(10.5).font_medium().text_color(badgeColor).child(f.status))
@@ -1204,10 +1247,10 @@ export default class PlusDiff extends View {
                 }),
               ),
             )
-            .child(actBtn(`wstg-${rKey}`, "plus", tr("暂存更改", "Stage changes"), () => this.runWorkingGitOp(["add", "--", f.path], cx))),
+            .child(actBtn(`wstg-${rKey}`, "plus", tr("暂存更改", "Stage changes"), (cx) => this.runWorkingGitOp(["add", "--", f.path], cx))),
         )
         .when(hovered && section === "staged", (el) =>
-          el.child(actBtn(`wunstg-${rKey}`, "minus", tr("取消暂存", "Unstage changes"), () => this.runWorkingGitOp(["reset", "HEAD", "--", f.path], cx))),
+          el.child(actBtn(`wunstg-${rKey}`, "minus", tr("取消暂存", "Unstage changes"), (cx) => this.runWorkingGitOp(["reset", "HEAD", "--", f.path], cx))),
         )
         .when(!hovered && f.add > 0, (el) => el.child(div().text_size(10.5).text_color(t.ansi2).child(`+${f.add}`)))
         .when(!hovered && f.del > 0, (el) => el.child(div().text_size(10.5).text_color(t.ansi1).child(`−${f.del}`)));
@@ -1374,7 +1417,7 @@ export default class PlusDiff extends View {
     return div().w(graphW).h(ROW_HEIGHT).flex_none().relative().children(els);
   }
 
-  renderGraphView(t, monoFont, codeSize, cx) {
+  renderGraphView(t, monoFont, codeSize) {
     const q = this.graphFilter;
     const visibleRows = q
       ? this.graphLayout.filter((r) => {
@@ -1443,6 +1486,7 @@ export default class PlusDiff extends View {
                     .tooltip(tr(`正在过滤路径: ${this.historyPath}（点击清除）`, `Filtering by path: ${this.historyPath} (click to clear)`))
                     .on_click((_e, cx) => {
                       this.historyPath = null;
+                      cx.notify();
                       cx.spawn(async (cx) => {
                         await this.refreshGraph(cx);
                         await this.loadActiveDiff(cx);
@@ -1467,6 +1511,7 @@ export default class PlusDiff extends View {
                   .cursor_pointer()
                   .on_click((_e, cx) => {
                     this.graphAllBranches = !this.graphAllBranches;
+                    cx.notify();
                     cx.spawn(async (cx) => {
                       await this.refreshGraph(cx);
                       await this.loadActiveDiff(cx);
@@ -1512,6 +1557,7 @@ export default class PlusDiff extends View {
                         .when(!selected, (el) => el.hover((s) => s.bg(t.hover)))
                         .on_click((_e, cx) => {
                           this.selectedCommit = c;
+                          cx.notify();
                           cx.spawn(async (cx) => {
                             await this.loadCommitFiles(c.sha);
                             await this.loadActiveDiff(cx);
@@ -1655,10 +1701,12 @@ export default class PlusDiff extends View {
                         .items_center()
                         .rounded(5)
                         .cursor_pointer()
+                        .tooltip(f.path)
                         .when(sel, (d) => d.bg(t.selected))
                         .when(!sel, (d) => d.hover((s) => s.bg(t.hover)))
                         .on_click((_e, cx) => {
                           this.selectedCommitFile = f.path;
+                          cx.notify();
                           cx.spawn(async (cx) => { await this.loadActiveDiff(cx); });
                         })
                         .child(div().w(12).flex_none().text_size(10.5).text_color(badgeC).child(f.status))
@@ -1686,7 +1734,7 @@ export default class PlusDiff extends View {
                       .when(!this.loadingDiff && Boolean(this.diffMessage), (el) =>
                         el.child(div().p(16).text_color(t.muted).child(textOf(this.diffMessage))),
                       )
-                      .when(!this.loadingDiff && !this.diffMessage, (el) => el.children(this.renderDiffBody(t, codeSize, cx))),
+                      .when(!this.loadingDiff && !this.diffMessage, (el) => el.children(this.renderDiffBody(t, codeSize))),
                   )
                   .child(Scrollbar.vertical("gr-diff-canvas").absolute().inset_0()),
               ),
@@ -1758,13 +1806,13 @@ export default class PlusDiff extends View {
     if (discHunk?.token && discHunk.token !== this.lastDiscardToken) {
       this.lastDiscardToken = discHunk.token;
       const hk = this.hunks.find((h) => h.index === discHunk.hunkIndex);
-      if (hk) this.applyHunkOp(hk, "discard", cx);
+      if (hk) this.applyHunkOp(hk, "discard", cx, { fromRender: true });
     }
 
     const discFile = shared("plus.diff.discardFile");
     if (discFile?.token && discFile.token !== this.lastDiscardAllToken) {
       this.lastDiscardAllToken = discFile.token;
-      this.executeDiscardFile(discFile, cx);
+      this.executeDiscardFile(discFile, cx, { fromRender: true });
     }
 
     const totalChanges = new Set([...this.staged.map((f) => f.path), ...this.unstaged.map((f) => f.path)]).size;
@@ -1853,17 +1901,23 @@ export default class PlusDiff extends View {
                   ),
                   this.tab === "working",
                   (_e, cx) => {
-                    if (this.tab === "working") return;
                     this.tab = "working";
-                    cx.spawn(async (cx) => { await this.loadActiveDiff(cx); });
+                    cx.notify();
+                    cx.spawn(async (cx) => {
+                      await this.refreshWorking(cx).catch(() => {});
+                      await this.loadActiveDiff(cx);
+                    });
                   },
                 ),
               )
               .child(
                 segBtn("git-tab-gr", tr("提交树", "Graph"), this.tab === "graph", (_e, cx) => {
-                  if (this.tab === "graph") return;
                   this.tab = "graph";
-                  cx.spawn(async (cx) => { await this.loadActiveDiff(cx); });
+                  cx.notify();
+                  cx.spawn(async (cx) => {
+                    if (!this.graphCommits.length) await this.refreshGraph(cx).catch(() => {});
+                    await this.loadActiveDiff(cx);
+                  });
                 }),
               ),
           )
@@ -1896,6 +1950,7 @@ export default class PlusDiff extends View {
           .child(
             pill("git-ctx", tr("全上下文", "Full Context"), this.fullContext, (_e, cx) => {
               this.fullContext = !this.fullContext;
+              cx.notify();
               cx.spawn(async (cx) => { await this.loadActiveDiff(cx); });
             }),
           )
@@ -1930,13 +1985,13 @@ export default class PlusDiff extends View {
           .child(pill("git-ref", "", false, (_e, cx) => this.loadRepo(cx), "refresh", tr("刷新 Git 状态与提交树", "Refresh Git status and commit graph"))),
       )
       .when(Boolean(this.error), (el) => el.child(div().p(20).text_color(t.ansi1).child(textOf(this.error))))
-      .when(!this.error && this.tab === "graph", (el) => el.child(this.renderGraphView(t, monoFont, activeCodeSize, cx)))
+      .when(!this.error && this.tab === "graph", (el) => el.child(this.renderGraphView(t, monoFont, activeCodeSize)))
       .when(!this.error && this.tab === "working", (el) =>
         el.child(
           h_flex()
             .flex_1()
             .min_h(0)
-            .child(this.renderWorkingSidebar(t, cx))
+            .child(this.renderWorkingSidebar(t))
             .child(
               v_flex()
                 .flex_1()
@@ -1974,7 +2029,7 @@ export default class PlusDiff extends View {
                           .text_color(this.workingSelection.section === "staged" ? t.blocked : t.ansi2)
                           .cursor_pointer()
                           .hover((s) => s.bg(t.hover))
-                          .on_click(() =>
+                          .on_click((_e, cx) =>
                             this.runWorkingGitOp(
                               this.workingSelection.section === "staged"
                                 ? ["reset", "HEAD", "--", this.workingSelection.path]
@@ -2047,7 +2102,7 @@ export default class PlusDiff extends View {
                         .when(!this.loadingDiff && Boolean(this.diffMessage), (x) =>
                           x.child(div().p(20).text_color(t.muted).child(textOf(this.diffMessage))),
                         )
-                        .when(!this.loadingDiff && !this.diffMessage, (x) => x.children(this.renderDiffBody(t, activeCodeSize, cx))),
+                        .when(!this.loadingDiff && !this.diffMessage, (x) => x.children(this.renderDiffBody(t, activeCodeSize))),
                     )
                     .child(Scrollbar.vertical("ws-diff-canvas").absolute().inset_0()),
                 ),
