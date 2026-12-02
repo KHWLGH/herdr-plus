@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.3.0] - 2026-12-02
+
+### Added
+- **Multi-Agent Conversation Manager (`plus-sessions` & `plus-daemon sessions`)**
+  - Unified conversation browser, transcript viewer, and launcher supporting **Claude Code**, **Codex**, **Antigravity (`agy`)**, **Pi (`pi-coding-agent`)**, and **OpenCode** (SQLite `opencode.db` + JSON storage).
+  - Supports docked right sidebar (`Sessions`), centered dialog (`Ctrl+Shift+H`), and fullscreen dual-pane tab modes, plus remote Herdr machine session inspection (`on`), starring, custom titles, Resume in Tab / Split Right, Fork Session (`--fork-session` / `fork`), **Cross-Agent Context Handoff**, and Markdown export to `plus-viewer`.
+- **One-Herd Multi-Machine Mesh & `plus-daemon` (`plus-daemon/*`, `plus-machine-add`, `plus-status`, `plus-spaces`)**
+  - Implemented zero-dependency Go companion daemon (`plus-daemon`) with RFC 5869 HKDF-SHA256 & RFC 7693 BLAKE2b-256 deterministic `10.144.x.y` VIP derivation, Ed25519 `HerdRootKey` / `NodeCert` / `EnrollGrant` offline QR pairing, and signed `RevokeCert` CRL gossip (`4401`).
+  - Added non-privileged `easytier-core --no-tun --use-smoltcp` sidecar watchdog (`127.0.0.1:25888`), `PeerCenter` 3-table topology merger (`peer` + `route` + `peer-center`), 6-state anti-flap hysteresis reconciler (`hc machine add --via`), `< 2s` edge-triggered wake boost (`hc machine login`), and `:17501` zero-shell whitelisted protocol shim (`hp-dial/v1` + WebSocket `/hc`).
+  - Upgraded `plus-machine-add` (`Ctrl+Shift+M`) with a pure-JS offline vector QR code generator (`src/shared/qrcode.js`), live Herd member topology cards, one-click EasyTier userspace binary installer, and SSH host compatibility, plus live `LAN`/`P2P`/`Relay` RTT badges in `plus-status` and `plus-spaces`.
+
+---
+
 ## [0.2.0] - 2026-11-30
 
 ### Added

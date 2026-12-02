@@ -153,6 +153,20 @@ function buildItems(p, git) {
       return [
         { label: tr("重命名工作区", "Rename Workspace"), cmd: "space.rename", args: { id: tg.id }, icon: "square-pen" },
         {
+          label: tr("浏览该项目历史对话…", "Browse Conversations…"),
+          icon: "messages",
+          fn: () => {
+            run("space.select", { id: tg.id });
+            openOverlay({
+              mod: "plus-sessions",
+              kind: "dialog",
+              width: 980,
+              height: 650,
+              props: { scope: "workspace", machine },
+            });
+          },
+        },
+        {
           label: tr("修改 / 选择绑定目录…", "Change / Bind Folder…"),
           icon: "folder-plus",
           fn: () =>
@@ -223,6 +237,95 @@ function buildItems(p, git) {
               confirmText: tr("确认关闭", "Close"),
               command: { name: "space.close", args: { id: tg.id, confirmed: true } },
             }),
+        },
+      ];
+    }
+
+    case "session": {
+      const s = tg.session ?? {};
+      const ownerId = tg.ownerId ?? null;
+      const isStarred = Boolean(tg.isStarred);
+      const canFork = Boolean(tg.supportsFork);
+      const resumeCmd = tg.resumeCmd ?? "";
+      const machine = tg.machine ?? null;
+      const dispatch = (type, extra = {}) => {
+        setShared("plus.sessions.action", {
+          type,
+          ownerId,
+          session: s,
+          ...extra,
+          at: Date.now(),
+        });
+      };
+
+      return [
+        {
+          label: tr("恢复对话", "Resume Conversation"),
+          icon: "play",
+          fn: () => dispatch("resume", { place: "tab", fork: false }),
+        },
+        {
+          label: tr("在右侧分屏恢复", "Resume in Right Split"),
+          icon: "split-right",
+          fn: () => dispatch("resume", { place: "split", fork: false }),
+        },
+        ...(canFork
+          ? [
+              {
+                label: tr("分支派生新会话", "Fork Conversation"),
+                icon: "git-fork",
+                fn: () => dispatch("resume", { place: "tab", fork: true }),
+              },
+            ]
+          : []),
+        { sep: true },
+        {
+          label: isStarred ? tr("取消收藏置顶", "Unstar Conversation") : tr("收藏置顶", "Star Conversation"),
+          icon: "star",
+          fn: () => dispatch("star"),
+        },
+        {
+          label: tr("修改备注标题…", "Edit Display Title…"),
+          icon: "square-pen",
+          fn: () => dispatch("rename"),
+        },
+        ...(resumeCmd
+          ? [
+              {
+                label: tr("复制恢复命令", "Copy Resume Command"),
+                icon: "copy",
+                fn: (cx) => {
+                  cx?.write_to_clipboard(resumeCmd);
+                  notify({
+                    title: tr("已复制恢复命令", "Copied resume command"),
+                    body: resumeCmd,
+                    level: "info",
+                    timeout: 1800,
+                  });
+                },
+              },
+            ]
+          : []),
+        {
+          label: tr("导出为 Markdown 并预览", "Export Markdown & Preview"),
+          icon: "file-text",
+          fn: () => dispatch("export"),
+        },
+        ...(s.cwd && !machine
+          ? [
+              {
+                label: tr("在资源管理器中打开目录", "Open Folder in Explorer"),
+                icon: "folder-open",
+                fn: () => openInExplorer(s.cwd, null),
+              },
+            ]
+          : []),
+        { sep: true },
+        {
+          label: tr("删除会话记录", "Delete Conversation"),
+          icon: "trash",
+          danger: true,
+          fn: () => dispatch("delete-now"),
         },
       ];
     }

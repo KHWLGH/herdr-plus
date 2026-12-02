@@ -85,7 +85,7 @@ export default class PlusNewMenu extends View {
     return v_flex()
       .min_h(0)
       .w_full()
-      .h(Math.min(420, 76 + Math.max(1, choices.length + (this.failed || this.agents.length === 0 ? 1 : 0)) * 30))
+      .h(Math.min(450, 108 + Math.max(1, choices.length + (this.failed || this.agents.length === 0 ? 1 : 0)) * 30))
       .bg(t.popover)
       .p(5)
       .text_size(12.8)
@@ -97,6 +97,11 @@ export default class PlusNewMenu extends View {
           return;
         }
         if (e.modifiers.control || e.modifiers.platform || e.modifiers.alt) return;
+        if (e.key === "h" || e.key === "H") {
+          closeOverlay(props().overlay);
+          run("mod.open", { name: "plus-sessions" });
+          return;
+        }
         const agent = /^[1-9]$/.test(e.key) ? installed[Number(e.key) - 1] : null;
         if (!agent) return;
         closeOverlay(props().overlay);
@@ -109,6 +114,15 @@ export default class PlusNewMenu extends View {
           tr("新建终端", "New Terminal"),
           () => run("tab.new", { space: space?.id, ...(folder ? { folder } : {}) }),
           shortcut("tab.new"),
+        ),
+      )
+      .child(
+        this.row(
+          "sessions",
+          svg("mods/plus-new-menu/assets/messages.svg").size(14).text_color(t.accent),
+          tr("恢复历史对话…", "Resume Conversation…"),
+          () => run("mod.open", { name: "plus-sessions" }),
+          "H",
         ),
       )
       .child(

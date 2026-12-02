@@ -1,6 +1,6 @@
 # Herdr Plus (`herdr-plus`)
 
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE) [![Version](https://img.shields.io/badge/Version-0.2.0-brightgreen.svg)](CHANGELOG.md) [![Target](https://img.shields.io/badge/Herdr-Desktop_Layout_%26_Mods-6366f1.svg)](https://herdr.dev) [![Language](https://img.shields.io/badge/UI-中文_%2F_English-0ea5e9.svg)](#界面语言切换中文--english)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE) [![Version](https://img.shields.io/badge/Version-0.3.0-brightgreen.svg)](CHANGELOG.md) [![Target](https://img.shields.io/badge/Herdr-Desktop_Layout_%26_Mods-6366f1.svg)](https://herdr.dev) [![Language](https://img.shields.io/badge/UI-中文_%2F_English-0ea5e9.svg)](#界面语言切换中文--english)
 
 **简体中文** · [English](README_EN.md) · [更新日志 (Changelog)](CHANGELOG.md)
 
@@ -60,8 +60,14 @@
   - 顶栏精简为 `文件 · Git` 双入口，右侧停靠 Git 栏与全屏 Git 视图无缝切换。
   - 与文件树、文档预览器深度打通：文件树展示目录变更角标，右键文件可直接查看历史/对比/暂存/丢弃，文档顶栏展示当前文件 Git 状态与最近一次提交。
   - 内置 Git Worktree 对话框，方便为多分支并行创建独立工作区。
+- **多智能体统一对话管理中心 (`plus-sessions` & `plus-daemon sessions`)**
+  - 原生适配 **Claude Code**、**Codex**、**Antigravity (`agy`)**、**Pi (`pi-coding-agent`)** 与 **OpenCode**（含 SQLite `opencode.db` 与 JSON 存储双引擎；即便本机暂未安装 Pi / OpenCode CLI 仍可浏览、搜索、导出与接力）。
+  - 支持在右侧停靠栏、居中大弹窗 (`Ctrl+Shift+H`) 与全屏双栏标签页三种形态间一键切换；提供按当前目录/全部项目筛选、跨远端主机读取、收藏置顶、修改备注、一键恢复对话、右侧分屏恢复、无损分支派生 (`--fork-session` / `fork`)、**跨智能体上下文接力 (Handoff)** 以及导出为 Markdown 阅读。
+- **One-Herd 多机无感互联与自愈重连 (`plus-daemon` & `plus-machine-add`)**
+  - **零外部 VPS · 零虚拟网卡驱动 · 零 OpenSSH 繁琐配置**：内置 Go 守护进程 `plus-daemon` 非特权托管用户态 `easytier-core --no-tun --use-smoltcp`，基于 Ed25519 群根证书与 BLAKE2b 确定性 `10.144.x.y` 虚拟 IP，本地纯矢量生成入群二维码/离线口令，一码入群即可自动发现群内全部主机。
+  - 联合巡检 `PeerCenter` 三表拓扑与 `:17501` 零 Shell 白名单协议垫片，跨 Windows / macOS / Linux 自动执行幂等 `hc machine add --via`，内置六态防抖状态机、断线绝不误删保护与 `< 2s` 唤醒助推重连，并在状态栏与工作区栏实时展示 `LAN` / `P2P` / `Relay` 链路及 RTT 毫秒延迟。
 - **全界面中英双语与即时切换 (`i18n.js` & `plus-palette`)**
-  - 覆盖全部 20 个 `plus-*` 模块与共享引擎，状态持久化保存在 Herdr `shared.json` 中，切换即时生效。
+  - 覆盖全部 21 个 `plus-*` 模块与共享引擎，状态持久化保存在 Herdr `shared.json` 中，切换即时生效。
 
 ---
 
@@ -78,14 +84,16 @@
 | `plus-pane` | 分屏卡片顶栏：路径显示、Agent 状态、资源管理器打开与分屏/放大控制 | 每个分屏顶部 |
 | `plus-files` | 高速文件树、路径模糊搜索、Git 变更过滤与右键操作菜单 | 右上角「文件」 |
 | `plus-viewer` | GitHub 风格 Markdown 预览、图片缓存灯箱、代码编辑保存与终端链接处理 | 点击文件 / 终端 `Ctrl+点击` |
+| `plus-sessions` | 多智能体统一对话管理（Claude / Codex / Antigravity / Pi / OpenCode 搜索、预览、恢复、分支与接力） | `Ctrl+Shift+H` / 右上角「对话」 |
 | `plus-changes` & `plus-diff` | 右侧停靠 Git 面板 + 全屏双栏 Diff、Hunk 局部暂存、Git Graph 与 AI 审查 | `Ctrl+Shift+G` / 右上角 `Git` |
 | `plus-palette` | 中英双语模糊搜索命令面板（内置中英文切换与第三方 Mod 命令发现） | `Ctrl+Shift+P` / 状态栏右侧 |
-| `plus-settings` | 双语设置中心（语言、布局、主题、字体、远程主机、提示音、更新与隐私） | `Ctrl+,` / 左下角「设置」 |
+| `plus-settings` | 双语设置中心（语言、布局、主题、字体、多机互联、提示音、更新与隐私） | `Ctrl+,` / 左下角「设置」 |
 | `plus-picker` | 工作区、标签页与智能体快速跳转面板 | `Ctrl+Shift+K` |
 | `plus-help` | 可搜索的中英双语快捷键速查表 | `Ctrl+?` / `Ctrl+Shift+/` |
 | `plus-menu` & `plus-confirm` | 终端/标签/工作区/文件统一右键菜单与忙碌进程关闭防误触弹窗 | 右键菜单 |
-| `plus-machine-add` & `plus-worktree` | 远程 SSH 主机添加引导与 Git Worktree 创建/切换/删除对话框 | 侧栏底部 / 工作区右键 |
-| `plus-status` | 底部状态栏（主机、分支、路径、智能体计数、命令面板入口与语言 CLI 钩子） | 窗口底部 |
+| `plus-machine-add` & `plus-worktree` | One-Herd 设备群二维码/拓扑面板、SSH 主机引导与 Git Worktree 对话框 | `Ctrl+Shift+M` / 侧栏底部 |
+| `plus-status` | 底部状态栏（主机、One-Herd 实时链路延迟徽章、分支、智能体计数、对话与命令面板入口） | 窗口底部 |
+| `plus-daemon` | 跨平台单文件守护进程（EasyTier 用户态边车托管、`:17501` 白名单协议垫片、六态重连协调与高速会话索引） | 自动部署至 `~/.herdr/bin` |
 | `src/shared/*` | 共享引擎：`i18n.js`、`md-engine.js`、`diff-engine.js`、`git-graph.js`、`utils.js` | 自动同步至各模块 |
 
 ---
@@ -147,6 +155,8 @@ Herdr Plus 支持 **简体中文** 与 **English** 实时热切换，无需重�
 | 快捷键 | 功能说明 |
 | :--- | :--- |
 | `Ctrl+Shift+P` | 打开双语命令面板 (`plus-palette`) |
+| `Ctrl+Shift+H` | 打开多智能体对话管理中心 (`plus-sessions`) |
+| `Ctrl+Shift+M` | 打开我的设备群 (One-Herd) 与远程主机面板 (`plus-machine-add`) |
 | `Ctrl+Shift+K` | 快速跳转工作区 / 标签页 / 智能体 (`plus-picker`) |
 | `Ctrl+Shift+N` | 打开 / 新建项目工作区 (`plus-space-new`) |
 | `Ctrl+Shift+G` / `Ctrl+Shift+D` | 打开全屏 Git 视图（工作区变更与提交树） |

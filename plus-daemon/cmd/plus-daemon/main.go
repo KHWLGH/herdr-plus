@@ -1,0 +1,868 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/herd/identity"
+	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/herd/peercenter"
+	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/herd/reconciler"
+	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/herd/shim"
+	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/herd/sidecar"
+	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/proc"
+	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/sessions"
+)
+
+const (
+	Version       = "0.3.0"
+	AdminHTTPAddr = "127.0.0.1:17502"
+)
+
+type DaemonStatusResponse struct {
+	Version       string                  `json:"version"`
+	DaemonRunning bool                    `json:"daemon_running"`
+	HerdJoined    bool                    `json:"herd_joined"`
+	IsOwner       bool                    `json:"is_owner"`
+	HerdID        string                  `json:"herd_id,omitempty"`
+	NetworkName   string                  `json:"network_name,omitempty"`
+	NodeID        string                  `json:"node_id,omitempty"`
+	Alias         string                  `json:"alias,omitempty"`
+	Role          string                  `json:"role,omitempty"`
+	VIP           string                  `json:"vip,omitempty"`
+	MountPolicy   string                  `json:"mount_policy,omitempty"`
+	Bootstrap     []string                `json:"bootstrap_peers,omitempty"`
+	StaticPeers   map[string]string       `json:"static_peers,omitempty"`
+	Sidecar       sidecar.Status          `json:"sidecar"`
+	Peers         []reconciler.ManagedPeer `json:"peers"`
+	MobilePeers   []peercenter.Candidate  `json:"mobile_peers"`
+	Revoked       []identity.RevokeCert   `json:"revoked,omitempty"`
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		printUsage()
+		os.Exit(0)
+	}
+
+	stateDir := identity.DefaultStateDir()
+	sub := os.Args[1]
+	args := os.Args[2:]
+
+	switch sub {
+	case "version", "--version", "-V":
+		fmt.Printf("plus-daemon %s\n", Version)
+
+	case "dial":
+		// Invoked by `herdr-core` via `--via "\"...\plus-daemon.exe\" dial <node_id>"`
+		if len(args) < 1 {
+			os.Exit(255)
+		}
+		nodeID := strings.TrimSpace(args[0])
+		rawCmd := ""
+		if len(args) > 1 {
+			rawCmd = strings.Join(args[1:], " ")
+		}
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		code := shim.DialNode(ctx, stateDir, nodeID, rawCmd, os.Stdin, os.Stdout, os.Stderr)
+		cancel()
+		os.Exit(code)
+
+	case "serve":
+		if err := runServe(stateDir, args); err != nil {
+			fmt.Fprintf(os.Stderr, "plus-daemon serve error: %v\n", err)
+			os.Exit(1)
+		}
+
+	case "start":
+		if err := startBackgroundDaemon(stateDir, args); err != nil {
+			writeJSONOrErr(err)
+			os.Exit(1)
+		}
+		writeJSON(map[string]any{"ok": true, "status": "running"})
+
+	case "stop":
+		_ = stopBackgroundDaemon()
+		writeJSON(map[string]any{"ok": true, "status": "stopped"})
+
+	case "herd":
+		if err := runHerdCmd(stateDir, args); err != nil {
+			writeJSONOrErr(err)
+			os.Exit(1)
+		}
+
+	case "sidecar":
+		if err := runSidecarCmd(args); err != nil {
+			writeJSONOrErr(err)
+			os.Exit(1)
+		}
+
+	case "sessions":
+		if err := runSessionsCmd(args); err != nil {
+			writeJSONOrErr(err)
+			os.Exit(1)
+		}
+
+	default:
+		printUsage()
+		os.Exit(1)
+	}
+}
+
+func printUsage() {
+	fmt.Println(`plus-daemon - Herdr Plus One-Herd mesh coordinator & multi-agent session engine
+
+Usage:
+  plus-daemon start | stop | serve [--listen 127.0.0.1:17501] [--admin 127.0.0.1:17502]
+  plus-daemon dial <node_id> [remote_cmd]
+  plus-daemon herd init [--alias <name>] [--policy full-mesh|server-only|controller-only]
+  plus-daemon herd invite [--role desktop|mobile] [--ttl-hours 168]
+  plus-daemon herd join <invite_uri_or_token> [--alias <name>] [--policy ...]
+  plus-daemon herd status
+  plus-daemon herd policy <full-mesh|server-only|controller-only>
+  plus-daemon herd revoke <node_id> [--reason ...]
+  plus-daemon herd leave
+  plus-daemon sidecar status | install [--version v2.4.5]
+  plus-daemon sessions list [--cwd <dir>] [--agent <id>] [--query <q>] [--include-archived] [--limit 200]
+  plus-daemon sessions read --agent <id> --id <session_id> [--path <file>]
+  plus-daemon sessions delete --agent <id> --id <session_id> [--path <file>]`)
+}
+
+func writeJSON(v any) {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+}
+
+func writeJSONOrErr(err error) {
+	writeJSON(map[string]any{"ok": false, "error": err.Error()})
+}
+
+func adminAddr() string {
+	if env := os.Getenv("HERDR_PLUS_ADMIN_ADDR"); env != "" {
+		return env
+	}
+	return AdminHTTPAddr
+}
+
+func queryRunningDaemon(path string, method string, body io.Reader) ([]byte, error) {
+	c := &http.Client{Timeout: 1200 * time.Millisecond}
+	req, err := http.NewRequest(method, "http://"+adminAddr()+path, body)
+	if err != nil {
+		return nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
+	}
+	return data, nil
+}
+
+func startBackgroundDaemon(stateDir string, extraArgs []string) error {
+	if _, err := queryRunningDaemon("/api/ping", http.MethodGet, nil); err == nil {
+		_, _ = queryRunningDaemon("/api/reconcile", http.MethodPost, nil)
+		return nil
+	}
+	selfExe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	_ = os.MkdirAll(stateDir, 0700)
+	logFile, err := os.OpenFile(filepath.Join(stateDir, "daemon.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	cmdArgs := append([]string{"serve"}, extraArgs...)
+	cmd := exec.Command(selfExe, cmdArgs...)
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	proc.Detach(cmd)
+	if err := cmd.Start(); err != nil {
+		_ = logFile.Close()
+		return err
+	}
+	_ = cmd.Process.Release()
+	_ = logFile.Close()
+
+	// Wait up to 2.5s for admin endpoint readiness
+	deadline := time.Now().Add(2500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if _, err := queryRunningDaemon("/api/ping", http.MethodGet, nil); err == nil {
+			return nil
+		}
+		time.Sleep(120 * time.Millisecond)
+	}
+	return nil
+}
+
+func stopBackgroundDaemon() error {
+	_, err := queryRunningDaemon("/api/shutdown", http.MethodPost, nil)
+	return err
+}
+
+func defaultHostAlias() string {
+	h, err := os.Hostname()
+	if err != nil || h == "" {
+		return "pc"
+	}
+	return h
+}
+
+func runHerdCmd(stateDir string, args []string) error {
+	if len(args) == 0 {
+		args = []string{"status"}
+	}
+	sub := args[0]
+	rest := args[1:]
+
+	switch sub {
+	case "init":
+		fs := flag.NewFlagSet("herd init", flag.ContinueOnError)
+		alias := fs.String("alias", defaultHostAlias(), "Node alias")
+		policy := fs.String("policy", identity.PolicyFullMesh, "Mount policy")
+		noStart := fs.Bool("no-start", false, "Do not auto-start daemon")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		cfg, err := identity.InitNewHerd(*alias, *policy, nil)
+		if err != nil {
+			return err
+		}
+		if err := identity.SaveHerdConfig(stateDir, cfg); err != nil {
+			return err
+		}
+		// Reset old peers/crl on fresh Herd init
+		_ = os.Remove(filepath.Join(stateDir, "peers.json"))
+		_ = os.Remove(filepath.Join(stateDir, "crl.json"))
+
+		inviteURI, _ := identity.CreateInviteURI(cfg, "", 7*24*time.Hour)
+		if !*noStart {
+			_ = stopBackgroundDaemon()
+			time.Sleep(150 * time.Millisecond)
+			_ = startBackgroundDaemon(stateDir, nil)
+		}
+		writeJSON(map[string]any{
+			"ok":           true,
+			"herd_id":      cfg.HerdID,
+			"network_name": cfg.NetworkName,
+			"node_id":      cfg.NodeID,
+			"alias":        cfg.Cert.Alias,
+			"vip":          cfg.VIP,
+			"invite_uri":   inviteURI,
+		})
+		return nil
+
+	case "invite":
+		fs := flag.NewFlagSet("herd invite", flag.ContinueOnError)
+		role := fs.String("role", "", "Optional role restriction (desktop|mobile)")
+		ttlHours := fs.Int("ttl-hours", 168, "Invite validity in hours")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		cfg, err := identity.LoadHerdConfig(stateDir)
+		if err != nil {
+			return errors.New("not joined to any Herd yet (run `plus-daemon herd init` first)")
+		}
+		uri, err := identity.CreateInviteURI(cfg, *role, time.Duration(*ttlHours)*time.Hour)
+		if err != nil {
+			return err
+		}
+		writeJSON(map[string]any{
+			"ok":           true,
+			"herd_id":      cfg.HerdID,
+			"network_name": cfg.NetworkName,
+			"invite_uri":   uri,
+			"expires_in_h": *ttlHours,
+		})
+		return nil
+
+	case "join":
+		fs := flag.NewFlagSet("herd join", flag.ContinueOnError)
+		alias := fs.String("alias", defaultHostAlias(), "Node alias")
+		role := fs.String("role", identity.RoleDesktop, "Device role")
+		policy := fs.String("policy", identity.PolicyFullMesh, "Mount policy")
+		uriFlag := fs.String("token", "", "Invite URI or token")
+		noStart := fs.Bool("no-start", false, "Do not auto-start daemon")
+		// Support positional token before or after flags
+		var posToken string
+		var filtered []string
+		for i := 0; i < len(rest); i++ {
+			a := rest[i]
+			if !strings.HasPrefix(a, "-") && posToken == "" {
+				posToken = a
+			} else {
+				filtered = append(filtered, a)
+				if (a == "--alias" || a == "--role" || a == "--policy" || a == "--token") && i+1 < len(rest) {
+					i++
+					filtered = append(filtered, rest[i])
+				}
+			}
+		}
+		if err := fs.Parse(filtered); err != nil {
+			return err
+		}
+		rawToken := *uriFlag
+		if rawToken == "" {
+			rawToken = posToken
+		}
+		if rawToken == "" {
+			return errors.New("missing invite URI or token")
+		}
+		cfg, err := identity.JoinFromInviteURI(rawToken, *alias, *role, *policy)
+		if err != nil {
+			return err
+		}
+		if err := identity.SaveHerdConfig(stateDir, cfg); err != nil {
+			return err
+		}
+		_ = os.Remove(filepath.Join(stateDir, "peers.json"))
+		if !*noStart {
+			_ = stopBackgroundDaemon()
+			time.Sleep(150 * time.Millisecond)
+			_ = startBackgroundDaemon(stateDir, nil)
+		}
+		writeJSON(map[string]any{
+			"ok":           true,
+			"herd_id":      cfg.HerdID,
+			"network_name": cfg.NetworkName,
+			"node_id":      cfg.NodeID,
+			"alias":        cfg.Cert.Alias,
+			"vip":          cfg.VIP,
+		})
+		return nil
+
+	case "status":
+		if liveBytes, err := queryRunningDaemon("/api/status", http.MethodGet, nil); err == nil {
+			_, _ = os.Stdout.Write(append(bytes.TrimSpace(liveBytes), '\n'))
+			return nil
+		}
+		st := buildOfflineStatus(stateDir)
+		writeJSON(st)
+		return nil
+
+	case "policy":
+		if len(rest) < 1 {
+			return errors.New("usage: plus-daemon herd policy <full-mesh|server-only|controller-only>")
+		}
+		cfg, err := identity.LoadHerdConfig(stateDir)
+		if err != nil {
+			return err
+		}
+		cfg.Cert.MountPolicy = identity.NormalizePolicy(rest[0])
+		if err := identity.SaveHerdConfig(stateDir, cfg); err != nil {
+			return err
+		}
+		_, _ = queryRunningDaemon("/api/reload", http.MethodPost, nil)
+		writeJSON(map[string]any{"ok": true, "mount_policy": cfg.Cert.MountPolicy})
+		return nil
+
+	case "peer-add":
+		if len(rest) < 2 {
+			return errors.New("usage: plus-daemon herd peer-add <node_id> <host:port>")
+		}
+		cfg, err := identity.LoadHerdConfig(stateDir)
+		if err != nil {
+			return err
+		}
+		if cfg.StaticPeers == nil {
+			cfg.StaticPeers = make(map[string]string)
+		}
+		cfg.StaticPeers[strings.ToLower(strings.TrimSpace(rest[0]))] = strings.TrimSpace(rest[1])
+		if err := identity.SaveHerdConfig(stateDir, cfg); err != nil {
+			return err
+		}
+		_, _ = queryRunningDaemon("/api/reload", http.MethodPost, nil)
+		writeJSON(map[string]any{"ok": true, "static_peers": cfg.StaticPeers})
+		return nil
+
+	case "bootstrap-add":
+		if len(rest) < 1 {
+			return errors.New("usage: plus-daemon herd bootstrap-add <uri>")
+		}
+		cfg, err := identity.LoadHerdConfig(stateDir)
+		if err != nil {
+			return err
+		}
+		uri := strings.TrimSpace(rest[0])
+		exists := false
+		for _, b := range cfg.BootstrapPeers {
+			if b == uri {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			cfg.BootstrapPeers = append(cfg.BootstrapPeers, uri)
+			if err := identity.SaveHerdConfig(stateDir, cfg); err != nil {
+				return err
+			}
+			_ = stopBackgroundDaemon()
+			time.Sleep(150 * time.Millisecond)
+			_ = startBackgroundDaemon(stateDir, nil)
+		}
+		writeJSON(map[string]any{"ok": true, "bootstrap_peers": cfg.BootstrapPeers})
+		return nil
+
+	case "revoke":
+		fs := flag.NewFlagSet("herd revoke", flag.ContinueOnError)
+		reason := fs.String("reason", "manual_revoke", "Revocation reason")
+		var targetID string
+		var rem []string
+		for i := 0; i < len(rest); i++ {
+			if !strings.HasPrefix(rest[i], "-") && targetID == "" {
+				targetID = rest[i]
+			} else {
+				rem = append(rem, rest[i])
+			}
+		}
+		_ = fs.Parse(rem)
+		if targetID == "" {
+			return errors.New("usage: plus-daemon herd revoke <node_id>")
+		}
+		cfg, err := identity.LoadHerdConfig(stateDir)
+		if err != nil {
+			return err
+		}
+		rc, err := identity.SignRevokeCert(cfg, targetID, *reason)
+		if err != nil {
+			return err
+		}
+		crl := identity.LoadRevocationStore(filepath.Join(stateDir, "crl.json"))
+		crl.MergeVerified([]identity.RevokeCert{*rc}, cfg.HerdID, cfg.HerdRootPub)
+		_, _ = queryRunningDaemon("/api/reload", http.MethodPost, nil)
+		writeJSON(map[string]any{"ok": true, "revoked": rc})
+		return nil
+
+	case "leave":
+		_ = stopBackgroundDaemon()
+		// Clean up registered hp-* machines in hc on explicit leave
+		if raw, err := os.ReadFile(filepath.Join(stateDir, "peers.json")); err == nil {
+			var pm map[string]reconciler.ManagedPeer
+			if json.Unmarshal(raw, &pm) == nil {
+				hcRunner := reconciler.ExecHCRunner{}
+				for _, p := range pm {
+					if p.RegisteredHC && p.Alias != "" {
+						_ = hcRunner.RemoveMachine(context.Background(), p.Alias)
+					}
+				}
+			}
+		}
+		_ = os.Remove(filepath.Join(stateDir, "herd.json"))
+		_ = os.Remove(filepath.Join(stateDir, "peers.json"))
+		_ = os.Remove(filepath.Join(stateDir, "crl.json"))
+		writeJSON(map[string]any{"ok": true})
+		return nil
+
+	default:
+		return fmt.Errorf("unknown herd subcommand %q", sub)
+	}
+}
+
+func buildOfflineStatus(stateDir string) DaemonStatusResponse {
+	cfg, err := identity.LoadHerdConfig(stateDir)
+	sc := sidecar.NewManager(cfg)
+	resp := DaemonStatusResponse{
+		Version:       Version,
+		DaemonRunning: false,
+		Sidecar:       sc.Status(),
+		Peers:         []reconciler.ManagedPeer{},
+		MobilePeers:   []peercenter.Candidate{},
+	}
+	if err == nil && cfg != nil {
+		resp.HerdJoined = true
+		resp.IsOwner = cfg.HerdRootPriv != ""
+		resp.HerdID = cfg.HerdID
+		resp.NetworkName = cfg.NetworkName
+		resp.NodeID = cfg.NodeID
+		resp.Alias = cfg.Cert.Alias
+		resp.Role = cfg.Cert.Role
+		resp.VIP = cfg.VIP
+		resp.MountPolicy = cfg.Cert.MountPolicy
+		resp.Bootstrap = cfg.BootstrapPeers
+		resp.StaticPeers = cfg.StaticPeers
+		crl := identity.LoadRevocationStore(filepath.Join(stateDir, "crl.json"))
+		resp.Revoked = crl.List()
+		if raw, pErr := os.ReadFile(filepath.Join(stateDir, "peers.json")); pErr == nil {
+			var pm map[string]reconciler.ManagedPeer
+			if json.Unmarshal(raw, &pm) == nil {
+				for _, p := range pm {
+					resp.Peers = append(resp.Peers, p)
+				}
+			}
+		}
+	}
+	return resp
+}
+
+func runSidecarCmd(args []string) error {
+	if len(args) == 0 || args[0] == "status" {
+		m := sidecar.NewManager(nil)
+		writeJSON(m.Status())
+		return nil
+	}
+	if args[0] == "install" {
+		fs := flag.NewFlagSet("sidecar install", flag.ContinueOnError)
+		ver := fs.String("version", "v2.4.5", "EasyTier release tag")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		dir, err := sidecar.InstallEasyTier(context.Background(), *ver)
+		if err != nil {
+			return err
+		}
+		_, _ = queryRunningDaemon("/api/reload", http.MethodPost, nil)
+		writeJSON(map[string]any{"ok": true, "installed_dir": dir})
+		return nil
+	}
+	return fmt.Errorf("unknown sidecar subcommand %q", args[0])
+}
+
+func runSessionsCmd(args []string) error {
+	if len(args) == 0 || args[0] == "list" {
+		fs := flag.NewFlagSet("sessions list", flag.ContinueOnError)
+		cwd := fs.String("cwd", "", "Filter by workspace folder")
+		agent := fs.String("agent", "", "Filter by agent key")
+		query := fs.String("query", "", "Fuzzy search query")
+		incArch := fs.Bool("include-archived", false, "Include archived sessions")
+		limit := fs.Int("limit", 250, "Max results")
+		_ = fs.Bool("json", true, "JSON output")
+		var rem []string
+		if len(args) > 0 && args[0] == "list" {
+			rem = args[1:]
+		} else {
+			rem = args
+		}
+		if err := fs.Parse(rem); err != nil {
+			return err
+		}
+		res := sessions.ListAll(sessions.ListOptions{
+			Cwd:            *cwd,
+			Agent:          *agent,
+			Query:          *query,
+			IncludeArchive: *incArch,
+			Limit:          *limit,
+		})
+		writeJSON(res)
+		return nil
+	}
+	switch args[0] {
+	case "read":
+		fs := flag.NewFlagSet("sessions read", flag.ContinueOnError)
+		agent := fs.String("agent", "", "Agent key")
+		id := fs.String("id", "", "Session ID")
+		path := fs.String("path", "", "Optional file path")
+		maxTurns := fs.Int("max-messages", 120, "Max turns")
+		_ = fs.Bool("json", true, "JSON output")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		detail, err := sessions.ReadTranscript(*agent, *id, *path, *maxTurns)
+		if err != nil {
+			return err
+		}
+		writeJSON(detail)
+		return nil
+
+	case "delete":
+		fs := flag.NewFlagSet("sessions delete", flag.ContinueOnError)
+		agent := fs.String("agent", "", "Agent key")
+		id := fs.String("id", "", "Session ID")
+		path := fs.String("path", "", "Optional file path")
+		_ = fs.Bool("json", true, "JSON output")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if err := sessions.DeleteSession(*agent, *id, *path); err != nil {
+			return err
+		}
+		writeJSON(map[string]any{"ok": true})
+		return nil
+
+	default:
+		return fmt.Errorf("unknown sessions subcommand %q", args[0])
+	}
+}
+
+func runServe(stateDir string, args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	listenAddr := fs.String("listen", "127.0.0.1:17501", "Herd service listen address")
+	admAddr := fs.String("admin", adminAddr(), "Local admin HTTP listen address")
+	rpcPortal := fs.String("rpc-portal", sidecar.DefaultRPCPortal, "EasyTier RPC portal")
+	_ = rpcPortal
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	ctx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSig()
+
+	selfExe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+
+	adminLn, err := net.Listen("tcp", *admAddr)
+	if err != nil {
+		return fmt.Errorf("admin port %s already in use (daemon already running?): %w", *admAddr, err)
+	}
+	defer adminLn.Close()
+
+	var (
+		cfg        *identity.HerdConfig
+		crl        *identity.RevocationStore
+		scMgr      *sidecar.Manager
+		shimSrv    *shim.Server
+		rec        *reconciler.Reconciler
+		triggerCh  = make(chan struct{}, 4)
+		shutdownCh = make(chan struct{})
+	)
+
+	initComponents := func() {
+		if shimSrv != nil {
+			shimSrv.Stop()
+			shimSrv = nil
+		}
+		if scMgr != nil {
+			scMgr.Stop()
+			scMgr = nil
+		}
+		loaded, lErr := identity.LoadHerdConfig(stateDir)
+		if lErr != nil || loaded == nil {
+			cfg = nil
+			scMgr = sidecar.NewManager(nil)
+			rec = nil
+			return
+		}
+		cfg = loaded
+		crl = identity.LoadRevocationStore(filepath.Join(stateDir, "crl.json"))
+		scMgr = sidecar.NewManager(cfg)
+
+		onCRL := func(revokedIDs []string) {
+			if rec != nil {
+				rec.HandleExternalCRL(ctx, revokedIDs)
+			}
+			if shimSrv != nil {
+				for _, id := range revokedIDs {
+					shimSrv.DisconnectRevoked(id)
+				}
+			}
+		}
+
+		shimSrv = shim.NewServer(cfg, crl, *listenAddr, onCRL)
+		_ = shimSrv.Start()
+
+		probe := shim.NewProbeClient(cfg, crl, onCRL)
+		hcRunner := reconciler.ExecHCRunner{}
+		rec = reconciler.NewReconciler(stateDir, cfg, selfExe, scMgr, probe, hcRunner, crl, func(nodeID string) {
+			if shimSrv != nil {
+				shimSrv.DisconnectRevoked(nodeID)
+			}
+		})
+		rec.StartupReconcile(ctx)
+	}
+
+	initComponents()
+	defer func() {
+		if shimSrv != nil {
+			shimSrv.Stop()
+		}
+		if scMgr != nil {
+			scMgr.Stop()
+		}
+	}()
+
+	// Local Admin Loopback HTTP API (`127.0.0.1:17502`) for zero-subprocess UI queries
+	mux := http.NewServeMux()
+	withCORS := func(h http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			h(w, r)
+		}
+	}
+
+	mux.HandleFunc("/api/ping", withCORS(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "version": Version})
+	}))
+
+	mux.HandleFunc("/api/status", withCORS(func(w http.ResponseWriter, _ *http.Request) {
+		resp := DaemonStatusResponse{
+			Version:       Version,
+			DaemonRunning: true,
+			Peers:         []reconciler.ManagedPeer{},
+			MobilePeers:   []peercenter.Candidate{},
+		}
+		if scMgr != nil {
+			resp.Sidecar = scMgr.Status()
+		}
+		if cfg != nil {
+			resp.HerdJoined = true
+			resp.IsOwner = cfg.HerdRootPriv != ""
+			resp.HerdID = cfg.HerdID
+			resp.NetworkName = cfg.NetworkName
+			resp.NodeID = cfg.NodeID
+			resp.Alias = cfg.Cert.Alias
+			resp.Role = cfg.Cert.Role
+			resp.VIP = cfg.VIP
+			resp.MountPolicy = cfg.Cert.MountPolicy
+			resp.Bootstrap = cfg.BootstrapPeers
+			resp.StaticPeers = cfg.StaticPeers
+			if crl != nil {
+				resp.Revoked = crl.List()
+			}
+			if rec != nil {
+				pList, mList := rec.SnapshotPeers()
+				if pList != nil {
+					resp.Peers = pList
+				}
+				if mList != nil {
+					resp.MobilePeers = mList
+				}
+			}
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+
+	mux.HandleFunc("/api/reconcile", withCORS(func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case triggerCh <- struct{}{}:
+		default:
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	}))
+
+	mux.HandleFunc("/api/reload", withCORS(func(w http.ResponseWriter, _ *http.Request) {
+		initComponents()
+		select {
+		case triggerCh <- struct{}{}:
+		default:
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	}))
+
+	mux.HandleFunc("/api/wake", withCORS(func(w http.ResponseWriter, r *http.Request) {
+		alias := r.URL.Query().Get("machine")
+		if alias != "" && rec != nil {
+			go rec.BoostReconnectIfNeeded(alias)
+		}
+		select {
+		case triggerCh <- struct{}{}:
+		default:
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	}))
+
+	mux.HandleFunc("/api/sessions/list", withCORS(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		res := sessions.ListAll(sessions.ListOptions{
+			Cwd:            q.Get("cwd"),
+			Agent:          q.Get("agent"),
+			Query:          q.Get("query"),
+			IncludeArchive: q.Get("include_archived") == "1" || q.Get("include_archived") == "true",
+			Limit:          limit,
+		})
+		_ = json.NewEncoder(w).Encode(res)
+	}))
+
+	mux.HandleFunc("/api/sessions/read", withCORS(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		maxTurns, _ := strconv.Atoi(q.Get("max_messages"))
+		detail, err := sessions.ReadTranscript(q.Get("agent"), q.Get("id"), q.Get("path"), maxTurns)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(detail)
+	}))
+
+	mux.HandleFunc("/api/shutdown", withCORS(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		select {
+		case <-shutdownCh:
+		default:
+			close(shutdownCh)
+		}
+	}))
+
+	adminSrv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		_ = adminSrv.Serve(adminLn)
+	}()
+
+	// Reconcile Loop: 2s active period, 5s steady period, with ±300ms random jitter
+	nextInterval := func() time.Duration {
+		base := 2000 * time.Millisecond
+		if rec == nil || rec.IsSteady() {
+			base = 5000 * time.Millisecond
+		}
+		var b [2]byte
+		_, _ = rand.Read(b[:])
+		jitterMs := int(binary.LittleEndian.Uint16(b[:])%601) - 300
+		return base + time.Duration(jitterMs)*time.Millisecond
+	}
+
+	if rec != nil {
+		_ = rec.ReconcileTick(ctx)
+	}
+	timer := time.NewTimer(nextInterval())
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-shutdownCh:
+			return nil
+		case <-triggerCh:
+			if rec != nil {
+				_ = rec.ReconcileTick(ctx)
+			}
+			timer.Reset(nextInterval())
+		case <-timer.C:
+			if rec != nil {
+				_ = rec.ReconcileTick(ctx)
+			}
+			timer.Reset(nextInterval())
+		}
+	}
+}
+
+var bytes = struct {
+	TrimSpace func([]byte) []byte
+}{
+	TrimSpace: func(b []byte) []byte { return []byte(strings.TrimSpace(string(b))) },
+}

@@ -1,0 +1,14 @@
+{
+  "place": "none",
+  "title": "对话管理",
+  "focusable": true,
+  "overlay": { "kind": "dialog", "width": 980, "height": 650 },
+  "palette": [
+    {
+      "title": "打开多智能体对话管理中心…",
+      "command": "mod.open",
+      "args": { "name": "plus-sessions" },
+      "words": "sessions conversations history resume claude codex antigravity pi opencode 对话 会话 历史 恢复"
+    }
+  ]
+}

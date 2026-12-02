@@ -1,8 +1,9 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, checking } from "herdr";
-import { baseName, effectiveSpaceFolder, findLayoutNode, openInExplorer, toSlash } from "./shared/utils.js";
+import { baseName, effectiveSpaceFolder, findLayoutNode, openInExplorer, toSlash, withAlpha } from "./shared/utils.js";
 import { tr } from "./shared/i18n.js";
+import { wakeHerdMachine } from "./shared/herd-client.js";
 
 const narrow = () => (findLayoutNode(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
 const rowHeight = ({ tree }) => (tree ? 28 : 30);
@@ -304,7 +305,13 @@ export default class PlusSpaces extends View {
   }
 
   ordered() {
-    const sp = spaces();
+    const herdSummary = shared("plus.herd.summary") ?? null;
+    const selfHerdAlias = herdSummary?.alias ? `hp-${herdSummary.alias}` : null;
+    // Anti-Recursion Guard: drop any second-degree nested remote projection (`machine` containing `/`)
+    // or accidental self-mounted alias so full-mesh peers always project a clean 1-hop star graph.
+    const sp = spaces().filter(
+      (s) => !s.machine || (!String(s.machine).includes("/") && s.machine !== selfHerdAlias),
+    );
     const ps = panes();
     const ready = (w) => this.shown.has(w.id) || where(w, ps) in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
     for (const w of sp) if (!this.shown.has(w.id) && ready(w)) this.shown.add(w.id);
@@ -371,11 +378,13 @@ export default class PlusSpaces extends View {
       this.activeAt = rows.findIndex((r) => r.w.active);
       return rows.map(draw);
     }
+    const herdByAlias = (shared("plus.herd.summary") ?? {}).byAlias ?? {};
     const machineNames = [null, ...remote];
     return machineNames.flatMap((m) => {
       const mine = rows.filter((r) => (r.w.machine ?? null) === m);
       const repair = this.reconnecting[m];
       const machine = this.machines.find((k) => k.name === m) ?? repair?.machine;
+      const herdPeer = m ? herdByAlias[m] : null;
       const connected = !m || machine?.state === "connected";
       const rebuilt = this.rebuilt(machine) || !!repair;
       const login = machine?.state === "needs_login" ? `hc machine login ${m}` : null;
@@ -432,7 +441,33 @@ export default class PlusSpaces extends View {
         .when(!collapsed, (el) =>
           el
             .child(div().flex_1().truncate().child(m ?? tr("本机", "Local")))
-            .when(!connected && !rebuilt && !login, (el) => el.child(div().flex_none().child(stateLabel(machine?.state ?? "asleep"))))
+            .when(Boolean(herdPeer?.mode), (el) =>
+              el.child(
+                div()
+                  .px(5)
+                  .rounded(4)
+                  .bg(withAlpha(herdPeer.mode === "LAN" ? t.ansi2 : herdPeer.mode === "Relay" ? t.ansi3 : t.accent, "20"))
+                  .text_size(10)
+                  .text_color(herdPeer.mode === "LAN" ? t.ansi2 : herdPeer.mode === "Relay" ? t.ansi3 : t.accent)
+                  .child(`${herdPeer.mode}${herdPeer.lat > 0 ? ` ${herdPeer.lat}ms` : ""}`),
+              ),
+            )
+            .when(!connected && !rebuilt && !login, (el) =>
+              el.child(
+                div()
+                  .id(`machine-state-${m}`)
+                  .flex_none()
+                  .when(Boolean(herdPeer), (d) =>
+                    d
+                      .tooltip(tr("点击立即唤醒重连此 Herd 节点", "Click to wake & boost reconnect"))
+                      .on_click((_e, cx) => {
+                        cx.stop_propagation();
+                        wakeHerdMachine(m);
+                      }),
+                  )
+                  .child(stateLabel(machine?.state ?? "asleep")),
+              ),
+            )
             .when(rebuilt, (el) =>
               el.child(
                 h_flex()

@@ -371,6 +371,44 @@ export function dockGitToSidebar({
   }
 }
 
+export function openSessionsTab(spaceId = null, extraProps = {}) {
+  const sp = spaces();
+  const targetSpace = sp.find((s) => s.id === spaceId) ?? sp.find((s) => s.active);
+  if (!targetSpace) return;
+  const root = layout();
+  const panel = findLayoutNode(root, "panel");
+  const panelBody = findLayoutNode(root, "panel-body");
+  if (panel && !panel.hidden && panelBody?.active === "sessions") {
+    run("layout.hide", { id: "panel" });
+  }
+  const ps = panes();
+  const existing = (targetSpace.tabs ?? []).find((t) =>
+    ps.some((p) => p.tab === t.id && p.mod === "plus-sessions"),
+  );
+  if (existing) {
+    run("tab.select", { id: existing.id });
+    return;
+  }
+  run("tab.new", {
+    name: tr("对话", "Sessions"),
+    space: targetSpace.id,
+    mod: "plus-sessions",
+    props: { spaceId: targetSpace.id, ...extraProps },
+  });
+}
+
+export function dockSessionsToSidebar(spaceId = null) {
+  const sp = spaces();
+  const targetSpace = sp.find((s) => s.id === spaceId) ?? sp.find((s) => s.active);
+  run("layout.select", { stack: "panel-body", child: "sessions" });
+  run("layout.show", { id: "panel" });
+  if (targetSpace && (targetSpace.tabs ?? []).length > 1) {
+    const ps = panes();
+    const sessTab = targetSpace.tabs.find((t) => ps.some((p) => p.tab === t.id && p.mod === "plus-sessions"));
+    if (sessTab) run("tab.close", { id: sessTab.id, confirmed: true });
+  }
+}
+
 export function openViewerTabOrPane({ root, file, on = null, line = null, split = false, forceNewTab = false }) {
   if (!root || !file) return;
   const fullName = baseName(file);

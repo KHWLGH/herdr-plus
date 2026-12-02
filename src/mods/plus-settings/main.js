@@ -1057,18 +1057,59 @@ export default class PlusSettings extends View {
     const version = updates().core.version;
     return v_flex()
       .w_full()
-      .child(this.heading(t, tr("远程主机", "Machines")))
+      .child(this.heading(t, tr("多机互联与远程主机", "Multi-Machine & Remote Hosts")))
       .child(
         div()
-          .pb(8)
+          .pb(10)
           .text_size(12.5)
           .line_height("18px")
           .text_color(t.dim)
           .child(
             tr(
-              "通过 SSH 连接远程服务器或开发机；断开连接后远程终端仍继续运行。",
-              "Connect remote dev servers over SSH; remote terminals persist when disconnected.",
+              "支持 One-Herd 一码入群去中心化无感互联（免公网 VPS / 免虚拟网卡驱动）及传统 SSH 服务器直连。",
+              "Connect peers seamlessly via One-Herd userspace P2P mesh (zero VPS / zero TUN driver) or standard SSH.",
             ),
+          ),
+      )
+      .child(
+        h_flex()
+          .mb(10)
+          .p(12)
+          .gap(10)
+          .items_center()
+          .rounded(9)
+          .border_1()
+          .border_color(t.border)
+          .bg(t.raised)
+          .child(svg(I("network")).size(16).text_color(t.accent))
+          .child(
+            v_flex()
+              .flex_1()
+              .gap(2)
+              .child(
+                div()
+                  .text_size(13.5)
+                  .font_semibold()
+                  .text_color(t.foreground)
+                  .child(tr("我的设备群 (One-Herd 多机自发现互联)", "My Herd (One-Herd P2P Mesh)")),
+              )
+              .child(
+                div()
+                  .text_size(12)
+                  .text_color(t.muted)
+                  .child(
+                    tr(
+                      "管理群二维码、查看 PeerCenter 拓扑链路延迟、自动挂载与设备吊销。",
+                      "Manage join QR codes, inspect PeerCenter link RTT, auto-mounting, and device revocation.",
+                    ),
+                  ),
+              ),
+          )
+          .child(
+            this.button(t, "st-open-herd", tr("打开设备群面板", "Open My Herd"), () => {
+              closeOverlay(props()?.overlay);
+              run("mod.open", { name: "plus-machine-add" });
+            }),
           ),
       )
       .child(

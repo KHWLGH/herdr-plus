@@ -1,6 +1,6 @@
 # Herdr Plus (`herdr-plus`)
 
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE) [![Version](https://img.shields.io/badge/Version-0.2.0-brightgreen.svg)](CHANGELOG.md) [![Target](https://img.shields.io/badge/Herdr-Desktop_Layout_%26_Mods-6366f1.svg)](https://herdr.dev) [![Language](https://img.shields.io/badge/UI-中文_%2F_English-0ea5e9.svg)](#language-switching-中文--english)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE) [![Version](https://img.shields.io/badge/Version-0.3.0-brightgreen.svg)](CHANGELOG.md) [![Target](https://img.shields.io/badge/Herdr-Desktop_Layout_%26_Mods-6366f1.svg)](https://herdr.dev) [![Language](https://img.shields.io/badge/UI-中文_%2F_English-0ea5e9.svg)](#language-switching-中文--english)
 
 [简体中文](README.md) · **English** · [Changelog](CHANGELOG.md)
 
@@ -60,8 +60,14 @@ Opened with `Ctrl+,` or the sidebar Settings button. Features **instant zero-res
   - Clean `Files · Git` toggle in the top bar; switch effortlessly between docked sidebar Git controls and fullscreen dual-pane Git review.
   - Deep Git integration across the file tree (folder change counts, `.gitignore` dimming, right-click diff/history/stage/discard) and the document viewer (live file Git status & last commit pill).
   - Built-in Git Worktree dialog for spinning up isolated branch workspaces.
+- **Unified Multi-Agent Conversation Hub (`plus-sessions` & `plus-daemon sessions`)**
+  - First-class adapters for **Claude Code**, **Codex**, **Antigravity (`agy`)**, **Pi (`pi-coding-agent`)**, and **OpenCode** (supporting both SQLite `opencode.db` and JSON session trees—even if Pi or OpenCode CLI is not installed locally).
+  - Switch freely between a docked right sidebar, centered dialog (`Ctrl+Shift+H`), and fullscreen dual-pane tab. Supports project/global filtering, remote machine session browsing, starring, custom titles, one-click Resume, Split-Right Resume, non-destructive Fork (`--fork-session` / `fork`), **Cross-Agent Context Handoff**, and Markdown export.
+- **One-Herd Zero-Config Multi-Machine Mesh (`plus-daemon` & `plus-machine-add`)**
+  - **Zero Public VPS · Zero TUN/VPN Driver · Zero OpenSSH Hassle**: Single-binary Go daemon (`plus-daemon`) supervises userspace `easytier-core --no-tun --use-smoltcp`, derives Ed25519 Herd certificates and deterministic `10.144.x.y` virtual IPs, and generates offline vector QR codes / join tokens so new peers auto-discover and mount in $O(1)$.
+  - Fuses EasyTier `PeerCenter` 3-table topology with a zero-shell `:17501` protocol shim (`hp-dial/v1` + WebSocket `/hc`), runs a 6-state anti-flap hysteresis reconciler (`hc machine add --via`), wakes backoff sessions within `< 2s`, and renders live `LAN` / `P2P` / `Relay` RTT pills in the status bar and sidebar.
 - **Live Bilingual UI (`i18n.js` & `plus-palette`)**
-  - All 20 `plus-*` mods and shared utilities react immediately to `shared("plus.lang")` (`zh` / `en`), persisted automatically across restarts.
+  - All 21 `plus-*` mods and shared utilities react immediately to `shared("plus.lang")` (`zh` / `en`), persisted automatically across restarts.
 
 ---
 
@@ -147,6 +153,8 @@ Herdr Plus supports instant, live switching between **Simplified Chinese (`简�
 | Shortcut | Action |
 | :--- | :--- |
 | `Ctrl+Shift+P` | Open Bilingual Command Palette (`plus-palette`) |
+| `Ctrl+Shift+H` | Open Multi-Agent Conversations Hub (`plus-sessions`) |
+| `Ctrl+Shift+M` | Open My Herd (P2P Mesh) & Remote Machines (`plus-machine-add`) |
 | `Ctrl+Shift+K` | Quick Jump to Workspace / Tab / Agent (`plus-picker`) |
 | `Ctrl+Shift+N` | Open / Create Project Workspace (`plus-space-new`) |
 | `Ctrl+Shift+G` / `Ctrl+Shift+D` | Open Fullscreen Git View (Changes & Commit Graph) |

@@ -1,6 +1,7 @@
 param(
   [switch]$Restore,
   [switch]$SkipCheck,
+  [switch]$SkipDaemon,
   [switch]$SwitchLayout
 )
 
@@ -8,6 +9,8 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $HerdrHome = Join-Path $env:USERPROFILE ".config\herdr-app"
 $HerdrAppExe = Join-Path $env:LOCALAPPDATA "Programs\herdr-app\herdr-app.exe"
+$HerdrBinDir = Join-Path $env:USERPROFILE ".herdr\bin"
+$PlusDaemonExe = Join-Path $HerdrBinDir "plus-daemon.exe"
 $BackupDir = Join-Path $RepoRoot "backups"
 $KeysPath = Join-Path $HerdrHome "keys.json"
 $KeysBackupPath = Join-Path $BackupDir "keys.backup.json"
@@ -18,6 +21,10 @@ if (-not (Test-Path $HerdrHome)) {
 
 if ($Restore) {
   Write-Host "Restoring Herdr to default layout and keys..." -ForegroundColor Yellow
+  if (Test-Path $PlusDaemonExe) {
+    try { & $PlusDaemonExe stop 2>&1 | Out-Null } catch {}
+    Write-Host "Stopped plus-daemon background service (if running)"
+  }
   if (Test-Path $KeysBackupPath) {
     Copy-Item $KeysBackupPath $KeysPath -Force
     Write-Host "Restored keys.json from $KeysBackupPath"
@@ -27,6 +34,41 @@ if ($Restore) {
     Write-Host $out
   }
   exit 0
+}
+
+# 0. Build & deploy plus-daemon.exe (One-Herd mesh coordinator + multi-agent session scanner)
+$DaemonSrc = Join-Path $RepoRoot "plus-daemon"
+if ((-not $SkipDaemon) -and (Test-Path (Join-Path $DaemonSrc "go.mod"))) {
+  $goCmd = Get-Command "go" -ErrorAction SilentlyContinue
+  if ($goCmd) {
+    New-Item -ItemType Directory -Force -Path $HerdrBinDir | Out-Null
+    $wasRunning = $false
+    if (Test-Path $PlusDaemonExe) {
+      try {
+        $ping = Invoke-RestMethod -Uri "http://127.0.0.1:17502/api/ping" -TimeoutSec 1 -ErrorAction Stop
+        if ($ping.ok) {
+          $wasRunning = $true
+          & $PlusDaemonExe stop 2>&1 | Out-Null
+          Start-Sleep -Milliseconds 250
+        }
+      } catch {}
+    }
+    Push-Location $DaemonSrc
+    try {
+      & go build -ldflags="-s -w" -o $PlusDaemonExe ./cmd/plus-daemon
+      if ($LASTEXITCODE -ne 0) {
+        throw "Failed to compile plus-daemon"
+      }
+      Write-Host "Built & deployed daemon: $PlusDaemonExe" -ForegroundColor Green
+    } finally {
+      Pop-Location
+    }
+    if ($wasRunning) {
+      try { & $PlusDaemonExe start 2>&1 | Out-Null } catch {}
+    }
+  } else {
+    Write-Host "Go toolchain not found in PATH; skipping plus-daemon build (Python fallback remains active)." -ForegroundColor Yellow
+  }
 }
 
 # 1. Backup keys.json once
@@ -84,6 +126,8 @@ if (Test-Path $KeysPath) {
     $keysJson | Add-Member -MemberType NoteProperty -Name "global" -Value ([pscustomobject]@{})
   }
   $keysJson.global | Add-Member -MemberType NoteProperty -Name "ctrl-shift-n" -Value "mod.open:plus-space-new" -Force
+  $keysJson.global | Add-Member -MemberType NoteProperty -Name "ctrl-shift-h" -Value "mod.open:plus-sessions" -Force
+  $keysJson.global | Add-Member -MemberType NoteProperty -Name "ctrl-shift-m" -Value "mod.open:plus-machine-add" -Force
   $keysJson.global | Add-Member -MemberType NoteProperty -Name "ctrl-shift-k" -Value "mod.open:plus-picker" -Force
   $keysJson.global | Add-Member -MemberType NoteProperty -Name "ctrl-shift-p" -Value "mod.open:plus-palette" -Force
   $keysJson.global | Add-Member -MemberType NoteProperty -Name "ctrl-," -Value "mod.open:plus-settings" -Force
@@ -101,7 +145,7 @@ if (Test-Path $KeysPath) {
   $keysJson.global | Add-Member -MemberType NoteProperty -Name "ctrl-shift-g" -Value $gitTabBinding -Force
   $jsonOut = $keysJson | ConvertTo-Json -Depth 10
   [System.IO.File]::WriteAllText($KeysPath, $jsonOut, [System.Text.UTF8Encoding]::new($false))
-  Write-Host "Updated keys.json (ctrl-shift-p/n/k, ctrl-,, ctrl-?, ctrl-shift-d/g)" -ForegroundColor Cyan
+  Write-Host "Updated keys.json (ctrl-shift-p/n/h/m/k, ctrl-,, ctrl-?, ctrl-shift-d/g)" -ForegroundColor Cyan
 }
 
 # 5. Run herdr-app check on all deployed plus-* mods

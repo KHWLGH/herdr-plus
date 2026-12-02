@@ -19,7 +19,7 @@ import {
   checking,
   window as win,
 } from "herdr";
-import { findLayoutNode, openDiffTab, syncAllSpaceFoldersFromTerminals } from "./shared/utils.js";
+import { findLayoutNode, openDiffTab, openSessionsTab, syncAllSpaceFoldersFromTerminals } from "./shared/utils.js";
 import { getLang, isEn, setLang, toggleLang, tr } from "./shared/i18n.js";
 
 const SHOWN = 10;
@@ -106,11 +106,12 @@ const NAMED = [
   ["space.next", {}, "Space", "下一个工作区", "Next space", "space next workspace 下一个 工作区"],
   ["space.prev", {}, "Space", "上一个工作区", "Previous space", "space prev workspace 上一个 工作区"],
   ["plus.sync-folders", {}, "Space", "一键校准全部工作区目录", "Sync all workspace folders from terminals", "sync calibrate folder cwd 校准 目录 工作区"],
-  ["mod.open", { name: "plus-machine-add" }, "Space", "添加远程 SSH 主机…", "Add remote SSH machine…", "machine ssh remote server host add 远程 主机 服务器"],
+  ["mod.open", { name: "plus-machine-add" }, "Space", "我的设备群（One-Herd 多机互联）与 SSH 主机…", "My Herd (P2P Multi-Machine Mesh) & SSH Hosts…", "herd mesh p2p easytier qr machine ssh remote server host add 设备群 多机互联 远程 主机 服务器"],
 
   ["plus.git-open", {}, "Git", "打开全屏 Git 视图（工作区变更与提交树）", "Open full Git view (changes & commit graph)", "git diff graph commit tree review stage 变更 提交树 差异"],
   ["plus.panel-files", {}, "Git", "切换右侧「文件」面板", "Toggle Files side panel", "files explorer tree sidebar 文件 树 侧边栏"],
   ["plus.panel-changes", {}, "Git", "切换右侧「Git」面板", "Toggle Git side panel", "git changes diff sidebar 变更 侧边栏"],
+  ["plus.panel-sessions", {}, "Agent", "切换右侧「对话」历史面板", "Toggle Agent Sessions side panel", "sessions conversations sidebar 对话 会话 侧边栏"],
 
   ["layout.toggle", { id: "sidebar" }, "Layout", "显示 / 隐藏左侧栏", "Toggle left sidebar", "sidebar toggle hide show 侧栏 折叠 展开"],
   ["layout.switch", {}, "Layout", "切换到下一个布局", "Next layout", "layout switch next look 切换 布局"],
@@ -124,6 +125,8 @@ const NAMED = [
   ["terminal.search", {}, "Terminal", "在终端中搜索", "Search in terminal", "terminal search find 搜索 查找 终端"],
   ["terminal.select_all", {}, "Terminal", "全选终端内容", "Select all in terminal", "terminal select all 全选"],
 
+  ["mod.open", { name: "plus-sessions" }, "Agent", "多智能体对话管理中心（Claude / Codex / Antigravity / Pi / OpenCode）…", "Agent Conversations Hub (Claude / Codex / Antigravity / Pi / OpenCode)…", "sessions conversations history resume fork handoff claude codex antigravity pi opencode 对话 会话 历史 恢复 接力"],
+  ["plus.sessions-tab", {}, "Agent", "在全屏标签页中打开多智能体对话管理", "Open Agent Conversations in full tab", "sessions tab conversations history 对话 标签页 历史"],
   ["agent.next", {}, "Agent", "切换到下一个智能体", "Next agent", "agent next 下一个 智能体"],
   ["agent.prev", {}, "Agent", "切换到上一个智能体", "Previous agent", "agent prev previous 上一个 智能体"],
 
@@ -195,6 +198,7 @@ const CURATED_PLUS_MODS = new Set([
   "plus-help",
   "plus-machine-add",
   "plus-picker",
+  "plus-sessions",
   "plus-settings",
   "plus-space-new",
 ]);
@@ -454,12 +458,20 @@ export default class PlusPalette extends View {
       openDiffTab();
       return;
     }
+    if (e.name === "plus.sessions-tab") {
+      openSessionsTab();
+      return;
+    }
     if (e.name === "plus.panel-files") {
       toggleRightPanel("files");
       return;
     }
     if (e.name === "plus.panel-changes") {
       toggleRightPanel("changes");
+      return;
+    }
+    if (e.name === "plus.panel-sessions") {
+      toggleRightPanel("sessions");
       return;
     }
     if (e.name === "plus.sync-folders") {

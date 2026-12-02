@@ -41,6 +41,8 @@ const EXACT_LABELS = {
   "terminal.paste_image": ["粘贴剪贴板图片", "Paste clipboard image"],
   "terminal.search": ["搜索终端内容", "Search terminal"],
   "mod.open:plus-space-new": ["打开 / 新建工作区", "Open / New workspace"],
+  "mod.open:plus-sessions": ["打开多智能体对话管理中心", "Agent conversations hub"],
+  "mod.open:plus-machine-add": ["打开我的设备群 / 远程主机", "My Herd & remote machines"],
   "mod.open:plus-picker": ["快速跳转", "Quick jump"],
   "mod.open:picker": ["快速跳转", "Quick jump"],
   "mod.open:plus-palette": ["打开命令面板", "Open command palette"],

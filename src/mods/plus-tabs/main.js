@@ -1,7 +1,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
 import { spaces, panes, run, openOverlay, theme, window, shared, setShared, layout, settings, notify } from "herdr";
-import { confirmIfNeeded, findLayoutNode, isTabBusy, openDiffTab, withAlpha } from "./shared/utils.js";
+import { confirmIfNeeded, findLayoutNode, isTabBusy, openDiffTab, openSessionsTab, withAlpha } from "./shared/utils.js";
 import { tr } from "./shared/i18n.js";
 
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
@@ -203,7 +203,15 @@ export default class PlusTabs extends View {
         )
         .when(Boolean(modName), (el) =>
           el.child(
-            svg(`mods/plus-tabs/assets/${modName === "plus-diff" ? "git-branch" : "file-text"}.svg`)
+            svg(
+              `mods/plus-tabs/assets/${
+                modName === "plus-diff"
+                  ? "git-branch"
+                  : modName === "plus-sessions"
+                    ? "messages"
+                    : "file-text"
+              }.svg`,
+            )
               .size(13.5)
               .flex_none()
               .text_color(t.accent),
@@ -244,7 +252,8 @@ export default class PlusTabs extends View {
 
     const panel = findLayoutNode(root, "panel");
     const body = findLayoutNode(root, "panel-body");
-    const enabled = shared("workspace.panels") ?? ["files", "changes"];
+    const rawEnabled = shared("workspace.panels") ?? ["files", "changes", "sessions"];
+    const enabled = rawEnabled.includes("sessions") ? rawEnabled : [...rawEnabled, "sessions"];
     this.syncPanel(space, panel, body, enabled);
 
     const changeCount = (shared("plus.changes.counts") ?? {})[space?.id] ?? 0;
@@ -291,6 +300,9 @@ export default class PlusTabs extends View {
     const diffActive = shown.some((tb) => tb.active && allPanes.some((p) => p.tab === tb.id && p.mod === "plus-diff"));
     const gitPanelOn = Boolean(panel && !panel.hidden && body?.active === "changes");
     const gitOn = gitPanelOn || diffActive;
+    const sessTabActive = shown.some((tb) => tb.active && allPanes.some((p) => p.tab === tb.id && p.mod === "plus-sessions"));
+    const sessPanelOn = Boolean(panel && !panel.hidden && body?.active === "sessions");
+    const sessOn = sessPanelOn || sessTabActive;
 
     return h_flex()
       .size_full()
@@ -364,6 +376,52 @@ export default class PlusTabs extends View {
           .child(div().flex_1().h_full()),
       )
       .when(enabled.includes("files"), (el) => el.child(panelButton("files", tr("文件", "Files"), "file")))
+      .child(
+        h_flex()
+          .id("panel-sessions")
+          .h(26)
+          .px(8)
+          .gap(5)
+          .flex_none()
+          .items_center()
+          .rounded(6)
+          .cursor_pointer()
+          .text_size(12)
+          .bg(sessOn ? t.selected : t.chrome)
+          .text_color(sessOn ? t.foreground : t.muted)
+          .hover((s) => s.bg(t.hover))
+          .tooltip(
+            tr(
+              "切换右侧对话历史面板（Claude / Codex / Antigravity / Pi / OpenCode）· Ctrl+点击打开全屏双栏视图",
+              "Toggle Agent Sessions sidebar · Ctrl+Click for full dual-pane tab",
+            ),
+          )
+          .on_mouse_down("left", stop)
+          .on_click((e) => {
+            if (e?.modifiers?.control || e?.modifiers?.shift) {
+              openSessionsTab(space?.id);
+              return;
+            }
+            if (sessPanelOn) {
+              run("layout.hide", { id: "panel" });
+            } else if (sessTabActive) {
+              const activeSessTab = shown.find(
+                (tb) => tb.active && allPanes.some((p) => p.tab === tb.id && p.mod === "plus-sessions"),
+              );
+              if (activeSessTab && rawTabs.length > 1) {
+                run("tab.close", { id: activeSessTab.id, confirmed: true });
+              } else {
+                run("layout.select", { stack: "panel-body", child: "sessions" });
+                run("layout.show", { id: "panel" });
+              }
+            } else {
+              run("layout.select", { stack: "panel-body", child: "sessions" });
+              run("layout.show", { id: "panel" });
+            }
+          })
+          .child(svg("mods/plus-tabs/assets/messages.svg").size(13.5))
+          .child(tr("对话", "Sessions")),
+      )
       .child(
         h_flex()
           .id("panel-git")

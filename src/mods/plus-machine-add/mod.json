@@ -1,13 +1,13 @@
 {
   "place": "none",
-  "title": "添加远程主机",
-  "overlay": { "kind": "dialog", "width": 560 },
+  "title": "我的设备群与远程主机",
+  "overlay": { "kind": "dialog", "width": 720, "height": 610 },
   "palette": [
     {
-      "title": "添加远程 SSH 主机…",
+      "title": "我的设备群（One-Herd 多机无感互联）与 SSH 主机…",
       "command": "mod.open",
       "args": { "name": "plus-machine-add" },
-      "words": "machine add ssh remote server 添加远程主机"
+      "words": "herd mesh easytier p2p qr machine add ssh remote server 设备群 多机互联 远程主机 组网"
     }
   ]
 }
