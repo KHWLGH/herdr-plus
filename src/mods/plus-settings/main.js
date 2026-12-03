@@ -441,6 +441,8 @@ export default class PlusSettings extends View {
   button(t, id, label, onClick) {
     return div()
       .id(id)
+      .flex_none()
+      .whitespace_nowrap()
       .px(12)
       .py(5)
       .rounded(7)
@@ -1272,19 +1274,22 @@ export default class PlusSettings extends View {
       )
       .child(
         h_flex()
+          .w_full()
+          .min_w(0)
           .mb(10)
           .p(12)
-          .gap(10)
+          .gap(12)
           .items_center()
           .rounded(9)
           .border_1()
           .border_color(t.border)
           .bg(t.raised)
-          .child(svg(I("network")).size(16).text_color(t.accent))
+          .child(svg(I("network")).size(16).flex_none().text_color(t.accent))
           .child(
             v_flex()
               .flex_1()
-              .gap(2)
+              .min_w(0)
+              .gap(3)
               .child(
                 div()
                   .text_size(13.5)
@@ -1295,6 +1300,7 @@ export default class PlusSettings extends View {
               .child(
                 div()
                   .text_size(12)
+                  .line_height("18px")
                   .text_color(t.muted)
                   .child(
                     tr(
@@ -1652,8 +1658,8 @@ export default class PlusSettings extends View {
               }
               cx.notify();
             })
-            .child(svg(I(s.icon)).size(15).text_color(on ? t.accent : t.dim))
-            .child(div().flex_1().truncate().text_size(13).text_color(on ? t.foreground : t.muted).child(tr(s.zh, s.en)))
+            .child(svg(I(s.icon)).size(15).flex_none().text_color(on ? t.accent : t.dim))
+            .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(on ? t.foreground : t.muted).child(tr(s.zh, s.en)))
             .when(s.id === "updates" && waiting, (el) => el.child(div().w(7).h(7).rounded(4).bg(t.accent)));
         }),
       );
@@ -1725,6 +1731,8 @@ export default class PlusSettings extends View {
               .overflow_y_scroll()
               .child(
                 div()
+                  .w_full()
+                  .min_w(0)
                   .px(28)
                   .py(22)
                   .child(
