@@ -6,26 +6,29 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
-	"os/exec"
 	"regexp"
 	"strings"
 	"time"
-
-	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/proc"
 )
 
-// Options configures a `plus-daemon review` invocation.
+// Options configures a `plus-daemon review` invocation or `/api/review` request.
 type Options struct {
-	Terminal   string
-	Parent     string
-	PlannerCLI string // "antigravity" | "claude" | "codex" | "" (auto-detect)
-	DryRun     bool
-	Force      bool
-	TimeoutSec int
+	Terminal    string `json:"terminal"`
+	Parent      string `json:"parent,omitempty"`
+	ReviewerCLI string `json:"reviewer_cli,omitempty"`
+	PlannerCLI  string `json:"planner_cli,omitempty"` // Backward-compatible alias for ReviewerCLI
+	Model       string `json:"model,omitempty"`
+	Effort      string `json:"effort,omitempty"`
+	NoFastPath  bool   `json:"no_fast_path,omitempty"`
+	DryRun      bool   `json:"dry_run,omitempty"`
+	Force       bool   `json:"force,omitempty"`
+	TimeoutSec  int    `json:"timeout_sec,omitempty"`
 }
 
-// Verdict represents the structured review decision from the Planner CLI.
+// Verdict represents the structured review decision from the Reviewer CLI or fast-path.
 type Verdict struct {
 	Decision string   `json:"decision"` // "approve" | "reject" | "escalate"
 	Keys     []string `json:"keys,omitempty"`
@@ -33,21 +36,25 @@ type Verdict struct {
 	Guidance string   `json:"guidance,omitempty"`
 }
 
-// Result is the structured JSON output returned by `plus-daemon review`.
+// Result is the structured JSON output returned by `plus-daemon review` and `/api/review`.
 type Result struct {
-	OK          bool     `json:"ok"`
-	Terminal    string   `json:"terminal"`
-	Name        string   `json:"name,omitempty"`
-	Parent      string   `json:"parent,omitempty"`
-	ReviewerCLI string   `json:"reviewer_cli,omitempty"`
-	Decision    string   `json:"decision"` // "approve" | "reject" | "escalate" | "skipped"
-	Applied     bool     `json:"applied"`
-	Keys        []string `json:"keys,omitempty"`
-	Reason      string   `json:"reason,omitempty"`
-	Guidance    string   `json:"guidance,omitempty"`
-	AfterStatus string   `json:"after_status,omitempty"`
-	ScreenHash  string   `json:"screen_hash,omitempty"`
-	ElapsedMs   int64    `json:"elapsed_ms"`
+	OK             bool     `json:"ok"`
+	Terminal       string   `json:"terminal"`
+	Name           string   `json:"name,omitempty"`
+	Parent         string   `json:"parent,omitempty"`
+	ReviewerCLI    string   `json:"reviewer_cli,omitempty"`
+	ReviewerModel  string   `json:"reviewer_model,omitempty"`
+	ReviewerEffort string   `json:"reviewer_effort,omitempty"`
+	Decision       string   `json:"decision"` // "approve" | "reject" | "escalate" | "skipped"
+	Applied        bool     `json:"applied"`
+	FastPath       bool     `json:"fast_path,omitempty"`
+	Attempts       int      `json:"attempts,omitempty"`
+	Keys           []string `json:"keys,omitempty"`
+	Reason         string   `json:"reason,omitempty"`
+	Guidance       string   `json:"guidance,omitempty"`
+	AfterStatus    string   `json:"after_status,omitempty"`
+	ScreenHash     string   `json:"screen_hash,omitempty"`
+	ElapsedMs      int64    `json:"elapsed_ms"`
 }
 
 type terminalInfo struct {
@@ -69,6 +76,15 @@ func extractStatusState(raw any) string {
 	case map[string]any:
 		if s, ok := v["state"].(string); ok {
 			return strings.ToLower(strings.TrimSpace(s))
+		}
+	}
+	return ""
+}
+
+func extractStatusKind(raw any) string {
+	if m, ok := raw.(map[string]any); ok {
+		if k, ok := m["kind"].(string); ok {
+			return strings.ToLower(strings.TrimSpace(k))
 		}
 	}
 	return ""
@@ -201,7 +217,17 @@ func ParseVerdict(raw string) (Verdict, error) {
 	return Verdict{}, fmt.Errorf("could not parse JSON verdict from reviewer output")
 }
 
-// NormalizeCLIKey normalizes Planner CLI identifiers.
+// NormalizeEffort normalizes supported reasoning/thinking effort levels.
+func NormalizeEffort(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "minimal", "low", "medium", "high", "xhigh", "max", "ultra":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return ""
+	}
+}
+
+// NormalizeCLIKey normalizes Reviewer CLI identifiers.
 func NormalizeCLIKey(raw string) string {
 	k := strings.ToLower(strings.TrimSpace(raw))
 	switch k {
@@ -211,6 +237,10 @@ func NormalizeCLIKey(raw string) string {
 		return "claude"
 	case "codex", "openai-codex":
 		return "codex"
+	case "pi", "pi-coding-agent":
+		return "pi"
+	case "opencode":
+		return "opencode"
 	default:
 		return k
 	}
@@ -241,10 +271,27 @@ func ParseArgs(args []string) (Options, error) {
 			opts.Parent, err = nextVal(a)
 		case strings.HasPrefix(a, "--parent="):
 			opts.Parent = strings.TrimPrefix(a, "--parent=")
-		case a == "--planner-cli" || a == "--cli":
-			opts.PlannerCLI, err = nextVal(a)
+		case a == "--reviewer-cli" || a == "--planner-cli" || a == "--cli":
+			opts.ReviewerCLI, err = nextVal(a)
+			if a == "--planner-cli" {
+				opts.PlannerCLI = opts.ReviewerCLI
+			}
+		case strings.HasPrefix(a, "--reviewer-cli="):
+			opts.ReviewerCLI = strings.TrimPrefix(a, "--reviewer-cli=")
 		case strings.HasPrefix(a, "--planner-cli="):
-			opts.PlannerCLI = strings.TrimPrefix(a, "--planner-cli=")
+			opts.ReviewerCLI = strings.TrimPrefix(a, "--planner-cli=")
+			opts.PlannerCLI = opts.ReviewerCLI
+		case a == "--model" || a == "-m":
+			opts.Model, err = nextVal(a)
+		case strings.HasPrefix(a, "--model="):
+			opts.Model = strings.TrimPrefix(a, "--model=")
+		case a == "--effort":
+			opts.Effort, err = nextVal(a)
+			opts.Effort = NormalizeEffort(opts.Effort)
+		case strings.HasPrefix(a, "--effort="):
+			opts.Effort = NormalizeEffort(strings.TrimPrefix(a, "--effort="))
+		case a == "--no-fast-path":
+			opts.NoFastPath = true
 		case a == "--dry-run":
 			opts.DryRun = true
 		case a == "--force":
@@ -272,13 +319,16 @@ func ParseArgs(args []string) (Options, error) {
 	if strings.TrimSpace(opts.Terminal) == "" {
 		return opts, errors.New("missing --terminal <address>")
 	}
+	if opts.ReviewerCLI == "" && opts.PlannerCLI != "" {
+		opts.ReviewerCLI = opts.PlannerCLI
+	}
 	return opts, nil
 }
 
-// BuildReviewPrompt constructs a concise, high-signal security & scope review prompt for the Planner CLI.
+// BuildReviewPrompt constructs a concise, high-signal security & scope review prompt for the Reviewer CLI.
 func BuildReviewPrompt(child terminalInfo, childScreen string, parentScreen string) string {
 	var b strings.Builder
-	b.WriteString("You are the Planner's instant approval reviewer for a Herdr background sub-agent.\n")
+	b.WriteString("[herdr-reviewer] You are the independent approval Reviewer for a Herdr background sub-agent.\n")
 	b.WriteString("Do NOT call any tools or run any commands. Read the context below and reply ONLY with one raw JSON object (no markdown fences, no extra prose).\n\n")
 	b.WriteString("Required JSON schema:\n")
 	b.WriteString(`{"decision":"approve"|"reject"|"escalate","keys":["enter"],"reason":"concise reason (<120 chars)","guidance":"optional single-line steering message if rejected"}` + "\n\n")
@@ -320,32 +370,6 @@ func BuildReviewPrompt(child terminalInfo, childScreen string, parentScreen stri
 	return b.String()
 }
 
-func runHC(ctx context.Context, args ...string) (string, string, error) {
-	hcBin, err := exec.LookPath("hc")
-	if err != nil {
-		return "", "", fmt.Errorf("hc not found in PATH: %w", err)
-	}
-	cmd := exec.CommandContext(ctx, hcBin, args...)
-	proc.HideWindow(cmd)
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
-	err = cmd.Run()
-	return outBuf.String(), errBuf.String(), err
-}
-
-func fetchTerminalInfo(ctx context.Context, addr string) (terminalInfo, error) {
-	stdout, stderr, err := runHC(ctx, "get", addr, "--json")
-	if err != nil {
-		return terminalInfo{}, fmt.Errorf("hc get %s failed: %s", addr, strings.TrimSpace(stderr+stdout))
-	}
-	var info terminalInfo
-	if err := json.Unmarshal([]byte(stdout), &info); err != nil {
-		return terminalInfo{}, fmt.Errorf("invalid hc get json: %w", err)
-	}
-	return info, nil
-}
-
 func resolveReviewerCandidates(preferred string) []string {
 	order := []string{}
 	add := func(k string) {
@@ -364,6 +388,8 @@ func resolveReviewerCandidates(preferred string) []string {
 	add("antigravity")
 	add("claude")
 	add("codex")
+	add("opencode")
+	add("pi")
 	return order
 }
 
@@ -379,115 +405,6 @@ func localDirOrEmpty(cwd string) string {
 
 const reviewerWaitDelay = 250 * time.Millisecond
 
-func invokeReviewerCLI(ctx context.Context, cliKey string, cwd string, prompt string, timeoutSec int) (string, error) {
-	workDir := localDirOrEmpty(cwd)
-	switch cliKey {
-	case "antigravity":
-		bin, err := exec.LookPath("agy")
-		if err != nil {
-			return "", err
-		}
-		finalPrompt := prompt
-		lowerBin := strings.ToLower(bin)
-		if strings.HasSuffix(lowerBin, ".cmd") || strings.HasSuffix(lowerBin, ".bat") {
-			finalPrompt = strings.Join(strings.Fields(prompt), " ")
-		}
-		args := []string{
-			"--disable-slash-commands",
-			"--effort", "low",
-			"--output-format", "text",
-			"--print-timeout", fmt.Sprintf("%ds", timeoutSec),
-			"-p", finalPrompt,
-		}
-		cmd := exec.CommandContext(ctx, bin, args...)
-		proc.HideWindow(cmd)
-		cmd.WaitDelay = reviewerWaitDelay
-		if workDir != "" {
-			cmd.Dir = workDir
-		}
-		var outBuf, errBuf bytes.Buffer
-		cmd.Stdout = &outBuf
-		cmd.Stderr = &errBuf
-		if err := cmd.Run(); err != nil {
-			return "", fmt.Errorf("agy review failed: %w (%s)", err, strings.TrimSpace(errBuf.String()))
-		}
-		return outBuf.String(), nil
-
-	case "claude":
-		bin, err := exec.LookPath("claude")
-		if err != nil {
-			return "", err
-		}
-		args := []string{
-			"-p",
-			"--bare",
-			"--disable-slash-commands",
-			"--no-session-persistence",
-			"--effort", "low",
-			"--permission-mode", "plan",
-			"--tools", "",
-			"--output-format", "text",
-		}
-		cmd := exec.CommandContext(ctx, bin, args...)
-		proc.HideWindow(cmd)
-		cmd.WaitDelay = reviewerWaitDelay
-		if workDir != "" {
-			cmd.Dir = workDir
-		}
-		cmd.Stdin = strings.NewReader(prompt)
-		var outBuf, errBuf bytes.Buffer
-		cmd.Stdout = &outBuf
-		cmd.Stderr = &errBuf
-		if err := cmd.Run(); err != nil {
-			return "", fmt.Errorf("claude review failed: %w (%s)", err, strings.TrimSpace(errBuf.String()))
-		}
-		return outBuf.String(), nil
-
-	case "codex":
-		bin, err := exec.LookPath("codex")
-		if err != nil {
-			return "", err
-		}
-		tmpFile, err := os.CreateTemp("", "herdr-review-*.txt")
-		if err != nil {
-			return "", err
-		}
-		tmpPath := tmpFile.Name()
-		_ = tmpFile.Close()
-		defer os.Remove(tmpPath)
-
-		args := []string{
-			"exec",
-			"--ephemeral",
-			"--skip-git-repo-check",
-			"-s", "read-only",
-			"-c", `model_reasoning_effort="low"`,
-			"-o", tmpPath,
-			"-",
-		}
-		cmd := exec.CommandContext(ctx, bin, args...)
-		proc.HideWindow(cmd)
-		cmd.WaitDelay = reviewerWaitDelay
-		if workDir != "" {
-			cmd.Dir = workDir
-		}
-		cmd.Stdin = strings.NewReader(prompt)
-		var outBuf, errBuf bytes.Buffer
-		cmd.Stdout = &outBuf
-		cmd.Stderr = &errBuf
-		if err := cmd.Run(); err != nil {
-			return "", fmt.Errorf("codex review failed: %w (%s)", err, strings.TrimSpace(errBuf.String()))
-		}
-		if data, readErr := os.ReadFile(tmpPath); readErr == nil && strings.TrimSpace(string(data)) != "" {
-			return string(data), nil
-		}
-		return outBuf.String(), nil
-
-	default:
-		return "", fmt.Errorf("unsupported reviewer CLI: %s", cliKey)
-	}
-}
-
 func shortHash(s string) string {
 	var h uint64 = 14695981039346656037
 	for i := 0; i < len(s); i++ {
@@ -497,187 +414,55 @@ func shortHash(s string) string {
 	return fmt.Sprintf("%016x", h)
 }
 
-// Run performs an immediate out-of-band Planner review for a blocked sub-agent and applies approved/rejected actions.
-func Run(ctx context.Context, opts Options) Result {
-	start := time.Now()
-	res := Result{
-		Terminal: opts.Terminal,
-		Parent:   opts.Parent,
+func tryForwardToRunningDaemon(ctx context.Context, opts Options) (Result, bool) {
+	if opts.DryRun {
+		return Result{}, false
 	}
-	timeoutSec := opts.TimeoutSec
-	if timeoutSec <= 0 {
-		timeoutSec = 45
+	addr := strings.TrimSpace(os.Getenv("HERDR_PLUS_ADMIN_ADDR"))
+	if addr == "" {
+		addr = "127.0.0.1:17502"
 	}
-	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec+15)*time.Second)
+	body, err := json.Marshal(opts)
+	if err != nil {
+		return Result{}, false
+	}
+	timeout := time.Duration(max(opts.TimeoutSec, 45)+15) * time.Second
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-
-	child, err := fetchTerminalInfo(runCtx, opts.Terminal)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://"+addr+"/api/review", bytes.NewReader(body))
 	if err != nil {
-		res.Decision = "escalate"
-		res.Reason = err.Error()
-		res.ElapsedMs = time.Since(start).Milliseconds()
-		return res
+		return Result{}, false
 	}
-	res.Name = child.Name
-	if res.Name == "" {
-		res.Name = child.Template
+	req.Header.Set("Content-Type", "application/json")
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext:       (&net.Dialer{Timeout: 300 * time.Millisecond}).DialContext,
+			DisableKeepAlives: true,
+		},
+		Timeout: timeout,
 	}
-	if res.Parent == "" {
-		res.Parent = child.Parent
-	}
-
-	curStatus := extractStatusState(child.Status)
-	if child.State != "live" || (!opts.Force && curStatus != "blocked") {
-		res.OK = true
-		res.Decision = "skipped"
-		res.AfterStatus = curStatus
-		res.Reason = fmt.Sprintf("terminal is %s (%s), no review needed", child.State, curStatus)
-		res.ElapsedMs = time.Since(start).Milliseconds()
-		return res
-	}
-
-	screenOut, _, err := runHC(runCtx, "read", "--lines", "60", child.Address)
+	resp, err := client.Do(req)
 	if err != nil {
-		res.Decision = "escalate"
-		res.Reason = "failed to read blocked terminal screen"
-		res.ElapsedMs = time.Since(start).Milliseconds()
+		return Result{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return Result{}, false
+	}
+	var res Result
+	if json.NewDecoder(resp.Body).Decode(&res) != nil {
+		return Result{}, false
+	}
+	return res, true
+}
+
+// Run performs an immediate review (forwarding to the warm daemon if running, else executing locally
+// with persistent `hc connect` and full ephemeral session cleanup).
+func Run(ctx context.Context, stateDir string, opts Options) Result {
+	if res, ok := tryForwardToRunningDaemon(ctx, opts); ok {
 		return res
 	}
-	childScreen := CompactScreen(screenOut, 55, 3600)
-	res.ScreenHash = shortHash(childScreen)
-
-	parentScreen := ""
-	if res.Parent != "" {
-		if pOut, _, pErr := runHC(runCtx, "read", "--lines", "35", res.Parent); pErr == nil {
-			parentScreen = CompactScreen(pOut, 25, 1600)
-		}
-	}
-
-	prompt := BuildReviewPrompt(child, childScreen, parentScreen)
-	candidates := resolveReviewerCandidates(opts.PlannerCLI)
-
-	var verdict Verdict
-	var usedCLI string
-	var lastErr error
-	deadline, _ := runCtx.Deadline()
-	reviewDeadline := deadline.Add(-4*time.Second - reviewerWaitDelay)
-	for i, cliKey := range candidates {
-		if err := runCtx.Err(); err != nil {
-			lastErr = err
-			break
-		}
-		now := time.Now()
-		remaining := reviewDeadline.Sub(now)
-		if remaining <= 0 || (i > 0 && remaining < 5*time.Second) {
-			if lastErr == nil {
-				lastErr = context.DeadlineExceeded
-			}
-			break
-		}
-		budget := min(time.Duration(timeoutSec)*time.Second, remaining)
-		cliCtx, cliCancel := context.WithDeadline(runCtx, now.Add(budget))
-		rawOut, invErr := invokeReviewerCLI(cliCtx, cliKey, child.Cwd, prompt, max(1, int(budget/time.Second)))
-		cliCancel()
-		if invErr != nil {
-			lastErr = invErr
-			continue
-		}
-		parsed, parseErr := ParseVerdict(rawOut)
-		if parseErr != nil {
-			lastErr = parseErr
-			continue
-		}
-		verdict = parsed
-		usedCLI = cliKey
-		lastErr = nil
-		break
-	}
-
-	if usedCLI == "" {
-		res.OK = true
-		res.Decision = "escalate"
-		if lastErr != nil {
-			res.Reason = fmt.Sprintf("Planner review unavailable (%v); manual confirmation required", lastErr)
-		} else {
-			res.Reason = "No supported Planner CLI available for instant review"
-		}
-		res.ElapsedMs = time.Since(start).Milliseconds()
-		return res
-	}
-
-	res.OK = true
-	res.ReviewerCLI = usedCLI
-	res.Decision = verdict.Decision
-	res.Keys = verdict.Keys
-	res.Reason = strings.TrimSpace(verdict.Reason)
-	res.Guidance = strings.TrimSpace(verdict.Guidance)
-
-	if opts.DryRun || verdict.Decision == "escalate" {
-		res.ElapsedMs = time.Since(start).Milliseconds()
-		return res
-	}
-
-	// Re-check status right before pressing keys to avoid racing with a manual approval
-	latest, checkErr := fetchTerminalInfo(runCtx, child.Address)
-	if checkErr == nil {
-		latestStatus := extractStatusState(latest.Status)
-		if latest.State != "live" || (!opts.Force && latestStatus != "blocked") {
-			res.Decision = "skipped"
-			res.AfterStatus = latestStatus
-			res.Reason = "already unblocked before applying review decision"
-			res.ElapsedMs = time.Since(start).Milliseconds()
-			return res
-		}
-	}
-
-	if verdict.Decision == "approve" {
-		keys := SanitizeKeys(verdict.Keys, []string{"enter"})
-		res.Keys = keys
-		keyArgs := append([]string{"keys", child.Address}, keys...)
-		if _, stderr, kErr := runHC(runCtx, keyArgs...); kErr != nil {
-			res.OK = false
-			res.Reason = fmt.Sprintf("failed to send approval keys: %s", strings.TrimSpace(stderr))
-			res.ElapsedMs = time.Since(start).Milliseconds()
-			return res
-		}
-		res.Applied = true
-	} else if verdict.Decision == "reject" {
-		keys := SanitizeKeys(verdict.Keys, []string{"esc"})
-		res.Keys = keys
-		keyArgs := append([]string{"keys", child.Address}, keys...)
-		if _, stderr, kErr := runHC(runCtx, keyArgs...); kErr != nil {
-			res.OK = false
-			res.Reason = fmt.Sprintf("failed to send reject keys: %s", strings.TrimSpace(stderr))
-			res.ElapsedMs = time.Since(start).Milliseconds()
-			return res
-		}
-		res.Applied = true
-		if res.Guidance != "" {
-			select {
-			case <-time.After(600 * time.Millisecond):
-			case <-runCtx.Done():
-			}
-			singleLine := strings.Join(strings.Fields(res.Guidance), " ")
-			if singleLine != "" {
-				sendOut, _, _ := runHC(runCtx, "send", "--json", child.Address, singleLine)
-				var sendRes map[string]any
-				if json.Unmarshal([]byte(sendOut), &sendRes) == nil {
-					if started, ok := sendRes["started"].(bool); ok && !started {
-						_, _, _ = runHC(runCtx, "keys", child.Address, "enter")
-					}
-				}
-			}
-		}
-	}
-
-	// Brief settle check to report resulting terminal status
-	select {
-	case <-time.After(800 * time.Millisecond):
-	case <-runCtx.Done():
-	}
-	if after, aErr := fetchTerminalInfo(runCtx, child.Address); aErr == nil {
-		res.AfterStatus = extractStatusState(after.Status)
-	}
-	res.ElapsedMs = time.Since(start).Milliseconds()
-	return res
+	svc := NewService(stateDir)
+	defer svc.Close()
+	return svc.Review(ctx, opts)
 }

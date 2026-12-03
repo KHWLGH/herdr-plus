@@ -13,10 +13,25 @@ export function daemonExePath() {
   return toNativePath(joinPath(h, `.herdr/bin/${bin}`));
 }
 
-async function fetchAdminJSON(path, method = "GET") {
-  const res = await fetch(`${ADMIN_BASE}${path}`, { method });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return await res.json();
+async function fetchAdminJSON(path, method = "GET", body = null, timeoutMs = 8000) {
+  const opts = { method };
+  if (body !== null && body !== undefined) {
+    opts.headers = { "Content-Type": "application/json" };
+    opts.body = typeof body === "string" ? body : JSON.stringify(body);
+  }
+  let timer = null;
+  if (typeof AbortController === "function" && timeoutMs > 0) {
+    const ctrl = new AbortController();
+    opts.signal = ctrl.signal;
+    timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  }
+  try {
+    const res = await fetch(`${ADMIN_BASE}${path}`, opts);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 async function runDaemonJSON(args, timeout = 15000) {
@@ -138,4 +153,96 @@ export async function triggerHerdReconcile() {
 
 export async function installEasyTierSidecar(version = "v2.4.5") {
   return await runDaemonJSON(["sidecar", "install", "--version", version], 120000);
+}
+
+let ensureDaemonPromise = null;
+
+export async function ensureDaemonRunning() {
+  try {
+    const ping = await fetchAdminJSON("/api/ping", "GET", null, 1500);
+    if (ping?.ok) return true;
+  } catch {}
+  if (!ensureDaemonPromise) {
+    ensureDaemonPromise = runDaemonJSON(["start"], 6000)
+      .then((r) => Boolean(r?.ok !== false))
+      .catch(() => false)
+      .finally(() => {
+        ensureDaemonPromise = null;
+        resetHerdProbeBackoff();
+      });
+  }
+  return await ensureDaemonPromise;
+}
+
+export async function getCliModels({ cli = "", refresh = false } = {}) {
+  const params = [];
+  if (cli) params.push(`cli=${encodeURIComponent(cli)}`);
+  if (refresh) params.push("refresh=1");
+  const qs = params.length ? `?${params.join("&")}` : "";
+  try {
+    return await fetchAdminJSON(`/api/models${qs}`, "GET", null, 15000);
+  } catch {
+    const args = ["models"];
+    if (cli) args.push("--cli", cli);
+    if (refresh) args.push("--refresh");
+    return await runDaemonJSON(args, 18000);
+  }
+}
+
+export async function syncReviewerConfig(cfg) {
+  try {
+    return await fetchAdminJSON("/api/reviewer/config", "POST", cfg, 4000);
+  } catch {
+    return null;
+  }
+}
+
+export async function getReviewerStatus() {
+  try {
+    return await fetchAdminJSON("/api/reviewer/status", "GET", null, 3000);
+  } catch {
+    return null;
+  }
+}
+
+export async function resetReviewerWorker() {
+  try {
+    return await fetchAdminJSON("/api/reviewer/reset", "POST", {}, 5000);
+  } catch {
+    return null;
+  }
+}
+
+export async function postDaemonReview(payload) {
+  return await fetchAdminJSON("/api/review", "POST", payload, 60000);
+}
+
+export async function prewarmReviewer(cwd = "") {
+  try {
+    return await fetchAdminJSON("/api/reviewer/prewarm", "POST", { cwd: cwd || "" }, 2500);
+  } catch {
+    return null;
+  }
+}
+
+export async function postDaemonSpawn(payload) {
+  return await fetchAdminJSON("/api/spawn", "POST", payload, 18000);
+}
+
+export async function daemonHcRead(terminal, lines = 80) {
+  const qs = `terminal=${encodeURIComponent(terminal)}&lines=${encodeURIComponent(String(lines))}`;
+  return await fetchAdminJSON(`/api/hc/read?${qs}`, "GET", null, 4000);
+}
+
+export async function daemonHcList(all = true) {
+  const qs = all ? "?all=1" : "";
+  return await fetchAdminJSON(`/api/hc/list${qs}`, "GET", null, 4000);
+}
+
+export async function daemonHcSend(terminal, text) {
+  return await fetchAdminJSON("/api/hc/send", "POST", { terminal, text }, 6000);
+}
+
+export async function daemonHcKeys(terminal, keys) {
+  return await fetchAdminJSON("/api/hc/keys", "POST", { terminal, keys }, 4000);
 }

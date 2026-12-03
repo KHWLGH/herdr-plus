@@ -8,6 +8,7 @@ import {
   spaces,
   terminals,
   theme,
+  settings,
   layout,
   layoutOptions,
   focused,
@@ -24,6 +25,28 @@ export function isWindows() {
   const p = win()?.platform;
   if (p) return p === "windows";
   return /^[A-Za-z]:[\\/]/.test(home() || "");
+}
+
+export function isWslMode() {
+  try {
+    return win()?.platform === "windows" && Boolean(settings()?.wsl);
+  } catch {
+    return false;
+  }
+}
+
+export function activeWslDistro() {
+  try {
+    const w = settings()?.wsl;
+    return typeof w === "string" && w.trim() ? w.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** True when `exec(..., { on })` runs on a local native Windows host (NOT remote SSH and NOT WSL Linux). */
+export function isWindowsExec(on = null) {
+  return !on && isWindows() && !isWslMode();
 }
 
 const pwshStateByMachine = new Map();
@@ -1006,6 +1029,7 @@ export function openViewerTabOrPane({ root, file, on = null, line = null, split 
 // =========================================================================
 
 export const DEFAULT_SIDEBAR_WIDTH = 268;
+export const SETTINGS_OVERLAY = { width: 880, height: 620 };
 export const sidebarExpanded = (width) => typeof width === "number" && width >= 160;
 export const sidebarRailWidth = () => (win()?.platform === "macos" ? 76 : 44);
 
@@ -1121,3 +1145,107 @@ export function programThemeInk(baseTheme, background) {
     done: fg,
   };
 }
+
+// =========================================================================
+// Herdr 0.1.19 Space Marks, Shortcuts & Markdown Style Registry
+// =========================================================================
+
+export const SPACE_MARK_PALETTE = [
+  ["ansi6", "青色", "Cyan"],
+  ["ansi3", "琥珀", "Yellow"],
+  ["ansi4", "蓝色", "Blue"],
+  ["ansi5", "紫色", "Magenta"],
+  ["ansi2", "绿色", "Green"],
+  ["ansi1", "玫红", "Red"],
+];
+
+export const DEFAULT_SPACE_COLOR = SPACE_MARK_PALETTE[0][0];
+
+export const SPACE_MARK_STRONG = {
+  ansi6: "#1b8a7e",
+  ansi3: "#c8653a",
+  ansi4: "#3f74d9",
+  ansi5: "#7461e0",
+  ansi2: "#2f8f55",
+  ansi1: "#c24f84",
+};
+
+export function spaceMarkFill(t, color, letters = false) {
+  const key = color ?? DEFAULT_SPACE_COLOR;
+  if (letters && SPACE_MARK_STRONG[key]) return SPACE_MARK_STRONG[key];
+  if (typeof color === "string" && /^#[0-9a-f]{6}$/i.test(color)) return color;
+  return t?.[key] ?? t?.[DEFAULT_SPACE_COLOR] ?? SPACE_MARK_STRONG.ansi6;
+}
+
+export function spaceMarkInk(fill) {
+  if (!/^#[0-9a-f]{6}$/i.test(String(fill ?? ""))) return "#ffffff";
+  if (Object.values(SPACE_MARK_STRONG).includes(fill.toLowerCase())) return "#ffffff";
+  const [r, g, b] = [1, 3, 5]
+    .map((i) => parseInt(fill.slice(i, i + 2), 16) / 255)
+    .map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+  const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return lum > 0.18 ? "#1b1b1b" : "#ffffff";
+}
+
+export function formatShortcutLabel(keysStr, mac = win()?.platform === "macos") {
+  const labels = mac
+    ? { control: "⌃", alt: "⌥", shift: "⇧", platform: "⌘", function: "Fn" }
+    : { control: "Ctrl", alt: "Alt", shift: "⇧", platform: "Super", function: "Fn" };
+  const modifier = new Map([
+    ["ctrl", "control"],
+    ["alt", "alt"],
+    ["shift", "shift"],
+    ["fn", "function"],
+    ["cmd", "platform"],
+    ["super", "platform"],
+    ["win", "platform"],
+    ["secondary", mac ? "platform" : "control"],
+  ]);
+  const keyLabels = new Map([
+    ...Object.entries(labels),
+    ["escape", "Esc"],
+    ["pageup", "Page Up"],
+    ["pagedown", "Page Down"],
+  ]);
+  const lowerAscii = (text) => text.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+
+  return String(keysStr ?? "")
+    .split(/\p{White_Space}+/u)
+    .filter(Boolean)
+    .map((stroke) => {
+      const parts = stroke.split("-");
+      const held = new Set();
+      let key;
+      for (let i = 0; i < parts.length; i++) {
+        const part = parts[i];
+        const lower = lowerAscii(part);
+        const mod = modifier.get(lower);
+        if (mod) {
+          held.add(mod);
+        } else if (i === parts.length - 1) {
+          if (/^[A-Z]$/.test(part)) held.add("shift");
+          key = lower;
+        } else if (parts[i + 1] === "" && stroke.endsWith("-")) {
+          key = "-";
+          break;
+        } else if (parts[i + 1]?.length > 1 && parts[i + 1].startsWith(">")) {
+          key = part;
+          i++;
+        } else {
+          return stroke;
+        }
+      }
+      if (key === undefined) {
+        key = ["shift", "control", "alt", "platform", "function"].find((mod) => held.has(mod));
+        if (key === undefined) return stroke;
+        held.delete(key);
+      }
+      const first = [...key][0] ?? "";
+      const label = keyLabels.get(key) ?? first.toUpperCase() + key.slice(first.length);
+      return [...Object.keys(labels).filter((mod) => held.has(mod)).map((mod) => labels[mod]), label].join(
+        mac ? "" : " ",
+      );
+    })
+    .join(", ");
+}
+

@@ -26,10 +26,13 @@ import {
   toggleSidebarSheet,
   withAlpha,
 } from "./shared/utils.js";
+import { ensureDaemonRunning, getReviewerStatus, syncReviewerConfig } from "./shared/herd-client.js";
 import {
   COLLAB_BLOCKED_NOTIFIED_KEY,
   ensureCollabSkillsUpToDate,
-  isAutoPlannerReviewEnabled,
+  getCollabRoles,
+  isReviewerEnabled,
+  normalizeCliKey,
   reviewBlockedSubagentInstant,
 } from "./shared/cli-collab.js";
 import { tr } from "./shared/i18n.js";
@@ -43,9 +46,9 @@ function isLiveSubagent(terminal) {
   return terminal.state === "live" && (
     Boolean(terminal.parent) ||
     terminal.template === "executor" ||
-    terminal.template === "explorer" ||
+    terminal.template === "reviewer" ||
     terminal.labels?.role === "executor" ||
-    terminal.labels?.role === "explorer"
+    terminal.labels?.role === "reviewer"
   );
 }
 
@@ -75,6 +78,8 @@ export default class PlusTabs extends View {
     this.blockedSince = new Map();
     this.notifyingBlocked = new Set();
     this._skipBlockedTick = false;
+    this.lastReviewerSeq = -1;
+    this.reviewCheckBusy = false;
     try { this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}"); } catch { this.panels = {}; }
     if (!this.panels || typeof this.panels !== "object" || Array.isArray(this.panels)) this.panels = {};
     this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
@@ -82,6 +87,20 @@ export default class PlusTabs extends View {
     syncActiveDisplayTheme(theme());
     cx.spawn(async () => {
       await ensureCollabSkillsUpToDate();
+      const ok = await ensureDaemonRunning();
+      if (ok) {
+        const roles = getCollabRoles();
+        await syncReviewerConfig({
+          enabled: roles.reviewerEnabled,
+          cli: normalizeCliKey(roles.reviewer),
+          model: roles.models?.reviewer || "",
+          effort: roles.efforts?.reviewer || "",
+          fast_path: roles.fastPath,
+        });
+        const st = await getReviewerStatus();
+        if (st?.ok) this.lastReviewerSeq = Number(st.latest_seq ?? 0);
+      }
+      if (this.lastReviewerSeq < 0) this.lastReviewerSeq = 0;
     });
     cx.timer.every(2000, (cx) => this.checkBlockedSubagents(cx));
     cx.spawn(async (cx) => {
@@ -144,6 +163,33 @@ export default class PlusTabs extends View {
     localStorage.setItem("panels", JSON.stringify(this.panels));
   }
 
+  emitReviewNotification(rec) {
+    const labelName = rec.name || rec.terminal || "subagent";
+    const via = rec.fast_path ? tr(" · 快路径", " · fast-path") : (rec.reviewer_cli ? ` · ${rec.reviewer_cli}` : "");
+    if (rec.decision === "approve" && rec.applied) {
+      notify({
+        title: tr(`审核者通过：「${labelName}」${via}`, `Reviewer approved "${labelName}"${via}`),
+        body: rec.reason || tr("已自动放行继续执行", "Approved and resumed execution"),
+        level: "success",
+        timeout: 2800,
+      });
+    } else if (rec.decision === "reject" && rec.applied) {
+      notify({
+        title: tr(`审核者拒绝：「${labelName}」${via}`, `Reviewer rejected "${labelName}"${via}`),
+        body: rec.reason || tr("已拒绝该操作并引导修正", "Rejected unsafe/out-of-scope action"),
+        level: "warning",
+        timeout: 3600,
+      });
+    } else if (rec.decision === "escalate") {
+      notify({
+        title: tr(`子智能体「${labelName}」需人工确认`, `Manual review needed for "${labelName}"`),
+        body: rec.reason || tr("涉及高风险或无法自动审核，请透视确认", "High-risk or unclear prompt — please inspect"),
+        level: "warning",
+        timeout: 4500,
+      });
+    }
+  }
+
   checkBlockedSubagents(cx) {
     recordTimerTick("plus-tabs.blocked", 2000);
     if (checking()) return;
@@ -154,18 +200,15 @@ export default class PlusTabs extends View {
     const allTerms = terminals();
     const liveSubagents = allTerms.filter(isLiveSubagent);
     if (this.blockedSince.size === 0 && liveSubagents.length === 0) return;
-    const allAgents = agents();
-    const statusByAddr = new Map(allAgents.map((a) => [a.address, a.status]));
-    if (
-      this.blockedSince.size === 0 &&
-      !liveSubagents.some((t) => (statusByAddr.get(t.address) ?? t.status) === "blocked")
-    ) {
-      return;
-    }
-    if (!isAutoPlannerReviewEnabled()) {
+
+    if (!isReviewerEnabled()) {
       this.blockedSince.clear();
       return;
     }
+
+    const allAgents = agents();
+    const statusByAddr = new Map(allAgents.map((a) => [a.address, a.status]));
+    const hasBlocked = liveSubagents.some((t) => (statusByAddr.get(t.address) ?? t.status) === "blocked");
     const liveSet = new Set(allTerms.filter((t) => t.state === "live").map((t) => t.address));
     const now = Date.now();
     const blockedNow = new Set();
@@ -181,50 +224,61 @@ export default class PlusTabs extends View {
         continue;
       }
       const since = this.blockedSince.get(tm.address);
-      if (now - since < 2000 || since >= oldest || this.notifyingBlocked.size >= MAX_CONCURRENT_REVIEWS) continue;
+      if (now - since < 1000 || since >= oldest || this.notifyingBlocked.size >= MAX_CONCURRENT_REVIEWS) continue;
       oldest = since;
       candidate = tm;
     }
 
-    if (candidate) {
-      const tm = candidate;
-      // Give the next slot to the prompt that has waited longest since its last attempt.
-      this.blockedSince.set(tm.address, now);
-      this.notifyingBlocked.add(tm.address);
-      const snapshot = { address: tm.address, name: tm.name, template: tm.template, parent: tm.parent ?? null };
+    // Primary path: pull new review outcomes from plus-daemon's real-time watcher;
+    // only run fallback review from frontend when daemon HTTP is unreachable.
+    if (!this.reviewCheckBusy && (hasBlocked || liveSubagents.length > 0)) {
+      this.reviewCheckBusy = true;
       cx.spawn(async () => {
         try {
-          const res = await reviewBlockedSubagentInstant(snapshot);
-          if (!res || res.skipped || res.decision === "skipped") return;
-          if (res.decision === "approve" && res.applied) {
-            notify({
-              title: tr(`规划者审核通过：「${res.labelName}」`, `Planner approved "${res.labelName}"`),
-              body: res.reason || tr("已自动放行继续执行", "Approved and resumed execution"),
-              level: "success",
-              timeout: 3200,
-            });
-          } else if (res.decision === "reject" && res.applied) {
-            notify({
-              title: tr(`规划者审核拒绝：「${res.labelName}」`, `Planner rejected "${res.labelName}"`),
-              body: res.reason || tr("已拒绝该操作并引导修正", "Rejected unsafe/out-of-scope action"),
-              level: "warning",
-              timeout: 3600,
-            });
-          } else if (res.decision === "escalate") {
-            notify({
-              title: tr(`子智能体「${res.labelName}」需人工确认`, `Manual review needed for "${res.labelName}"`),
-              body: res.reason || tr("涉及高风险或无法自动审核，请透视确认", "High-risk or unclear prompt — please inspect"),
-              level: "warning",
-              timeout: 4500,
-            });
+          const st = await getReviewerStatus();
+          if (st?.ok) {
+            if (this.lastReviewerSeq < 0) {
+              this.lastReviewerSeq = Number(st.latest_seq ?? 0);
+            } else {
+              const newer = (st.recent_reviews ?? [])
+                .filter((r) => Number(r.seq ?? 0) > this.lastReviewerSeq)
+                .sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0));
+              for (const rec of newer) {
+                this.lastReviewerSeq = Math.max(this.lastReviewerSeq, Number(rec.seq ?? 0));
+                this.emitReviewNotification(rec);
+              }
+            }
+            return;
+          }
+
+          if (candidate && !this.notifyingBlocked.has(candidate.address)) {
+            this.blockedSince.set(candidate.address, now);
+            this.notifyingBlocked.add(candidate.address);
+            const snapshot = { address: candidate.address, name: candidate.name, template: candidate.template, parent: candidate.parent ?? null };
+            try {
+              const res = await reviewBlockedSubagentInstant(snapshot);
+              if (res && !res.skipped && res.decision !== "skipped") {
+                this.emitReviewNotification({
+                  name: res.labelName,
+                  terminal: res.addr,
+                  decision: res.decision,
+                  applied: res.applied,
+                  fast_path: res.fastPath,
+                  reviewer_cli: res.reviewerCli,
+                  reason: res.reason,
+                });
+              }
+            } finally {
+              this.notifyingBlocked.delete(snapshot.address);
+            }
           }
         } finally {
-          this.notifyingBlocked.delete(snapshot.address);
+          this.reviewCheckBusy = false;
         }
       });
     }
 
-    // Clear debounce & cooldown state once a sub-agent leaves blocked state
+    // Clear stale debounce & cooldown state once a sub-agent leaves blocked state
     let prunedShared = false;
     const prevNotified = shared(COLLAB_BLOCKED_NOTIFIED_KEY);
     const nextNotified = prevNotified && typeof prevNotified === "object" ? { ...prevNotified } : null;
@@ -320,12 +374,31 @@ export default class PlusTabs extends View {
         : 0;
     const rowWidth = (this.rowWidth ?? Infinity) / zoom;
     const windows = w?.platform === "windows";
-    const captions = w?.buttons ? 3 * (windows ? 28 : 22) + 2 * 8 + 16 : 0;
-    const restoreW = sidebar?.hidden ? 30 : 0;
-    const compact = rowWidth - Math.max(11, lightsPadding) - 12 - captions - restoreW - 28 < 90;
+    const captions = w?.buttons ? 3 * (windows ? 28 : 22) + 2 * 6 + 10 : 0;
+    const restoreW = sidebar?.hidden ? 28 : 0;
+    const rowGaps = 4 * (restoreW ? 4 : 3);
+    const compact = rowWidth - Math.max(11, lightsPadding) - 10 - captions - restoreW - rowGaps - 28 < 90;
     const leftPad = Math.max(compact ? 4 : 11, lightsPadding);
     const rightPad = compact ? 4 : 10;
-    const showPanelLabels = !Number.isFinite(rowWidth) || rowWidth >= 680;
+    const captionWidth = w?.buttons && compact ? 3 * 20 + 2 * 4 : captions;
+    const tabRoom = rowWidth - leftPad - rightPad - restoreW - captionWidth - (compact ? 0 : rowGaps) - 28;
+    const panel = findLayoutNode(root, "panel");
+    const body = findLayoutNode(root, "panel-body");
+    const rawEnabled = shared("workspace.panels") ?? ["files", "changes", "sessions", "subagents"];
+    const enabled = [...new Set([...rawEnabled, "sessions", "subagents"])];
+    this.syncPanel(space, panel, body, enabled);
+
+    const changeCount = (shared("plus.changes.counts") ?? {})[space?.id] ?? 0;
+    const liveSubCount = terminals().filter(isLiveSubagent).length;
+    // Include each button's padding and gap, and reserve room for visible counters.
+    const badgeRoom = (count) => count > 0 ? 15 + String(count).length * 7 : 0;
+    const hasFiles = enabled.includes("files");
+    const fullPanelsW = (hasFiles ? 62 : 0) + 82 + 98 + 52 + badgeRoom(liveSubCount) + badgeRoom(changeCount);
+    const iconsOnlyW = (hasFiles ? 4 : 3) * 31;
+    const showPanelLabels = !Number.isFinite(rowWidth) || tabRoom >= 110 + fullPanelsW;
+    const showPanelIcons = showPanelLabels || tabRoom >= 110 + iconsOnlyW;
+    const tabWidth = tabRoom - (showPanelLabels ? fullPanelsW : showPanelIcons ? iconsOnlyW : 0);
+    const narrowTab = tabWidth < 145;
 
     // Sheet-connected active tab adopts a fullscreen program's painted background
     const onSheet = allPanes.filter((p) => p.tab === selected);
@@ -370,21 +443,24 @@ export default class PlusTabs extends View {
       const modName = !program?.icon && lead?.mod ? lead.mod : null;
       const name = label(c, lead);
       const isSoleNewTab = rawTabs.length === 1 && isEmptyModTab(c, allPanes);
-      const showClose = (c.active || this.hoveredTab === c.id) && !isPinned && !isSoleNewTab;
+      const squeeze = c.active && narrowTab;
+      const showTabIcons = !squeeze || tabWidth >= 55;
+      const showClose = !squeeze && (c.active || this.hoveredTab === c.id) && !isPinned && !isSoleNewTab;
       const programSheet = c.active && Boolean(sheetColor);
       const ink = c.active ? (sheetInk ?? t.foreground) : t.muted;
 
       const tabEl = h_flex()
         .id(`tab-${c.id}`)
         .h(TAB_HEIGHT)
-        .px(isPinned ? 9 : 12)
-        .gap(6)
+        .px(squeeze ? 4 : isPinned ? 9 : 12)
+        .gap(squeeze ? 4 : 6)
         .rounded_t(9)
         .items_center()
         .flex_none()
         .text_size(12.5)
         .cursor_pointer()
-        .when(c.active, (el) => el.bg(sheetColor ?? t.background).font_medium())
+        .when(c.active, (el) => el.bg(sheetColor ?? t.background).font_medium()
+          .when(Number.isFinite(tabWidth), (tab) => tab.max_w(Math.max(0, tabWidth - (compact ? 0 : 18))).tooltip(name)))
         .when(!programSheet, (el) => el.hover((s) => s.bg(t.hover)))
         .text_color(ink)
         .on_hover((on, cx) => {
@@ -429,10 +505,10 @@ export default class PlusTabs extends View {
             props: { tab: "tab", target: { id: c.id, space: space?.id } },
           });
         })
-        .when(isPinned, (el) =>
+        .when(showTabIcons && isPinned, (el) =>
           el.child(svg("mods/plus-tabs/assets/pin.svg").size(11).flex_none().text_color(t.accent)),
         )
-        .when(Boolean(program?.icon), (el) =>
+        .when(showTabIcons && Boolean(program?.icon), (el) =>
           el.child(
             div()
               .flex_none()
@@ -440,7 +516,7 @@ export default class PlusTabs extends View {
               .child(program.tint ? svg(program.icon).size(13.5).text_color(ink) : image(program.icon).size(13.5)),
           ),
         )
-        .when(Boolean(modName), (el) =>
+        .when(showTabIcons && Boolean(modName), (el) =>
           el.child(
             svg(
               `mods/plus-tabs/assets/${
@@ -461,13 +537,13 @@ export default class PlusTabs extends View {
           ),
         )
         .child(div().min_w(0).max_w(isPinned ? 120 : 170).truncate().child(name))
-        .when(Boolean(c.zoomed), (el) =>
+        .when(!squeeze && Boolean(c.zoomed), (el) =>
           el.child(svg("mods/plus-tabs/assets/unzoom.svg").size(12).flex_none().text_color(t.accent)),
         )
-        .when(c.status === "working", (el) =>
+        .when(!squeeze && c.status === "working", (el) =>
           el.child(svg("mods/plus-tabs/assets/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)),
         )
-        .when(c.status === "blocked" || c.status === "done", (el) =>
+        .when(!squeeze && (c.status === "blocked" || c.status === "done"), (el) =>
           el.child(div().size(6).rounded(3).bg(t[c.status])),
         )
         .when(showClose, (el) =>
@@ -508,17 +584,7 @@ export default class PlusTabs extends View {
         .when(c.active && !compact, (el) => el.child(foot("right").right(0)));
     };
 
-    const panel = findLayoutNode(root, "panel");
-    const body = findLayoutNode(root, "panel-body");
-    const rawEnabled = shared("workspace.panels") ?? ["files", "changes", "sessions", "subagents"];
-    const enabled = [...new Set([...rawEnabled, "sessions", "subagents"])];
-    this.syncPanel(space, panel, body, enabled);
-
-    const changeCount = (shared("plus.changes.counts") ?? {})[space?.id] ?? 0;
-    const allTerms = terminals();
-    const liveSubCount = allTerms.filter(isLiveSubagent).length;
-
-    const panelButton = (id, labelText, iconName, badgeCount = 0) => {
+    const panelButton = (id, labelText, iconName) => {
       const on = panel && !panel.hidden && body?.active === id;
       return h_flex()
         .id(`panel-${id}`)
@@ -543,19 +609,7 @@ export default class PlusTabs extends View {
           }
         })
         .child(svg(`mods/plus-tabs/assets/${iconName}.svg`).size(13.5))
-        .when(showPanelLabels, (el) => el.child(labelText))
-        .when(badgeCount > 0, (el) =>
-          el.child(
-            div()
-              .px(5)
-              .rounded(8)
-              .bg(withAlpha(t.accent, "28"))
-              .text_size(10)
-              .font_semibold()
-              .text_color(t.accent)
-              .child(String(badgeCount)),
-          ),
-        );
+        .when(showPanelLabels, (el) => el.child(labelText));
     };
 
     const diffActive = shown.some((tb) => tb.active && allPanes.some((p) => p.tab === tb.id && p.mod === "plus-diff"));
@@ -568,6 +622,7 @@ export default class PlusTabs extends View {
     const subPanelOn = Boolean(panel && !panel.hidden && body?.active === "subagents");
     const subOn = subPanelOn || subTabActive;
     const captionSize = compact ? 20 : windows ? 28 : 22;
+    const captionIconSize = compact ? 14 : 16;
 
     return h_flex()
       .id("plus-sheet-tab-row")
@@ -576,7 +631,7 @@ export default class PlusTabs extends View {
       .min_w(0)
       .pl(leftPad)
       .pr(rightPad)
-      .gap(4)
+      .gap(compact ? 0 : 4)
       .items_end()
       .bg(t.chrome)
       .on_size_change(({ width }, cx) => {
@@ -687,8 +742,8 @@ export default class PlusTabs extends View {
           .flex_none()
           .items_center()
           .gap(3)
-          .when(enabled.includes("files"), (el) => el.child(panelButton("files", tr("文件", "Files"), "file")))
-          .child(
+          .when(showPanelIcons && hasFiles, (el) => el.child(panelButton("files", tr("文件", "Files"), "file")))
+          .when(showPanelIcons, (el) => el.child(
             h_flex()
               .id("panel-sessions")
               .h(27)
@@ -732,8 +787,8 @@ export default class PlusTabs extends View {
               })
               .child(svg("mods/plus-tabs/assets/messages.svg").size(13.5))
               .when(showPanelLabels, (el) => el.child(tr("对话", "Sessions"))),
-          )
-          .child(
+          ))
+          .when(showPanelIcons, (el) => el.child(
             h_flex()
               .id("panel-subagents")
               .h(27)
@@ -777,7 +832,7 @@ export default class PlusTabs extends View {
               })
               .child(svg("mods/plus-tabs/assets/layers.svg").size(13.5))
               .when(showPanelLabels, (el) => el.child(tr("协同", "Sub-agents")))
-              .when(liveSubCount > 0, (el) =>
+              .when(showPanelLabels && liveSubCount > 0, (el) =>
                 el.child(
                   div()
                     .px(5)
@@ -789,8 +844,8 @@ export default class PlusTabs extends View {
                     .child(String(liveSubCount)),
                 ),
               ),
-          )
-          .child(
+          ))
+          .when(showPanelIcons, (el) => el.child(
             h_flex()
               .id("panel-git")
               .h(27)
@@ -827,7 +882,7 @@ export default class PlusTabs extends View {
               })
               .child(svg("mods/plus-tabs/assets/git-branch.svg").size(13.5))
               .when(showPanelLabels, (el) => el.child("Git"))
-              .when(changeCount > 0, (el) =>
+              .when(showPanelLabels && changeCount > 0, (el) =>
                 el.child(
                   div()
                     .px(5)
@@ -839,7 +894,7 @@ export default class PlusTabs extends View {
                     .child(String(changeCount)),
                 ),
               ),
-          )
+          ))
           .when(w?.buttons, (el) =>
             el.child(
               h_flex()
@@ -847,9 +902,9 @@ export default class PlusTabs extends View {
                 .gap(compact ? 4 : 6)
                 .flex_none()
                 .items_center()
-                .child(button("minimize", windows ? svg("mods/plus-tabs/assets/win-min.svg").size(16) : "−", () => run("window.minimize"), tr("最小化", "Minimize"), !windows, captionSize))
-                .child(button("maximize", windows ? svg(`mods/plus-tabs/assets/${w.maximized ? "win-restore" : "win-max"}.svg`).size(16) : "□", () => run("window.maximize"), w.maximized ? tr("向下还原", "Restore") : tr("最大化", "Maximize"), !windows, captionSize))
-                .child(button("close-window", windows ? svg("mods/plus-tabs/assets/win-close.svg").size(16) : svg("mods/plus-tabs/assets/close.svg").size(13), () => run("window.close"), tr("关闭窗口", "Close Window"), !windows, captionSize)),
+                .child(button("minimize", windows ? svg("mods/plus-tabs/assets/win-min.svg").size(captionIconSize) : "−", () => run("window.minimize"), tr("最小化", "Minimize"), !windows, captionSize))
+                .child(button("maximize", windows ? svg(`mods/plus-tabs/assets/${w.maximized ? "win-restore" : "win-max"}.svg`).size(captionIconSize) : "□", () => run("window.maximize"), w.maximized ? tr("向下还原", "Restore") : tr("最大化", "Maximize"), !windows, captionSize))
+                .child(button("close-window", windows ? svg("mods/plus-tabs/assets/win-close.svg").size(captionIconSize) : svg("mods/plus-tabs/assets/close.svg").size(13), () => run("window.close"), tr("关闭窗口", "Close Window"), !windows, captionSize)),
             ),
           ),
       );

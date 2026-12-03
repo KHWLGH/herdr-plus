@@ -6,7 +6,7 @@ import {
   bumpGitState,
   effectiveSpaceFolder,
   execPwsh,
-  isWindows,
+  isWindowsExec,
   joinPath,
   openDiffTab,
   openInExplorer,
@@ -149,7 +149,7 @@ async function directory(path, on) {
     return Array.isArray(result) ? result : [result];
   };
 
-  if (!on && isWindows()) {
+  if (isWindowsExec(on)) {
     const r = await exec(
       "cmd",
       ["/d", "/c", "chcp 65001>nul & dir /b /ad . 2>nul & echo //FILES//& dir /b /a-d . 2>nul & exit /b 0"],
@@ -379,7 +379,7 @@ export default class PlusFiles extends View {
         if (!this.current(context) || !this.isPanelVisible() || !isWindowVisible()) return;
         if (g?.code === 0) {
           list = g.stdout.split("\0").filter(Boolean).slice(0, 5000);
-        } else if (!on && isWindows()) {
+        } else if (isWindowsExec(on)) {
           const r = await execPwsh(
             ["-NoProfile", "-Command", WINDOWS_FILE_INDEX],
             { cwd: toNativePath(root), timeout: 10000 },
@@ -917,7 +917,7 @@ export default class PlusFiles extends View {
       const absSlash = `${rootSlash}/${it.relPath}`;
       const absKey = absSlash.toLowerCase();
       const absPath = joinPath(this.root, it.relPath);
-      const dragPath = !it.dir ? (isWindows() ? toNativePath(absPath) : absPath) : null;
+      const dragPath = !it.dir ? (isWindowsExec(this.on) ? toNativePath(absPath) : absPath) : null;
       const ignored = this.isIgnored(absKey);
       const mark = !it.dir ? (this.marks[absKey] ?? null) : null;
       const folderMark = it.dir ? (this.folderMarks[absKey] ?? null) : null;

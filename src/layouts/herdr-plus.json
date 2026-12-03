@@ -1,5 +1,6 @@
 {
   "id": "root",
+  "title": "Herdr Plus",
   "type": "row",
   "options": {
     "pane_gaps": {
@@ -114,6 +115,22 @@
         { "value": "show", "label": "Show" },
         { "value": "folded", "label": "Folded" }
       ]
+    },
+    "status_bar": {
+      "kind": "choice",
+      "label": "Status bar",
+      "description": "Show the bottom status bar or hide it for a clean Sheet edge.",
+      "default": "show",
+      "choices": [
+        { "value": "show", "label": "Show" },
+        { "value": "hide", "label": "Hide" }
+      ],
+      "set": {
+        "hide": {
+          "status": { "hidden": true },
+          "work-bottom": { "hidden": false }
+        }
+      }
     }
   },
   "titlebar": "none",
@@ -183,7 +200,7 @@
           "id": "sidebar-footer",
           "type": "block",
           "size": {
-            "px": 69
+            "px": 32
           },
           "content": {
             "mod": "plus-chrome",
@@ -350,6 +367,13 @@
           "content": {
             "mod": "plus-status"
           }
+        },
+        {
+          "id": "work-bottom",
+          "type": "row",
+          "size": { "px": 8 },
+          "hidden": true,
+          "children": []
         }
       ]
     }

@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/climodels"
 	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/hcreview"
 	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/hcspawn"
 	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/herd/identity"
@@ -127,8 +128,14 @@ func main() {
 			os.Exit(1)
 		}
 
+	case "models":
+		if err := runModelsCmd(args); err != nil {
+			writeJSONOrErr(err)
+			os.Exit(1)
+		}
+
 	case "review":
-		if err := runReviewCmd(args); err != nil {
+		if err := runReviewCmd(stateDir, args); err != nil {
 			writeJSONOrErr(err)
 			os.Exit(1)
 		}
@@ -156,8 +163,9 @@ Usage:
   plus-daemon sessions list [--cwd <dir>] [--agent <id>] [--query <q>] [--include-archived] [--limit 200]
   plus-daemon sessions read --agent <id> --id <session_id> [--path <file>]
   plus-daemon sessions delete --agent <id> --id <session_id> [--path <file>]
+  plus-daemon models [--cli <agy|claude|codex|opencode|pi>] [--refresh]
   plus-daemon spawn [--name <name>] [--cwd <dir>] [--on <machine>] [--parent <t>|--no-parent] [--label k=v] [--fg #hex] [--bg #hex] -- <argv...>
-  plus-daemon review --terminal <t> [--parent <p>] [--planner-cli <agy|claude|codex>] [--dry-run] [--force] [--timeout 45]`)
+  plus-daemon review --terminal <t> [--parent <p>] [--reviewer-cli <agy|claude|codex|opencode|pi>] [--model <id>] [--effort <minimal|low|medium|high|xhigh|max|ultra>] [--no-fast-path] [--dry-run] [--force] [--timeout 45]`)
 }
 
 func writeJSON(v any) {
@@ -793,8 +801,12 @@ func runServe(stateDir string, args []string) error {
 	}
 
 	initComponents()
+	modelCache := climodels.NewCache(5 * time.Minute)
+	reviewSvc := hcreview.NewService(stateDir)
+	go reviewSvc.StartWatcher(ctx)
 	defer func() {
 		stopSig()
+		reviewSvc.Close()
 		lifecycleMu.Lock()
 		defer lifecycleMu.Unlock()
 		stopComponents(getComponents())
@@ -913,6 +925,208 @@ func runServe(stateDir string, args []string) error {
 		_ = json.NewEncoder(w).Encode(detail)
 	}))
 
+	mux.HandleFunc("/api/models", withCORS(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		refresh := q.Get("refresh") == "1" || q.Get("refresh") == "true"
+		res := modelCache.Discover(r.Context(), q.Get("cli"), refresh)
+		_ = json.NewEncoder(w).Encode(res)
+	}))
+
+	mux.HandleFunc("/api/reviewer/status", withCORS(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(reviewSvc.Status())
+	}))
+
+	mux.HandleFunc("/api/reviewer/config", withCORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "POST required"})
+			return
+		}
+		var cfg hcreview.Config
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&cfg); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		reviewSvc.UpdateConfig(cfg)
+		_ = json.NewEncoder(w).Encode(reviewSvc.Status())
+	}))
+
+	mux.HandleFunc("/api/reviewer/reset", withCORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "POST required"})
+			return
+		}
+		reviewSvc.Reset()
+		_ = json.NewEncoder(w).Encode(reviewSvc.Status())
+	}))
+
+	mux.HandleFunc("/api/reviewer/prewarm", withCORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "POST required"})
+			return
+		}
+		var req struct {
+			Cwd string `json:"cwd"`
+		}
+		_ = json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req)
+		go reviewSvc.Prewarm(req.Cwd)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	}))
+
+	mux.HandleFunc("/api/spawn", withCORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "POST required"})
+			return
+		}
+		var opts hcspawn.Options
+		if err := json.NewDecoder(io.LimitReader(r.Body, 256*1024)).Decode(&opts); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		if opts.Labels == nil {
+			opts.Labels = map[string]string{}
+		}
+		disp := hcspawn.ResolveDisplay(stateDir, "", opts.FG, opts.BG, opts.Cursor)
+		params := hcspawn.BuildRunParams(opts, disp)
+		res, err := reviewSvc.HCRun(r.Context(), params)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		out := map[string]any{
+			"ok":       true,
+			"terminal": res,
+		}
+		if addr, ok := res["address"].(string); ok && addr != "" {
+			out["address"] = addr
+		}
+		if name, ok := res["name"].(string); ok && name != "" {
+			out["name"] = name
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+
+	mux.HandleFunc("/api/hc/read", withCORS(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		term := strings.TrimSpace(q.Get("terminal"))
+		if term == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "missing terminal"})
+			return
+		}
+		lines, _ := strconv.Atoi(q.Get("lines"))
+		if lines <= 0 {
+			lines = 80
+		}
+		text, err := reviewSvc.HCRead(r.Context(), term, lines)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "text": text})
+	}))
+
+	mux.HandleFunc("/api/hc/list", withCORS(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		all := q.Get("all") == "1" || q.Get("all") == "true"
+		terms, err := reviewSvc.HCList(r.Context(), all)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "terminals": terms})
+	}))
+
+	mux.HandleFunc("/api/hc/send", withCORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "POST required"})
+			return
+		}
+		var req struct {
+			Terminal string `json:"terminal"`
+			Text     string `json:"text"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		if strings.TrimSpace(req.Terminal) == "" || strings.TrimSpace(req.Text) == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "missing terminal or text"})
+			return
+		}
+		started, status, err := reviewSvc.HCSend(r.Context(), req.Terminal, req.Text)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		out := map[string]any{"ok": true, "status": status}
+		if started != nil {
+			out["started"] = *started
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+
+	mux.HandleFunc("/api/hc/keys", withCORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "POST required"})
+			return
+		}
+		var req struct {
+			Terminal string   `json:"terminal"`
+			Keys     []string `json:"keys"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		if strings.TrimSpace(req.Terminal) == "" || len(req.Keys) == 0 {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "missing terminal or keys"})
+			return
+		}
+		if err := reviewSvc.HCKeys(r.Context(), req.Terminal, req.Keys); err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	}))
+
+	mux.HandleFunc("/api/review", withCORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "POST required"})
+			return
+		}
+		var opts hcreview.Options
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&opts); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		if strings.TrimSpace(opts.Terminal) == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "missing terminal"})
+			return
+		}
+		res := reviewSvc.Review(r.Context(), opts)
+		_ = json.NewEncoder(w).Encode(res)
+	}))
+
 	mux.HandleFunc("/api/shutdown", withCORS(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		shutdownOnce.Do(func() { close(shutdownCh) })
@@ -921,7 +1135,7 @@ func runServe(stateDir string, args []string) error {
 	adminSrv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
-		WriteTimeout:      15 * time.Second,
+		WriteTimeout:      65 * time.Second,
 		IdleTimeout:       30 * time.Second,
 	}
 	go func() {
@@ -990,12 +1204,27 @@ func runSpawnCmd(stateDir string, args []string) error {
 	return nil
 }
 
-func runReviewCmd(args []string) error {
+func runModelsCmd(args []string) error {
+	fs := flag.NewFlagSet("models", flag.ContinueOnError)
+	cli := fs.String("cli", "", "Filter by CLI key")
+	refresh := fs.Bool("refresh", false, "Bypass cache")
+	_ = fs.Bool("json", true, "JSON output")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cache := climodels.NewCache(0)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	writeJSON(cache.Discover(ctx, *cli, *refresh))
+	return nil
+}
+
+func runReviewCmd(stateDir string, args []string) error {
 	opts, err := hcreview.ParseArgs(args)
 	if err != nil {
 		return err
 	}
-	res := hcreview.Run(context.Background(), opts)
+	res := hcreview.Run(context.Background(), stateDir, opts)
 	writeJSON(res)
 	return nil
 }

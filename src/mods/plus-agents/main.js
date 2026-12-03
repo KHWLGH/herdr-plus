@@ -1,6 +1,6 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, checking } from "herdr";
+import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, layout, checking } from "herdr";
 import { findLayoutNode, openSubagentPeek, safeLayoutOptions, toggleSidebarSheet, withAlpha } from "./shared/utils.js";
 import { tr } from "./shared/i18n.js";
 import { isWindowVisible } from "./shared/perf-guard.js";
@@ -60,23 +60,34 @@ function icon(p, size, color) {
   return p.tint ? svg(p.icon).size(size).flex_none().text_color(color) : image(p.icon).w(size).h(size).flex_none();
 }
 
+function helperChoices() {
+  try {
+    const choices = JSON.parse(localStorage.getItem("helpers.folded") ?? "{}");
+    return choices && typeof choices === "object" && !Array.isArray(choices) ? choices : {};
+  } catch { return {}; }
+}
+
+function saveHelperChoices(choices) {
+  if (!checking()) localStorage.setItem("helpers.folded", JSON.stringify(choices));
+}
+
 export default class PlusAgents extends View {
   init(_props, cx) {
     this.folded = new Set();
-    this.helperFoldOverrides = new Map();
     this.changed = {};
     this.pendingPins = [];
     this.migratingPins = new Set();
     this.lastAgentOrderKey = null;
     if (props()?.sortMenu) return;
+    this.idleOpen = localStorage.getItem("idle.open") === "true";
     try { this.changed = JSON.parse(localStorage.getItem("changed") ?? "{}"); } catch { this.changed = {}; }
     if (!this.changed || typeof this.changed !== "object" || Array.isArray(this.changed)) this.changed = {};
     try { this.pendingPins = JSON.parse(localStorage.getItem("pins") ?? "[]"); } catch { this.pendingPins = []; }
     if (!Array.isArray(this.pendingPins)) this.pendingPins = [];
-    if (!this.pendingPins.length) localStorage.removeItem("pins");
     if (checking()) return;
+    if (!this.pendingPins.length) localStorage.removeItem("pins");
     cx.timer.every(30000, (cx) => {
-      if (isWindowVisible()) cx.notify();
+      if (isWindowVisible() && agents().length) cx.notify();
     });
   }
 
@@ -88,12 +99,22 @@ export default class PlusAgents extends View {
       this.changed[a.address] = { s, at: now };
       dirty = true;
     }
-    if (!dirty) return;
+    const choices = helperChoices();
+    if (checking()) return choices;
     const listed = new Set(list.map((a) => a.address));
     for (const [k, c] of Object.entries(this.changed)) {
-      if (!listed.has(k) && now - c.at > 30 * 86400000) delete this.changed[k];
+      if (!listed.has(k) && now - c.at > 30 * 86400000) {
+        delete this.changed[k];
+        dirty = true;
+      }
     }
-    localStorage.setItem("changed", JSON.stringify(this.changed));
+    if (dirty) localStorage.setItem("changed", JSON.stringify(this.changed));
+    const stale = Object.keys(choices).filter((address) => !listed.has(address) && !Object.hasOwn(this.changed, address));
+    if (stale.length) {
+      for (const address of stale) delete choices[address];
+      saveHelperChoices(choices);
+    }
+    return choices;
   }
 
   migratePins(all) {
@@ -114,7 +135,7 @@ export default class PlusAgents extends View {
     else localStorage.removeItem("pins");
   }
 
-  since(a) { return this.changed[a.address]?.at ?? 0; }
+  since(a) { return a.since ?? this.changed[a.address]?.at ?? 0; }
   rank(a) { return RANK[a.status] ?? 0; }
 
   sortMenu(t) {
@@ -233,13 +254,14 @@ export default class PlusAgents extends View {
     if (props()?.sortMenu) return this.sortMenu(t);
     const collapsed = narrow();
     const sort = sortOf();
-    let list = agents();
-    this.listed = new Map(list.map((a) => [a.address, a.status]));
+    const allAgentsRaw = agents();
+    let list = allAgentsRaw;
+    this.listed = new Map(allAgentsRaw.map((a) => [a.address, a.status]));
     const all = terminals();
-    this.migratePins(all);
+    if (!checking()) this.migratePins(all);
     const shown = focused()?.agent;
     const now = Date.now();
-    this.track(list, now);
+    const choices = this.track(allAgentsRaw, now);
     const childrenByParent = new Map();
     const liveByAddr = new Map();
     for (const terminal of all) {
@@ -281,6 +303,7 @@ export default class PlusAgents extends View {
     const tabCounts = new Map();
     for (const a of list) tabCounts.set(a.tab, (tabCounts.get(a.tab) ?? 0) + 1);
     const byPriority = sort.id === "priority";
+    const needs = byPriority ? 0 : allAgentsRaw.filter((a) => a.status === "blocked").length;
     const descendantRank = new Map();
     for (const terminal of liveByAddr.values()) {
       const status = kidStatus(terminal, this.listed);
@@ -319,38 +342,40 @@ export default class PlusAgents extends View {
       if (detail.get(a.address) == null && seen[`${a.space_name}\u0000`] > 1) detail.set(a.address, label(a));
     }
 
-    const isHelperFolded = (addr) => {
-      if (this.helperFoldOverrides.has(addr)) return this.helperFoldOverrides.get(addr);
-      return safeLayoutOptions().helpers === "folded";
+    const helpersFoldedByDefault = safeLayoutOptions().helpers === "folded";
+    const toggleHelpers = (address) => (_e, cx) => {
+      cx.stop_propagation();
+      const current = helperChoices();
+      saveHelperChoices({ ...current, [address]: !(current[address] ?? helpersFoldedByDefault) });
+      cx.notify();
     };
 
-    const fold = (a, subs) => {
-      const sts = subs.map((s) => kidStatus(s.t, this.listed));
-      const top = sts.reduce((m, s) => ((RANK[s] ?? 0) > (RANK[m] ?? 0) ? s : m), null);
-      const open = !isHelperFolded(a.address);
+    const fold = (a, subs, isFolded, forced) => {
+      const top = subs.reduce((m, { t: kid }) => {
+        const status = kidStatus(kid, this.listed);
+        return (RANK[status] ?? 0) > (RANK[m] ?? 0) ? status : m;
+      }, null);
       return div()
         .id(`fold-${a.address}`)
         .h(18)
         .px(3)
         .gap(3)
         .flex()
+        .flex_none()
         .items_center()
         .rounded(4)
         .text_size(11)
-        .text_color(open ? t.dim : (t[top] ?? t.dim))
-        .cursor_pointer()
-        .hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .on_click((_e, cx) => {
-          cx.stop_propagation();
-          this.helperFoldOverrides.set(a.address, open);
-          cx.notify();
-        })
-        .child(svg(`mods/plus-agents/assets/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none())
-        .when(!open, (el) => el.child(String(subs.length)));
+        .text_color(isFolded ? (t[top] ?? t.dim) : t.dim)
+        .when(!forced, (el) => el.cursor_pointer()
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .tooltip(isFolded ? tr("显示子智能体", "Show helpers") : tr("隐藏子智能体", "Hide helpers"))
+          .on_click(toggleHelpers(a.address)))
+        .child(svg(`mods/plus-agents/assets/chevron-${isFolded ? "right" : "down"}.svg`).size(11).flex_none())
+        .when(isFolded, (el) => el.child(String(subs.length)));
     };
 
-    const row = (a, i, subs = []) => {
-      const pic = icon(a.program, 16, t.foreground);
+    const row = (a, i, subs, isFolded, forced) => {
+      const pic = icon(a.program, collapsed ? 15 : 16, t.foreground);
       const more = detail.get(a.address);
       const machine = a.address.includes("/") ? a.address.split("/")[0] : null;
       if (collapsed) {
@@ -365,6 +390,7 @@ export default class PlusAgents extends View {
           .gap(4)
           .when(a.focused, (el) => el.bg(t.selected))
           .hover((s) => s.bg(t.hover))
+          .tooltip(`${a.space_name} · ${a.tab_name}`)
           .on_click(() => run("pane.focus", { pane: a.pane }))
         .on_mouse_down("right", (_e, cx) => {
           cx.stop_propagation();
@@ -386,7 +412,8 @@ export default class PlusAgents extends View {
             },
           });
         })
-          .child(div().flex_1().min_w(0).whitespace_nowrap().text_right().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1)))
+          .child(h_flex().flex_1().min_w(0).justify_end()
+            .child(pic ?? div().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1))))
           .child(h_flex().w(14).flex_none().items_center().justify_center().child(this.status(t, a, true)));
       }
       const when = this.since(a);
@@ -451,13 +478,8 @@ export default class PlusAgents extends View {
           el.child(
             div()
               .id(`agent-fold-${a.address}`)
-              .when(subs.length > 0, (el) =>
-                el.on_click((_e, cx) => {
-                  cx.stop_propagation();
-                  this.folded.has(a.address) ? this.folded.delete(a.address) : this.folded.add(a.address);
-                  cx.notify();
-                }),
-              )
+              .flex_none()
+              .when(subs.length > 0 && !forced, (el) => el.on_click(toggleHelpers(a.address)))
               .child(pic),
           ),
         )
@@ -471,7 +493,7 @@ export default class PlusAgents extends View {
             .when(full && Boolean(more), (el) => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${more}`))),
         )
         .when(Boolean(machine), (el) => el.child(div().text_size(10).text_color(t.dim).child(machine)))
-        .when(subs.length > 0, (el) => el.child(fold(a, subs)))
+        .when(subs.length > 0, (el) => el.child(fold(a, subs, isFolded, forced)))
         .when(this.hovered === a.address, (el) => el.child(pin))
         .when(this.hovered !== a.address && Boolean(when), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))
         .child(this.status(t, a, byPriority && !isPinned));
@@ -479,8 +501,10 @@ export default class PlusAgents extends View {
 
     const withKids = (a, i) => {
       const subs = treeByAddr.get(a.address) ?? [];
-      const r = row(a, i, subs);
-      if (isHelperFolded(a.address)) return [r];
+      const forced = subs.some((s) => kidStatus(s.t, this.listed) === "blocked");
+      const isFolded = (choices[a.address] ?? helpersFoldedByDefault) && !forced;
+      const r = row(a, i, subs, isFolded, forced);
+      if (isFolded) return [r];
       return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority))];
     };
 
@@ -492,10 +516,11 @@ export default class PlusAgents extends View {
       else groups.push({ id, label: byPriority ? (SECTION[r] ? tr(SECTION[r].zh, SECTION[r].en) : "") : a.space_name || "", status: byPriority ? SECTION_STATUS[r] : null, members: [a] });
     }
 
-    const header = (g) => {
-      const open = !this.folded.has(g.id);
+    const groupsWithRows = (g) => {
+      const idle = g.id === "sec-1";
+      const open = idle ? this.idleOpen : !this.folded.has(g.id);
       const top = g.members.reduce((m, a) => ((RANK[a.status] ?? 0) > (RANK[m] ?? 0) ? a.status : m), null);
-      return h_flex()
+      const header = h_flex()
         .id(g.id)
         .px(8)
         .pt(8)
@@ -508,21 +533,25 @@ export default class PlusAgents extends View {
         .cursor_pointer()
         .hover((s) => s.text_color(t.foreground))
         .on_click((_e, cx) => {
-          open ? this.folded.add(g.id) : this.folded.delete(g.id);
+          if (idle) {
+            this.idleOpen = !open;
+            if (!checking()) localStorage.setItem("idle.open", String(this.idleOpen));
+          } else if (open) this.folded.add(g.id);
+          else this.folded.delete(g.id);
           cx.notify();
         })
         .child(div().truncate().text_color(t[g.status] ?? t.dim).child(g.label))
         .when(byPriority || !open, (el) => el.child(div().text_color(t.dim).child(String(g.members.length))))
         .child(div().flex_1())
-        .when(!open, (el) =>
-          el
-            .when(!byPriority && top && top !== "idle", (el) => el.child(this.status(t, { status: top }, true)))
-            .child(svg("mods/plus-agents/assets/chevron-right.svg").size(11).flex_none().text_color(t.dim)),
+        .when(!open && !byPriority && top && top !== "idle", (el) => el.child(this.status(t, { status: top }, true)))
+        .when(idle || !open, (el) =>
+          el.child(svg(`mods/plus-agents/assets/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none().text_color(t.dim)),
         );
+      return [header, ...(open ? g.members.flatMap(withKids) : [])];
     };
     const rows = collapsed
       ? list.flatMap(withKids)
-      : groups.flatMap((g) => [header(g), ...(this.folded.has(g.id) ? [] : g.members.flatMap(withKids))]);
+      : groups.flatMap(groupsWithRows);
 
     return v_flex()
       .size_full()
@@ -537,7 +566,10 @@ export default class PlusAgents extends View {
             .flex_none()
             .items_center()
             .justify_between()
-            .child(div().text_size(11.5).font_medium().text_color(t.dim).child(tr("智能体", "Agents")))
+            .child(h_flex().gap(6).items_center().text_size(11.5).font_medium().text_color(t.dim)
+              .child(tr("智能体", "Agents"))
+              .when(allAgentsRaw.length > 0, (title) => title.child(div().opacity(0.8).child(String(allAgentsRaw.length))))
+              .when(needs > 0, (title) => title.child(div().text_color(t.blocked).child(`${needs} ${tr("待确认", needs === 1 ? "needs you" : "need you")}`))))
             .child(
               div()
                 .id("ag-sort")

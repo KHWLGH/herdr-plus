@@ -2,11 +2,14 @@ package hcspawn
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,27 +32,27 @@ type DisplayInfo struct {
 
 // Options configures a `plus-daemon spawn` invocation backed by `hc connect`.
 type Options struct {
-	Name          string
-	Cwd           string
-	On            string
-	Parent        string
-	NoParent      bool
-	NoNotify      bool
-	ForceNotify   bool
-	OutliveParent bool
-	Rm            bool
-	Keep          bool
-	Wait          bool
-	Timeout       float64
-	Cols          int
-	Rows          int
-	FG            string
-	BG            string
-	Cursor        string
-	Labels        map[string]string
-	Argv          []string
-	Line          string
-	Caller        string
+	Name          string            `json:"name,omitempty"`
+	Cwd           string            `json:"cwd,omitempty"`
+	On            string            `json:"on,omitempty"`
+	Parent        string            `json:"parent,omitempty"`
+	NoParent      bool              `json:"no_parent,omitempty"`
+	NoNotify      bool              `json:"no_notify,omitempty"`
+	ForceNotify   bool              `json:"force_notify,omitempty"`
+	OutliveParent bool              `json:"outlive_parent,omitempty"`
+	Rm            bool              `json:"rm,omitempty"`
+	Keep          bool              `json:"keep,omitempty"`
+	Wait          bool              `json:"wait,omitempty"`
+	Timeout       float64           `json:"timeout,omitempty"`
+	Cols          int               `json:"cols,omitempty"`
+	Rows          int               `json:"rows,omitempty"`
+	FG            string            `json:"fg,omitempty"`
+	BG            string            `json:"bg,omitempty"`
+	Cursor        string            `json:"cursor,omitempty"`
+	Labels        map[string]string `json:"labels,omitempty"`
+	Argv          []string          `json:"argv,omitempty"`
+	Line          string            `json:"line,omitempty"`
+	Caller        string            `json:"caller,omitempty"`
 }
 
 // DisplayFilePath returns the shared display.json path inside the daemon state directory.
@@ -421,9 +424,10 @@ func BuildRunParams(opts Options, disp DisplayInfo) map[string]any {
 	if opts.Caller != "" {
 		params["caller"] = opts.Caller
 	}
-	autoReview := strings.EqualFold(strings.TrimSpace(opts.Labels["auto_review"]), "planner")
+	autoReview := strings.EqualFold(strings.TrimSpace(opts.Labels["auto_review"]), "reviewer") ||
+		strings.EqualFold(strings.TrimSpace(opts.Labels["auto_review"]), "planner")
 	role := strings.ToLower(strings.TrimSpace(opts.Labels["role"]))
-	managedSubagent := autoReview || role == "executor" || role == "explorer"
+	managedSubagent := autoReview || role == "executor" || role == "reviewer" || role == "explorer"
 	if opts.NoNotify || (managedSubagent && !opts.ForceNotify) {
 		params["no_notify"] = true
 	}
@@ -491,6 +495,52 @@ type rpcResponse struct {
 	} `json:"error"`
 }
 
+// TryForwardToDaemon forwards background spawns over localhost HTTP to the running
+// `plus-daemon` service so it reuses its persistent `hc connect` pipe (~15ms vs ~300ms cold connect).
+func TryForwardToDaemon(ctx context.Context, opts Options) (map[string]any, bool) {
+	if opts.Wait {
+		return nil, false
+	}
+	addr := strings.TrimSpace(os.Getenv("HERDR_PLUS_ADMIN_ADDR"))
+	if addr == "" {
+		addr = "127.0.0.1:17502"
+	}
+	body, err := json.Marshal(opts)
+	if err != nil {
+		return nil, false
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://"+addr+"/api/spawn", bytes.NewReader(body))
+	if err != nil {
+		return nil, false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext:       (&net.Dialer{Timeout: 250 * time.Millisecond}).DialContext,
+			DisableKeepAlives: true,
+		},
+		Timeout: 10 * time.Second,
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return nil, false
+	}
+	var payload struct {
+		OK       bool           `json:"ok"`
+		Terminal map[string]any `json:"terminal"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&payload) != nil || !payload.OK || payload.Terminal == nil {
+		return nil, false
+	}
+	return payload.Terminal, true
+}
+
 // Run spawns a terminal through `hc connect` JSON-RPC with display colors applied from startup.
 func Run(ctx context.Context, stateDir string, opts Options) (map[string]any, error) {
 	if opts.Caller == "" {
@@ -503,6 +553,10 @@ func Run(ctx context.Context, stateDir string, opts Options) (map[string]any, er
 		if wd, err := os.Getwd(); err == nil && wd != "" {
 			opts.Cwd = wd
 		}
+	}
+
+	if res, ok := TryForwardToDaemon(ctx, opts); ok {
+		return res, nil
 	}
 
 	disp := ResolveDisplay(stateDir, "", opts.FG, opts.BG, opts.Cursor)

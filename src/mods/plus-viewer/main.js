@@ -1,5 +1,5 @@
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, Editor, EditorState, Input, InputState, TextView, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, Editor, EditorState, Input, InputState, ScrollHandle } from "gpui-base";
 import {
   props,
   theme,
@@ -34,12 +34,11 @@ import {
   collectAllImageSources,
   findMatchRanges,
   isDarkColorHex,
-  needsRichInlineRenderer,
+  measureDisplayWidth,
   parseInlineTokens,
   parseLatexDisplay,
   parseMarkdownBlocks,
   parseMermaidDiagram,
-  preprocessMarkdownInline,
   resolveRelativeLink,
   searchMarkdownBlocks,
   stageImageToAppCache,
@@ -75,7 +74,42 @@ const ALERT_STYLES = {
   CAUTION: { zh: "注意", en: "Caution", icon: "alert-octagon", dark: "#f85149", light: "#cf222e" },
 };
 
-const HEADING_SIZES = { 1: 26, 2: 20, 3: 16.5, 4: 14.5, 5: 13.2, 6: 12.6 };
+function primerMarkdown(t) {
+  const dark = isDarkColorHex(t.background);
+  const pick = (light, night) => dark ? night : light;
+  const border = pick("#d1d9e0", "#3d444d");
+  const muted = pick("#59636e", "#9198a1");
+  const foreground = t.foreground ?? pick("#1f2328", "#f0f6fc");
+  const panel = pick("#f6f8fa", "#161b22");
+  return {
+    dark, background: t.background, foreground, muted, border,
+    measure: 920, bodySize: 14.5, lineHeight: 21, lineGap: 4, blockGap: 10,
+    linkColor: pick("#0969da", "#4493f8"), headingSizes: [28, 21, 17, 15, 13.5, 13],
+    inlineCodeBg: pick("#afb8c133", "#6e768166"), panel,
+    syntax: {
+      keyword: pick("#cf222e", "#ff7b72"), key: pick("#8250df", "#d2a8ff"),
+      string: pick("#0a3069", "#a5d6ff"), comment: pick("#59636e", "#8b949e"),
+      number: pick("#0550ae", "#79c0ff"), plain: foreground,
+    },
+  };
+}
+
+function markdownTextFormat(baseSize, layers) {
+  const format = { fontSize: baseSize };
+  for (const layer of layers) {
+    if (!layer) continue;
+    Object.assign(format, layer);
+    if (layer.size) {
+      const { value, unit } = layer.size;
+      let size = value;
+      if (unit === "%") size = format.fontSize * value / 100;
+      if (unit === "em") size = format.fontSize * value;
+      if (unit === "offset") size = format.fontSize + value;
+      format.fontSize = Math.min(34, Math.max(10, size));
+    }
+  }
+  return format;
+}
 
 function gitBadgeText(key) {
   switch (key) {
@@ -101,39 +135,73 @@ function lineRangeFromOffsets(text, start, end) {
   return sLine === eLine ? `L${sLine}` : `L${sLine}-L${eLine}`;
 }
 
+const PLAIN_INLINE_TYPES = new Set([
+  "text",
+  "bold",
+  "italic",
+  "bold_italic",
+  "strike",
+  "underline",
+  "mark",
+  "link",
+]);
+
+function partDisplayCols(s) {
+  let cols = 0;
+  for (let i = 0; i < s.length; i++) {
+    cols += s.charCodeAt(i) >= 0x2e80 ? 2 : 1;
+  }
+  return cols;
+}
+
 function splitWrapChunks(text) {
-  // Split prose runs into natural wrap-friendly segments so inline badges/kbd wrap cleanly at edges
-  const out = [];
-  const re = /([^\s]+(?:\s+|$)|\s+)/g;
-  let m;
-  while ((m = re.exec(text)) !== null) {
-    const part = m[0];
-    // For long CJK runs without spaces, slice into small chunks so flex_wrap flows smoothly
-    if (part.length > 14 && /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(part)) {
-      for (let i = 0; i < part.length; i += 8) out.push(part.slice(i, i + 8));
+  if (!text) return [];
+  const rawParts =
+    text.match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Bopomofo}]{1,6}|[\s]+|[^\s\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Bopomofo}]+/gu) ??
+    [];
+  const pieces = [];
+  for (let part of rawParts) {
+    const trailing = /^[\s，。、；：！？）》】」』”’…,.!?;:)\]}]+/u.exec(part)?.[0];
+    if (trailing && pieces.length) {
+      pieces[pieces.length - 1] += trailing;
+      part = part.slice(trailing.length);
+    }
+    if (part) pieces.push(part);
+  }
+  const chunks = [];
+  let cur = "";
+  let curCols = 0;
+  for (const piece of pieces) {
+    const pCols = partDisplayCols(piece);
+    if (cur && curCols + pCols <= 12) {
+      cur += piece;
+      curCols += pCols;
     } else {
-      out.push(part);
+      if (cur) chunks.push(cur);
+      cur = piece;
+      curCols = pCols;
     }
   }
-  return out;
+  if (cur) chunks.push(cur);
+  return chunks;
 }
 
-function alignJustify(align) {
-  if (align === "center") return "center";
-  if (align === "right") return "end";
-  return "start";
+function alignRow(row, align) {
+  if (align === "center") return row.justify_center();
+  if (align === "right") return row.justify_end();
+  return row;
 }
 
-function applyAlignBox(el, align) {
-  if (align === "center") return el.items_center().justify_center();
-  if (align === "right") return el.items_end().justify_end();
-  return el;
-}
-
-function applyTextAlign(el, align) {
-  if (align === "center") return el.text_center();
-  if (align === "right") return el.text_right();
-  return el;
+function markdownImageSize(img, st, maxImgW, availableW, maxHeight) {
+  const isBadge = !img.widthPct && st.height <= 44 && st.width <= 340;
+  const targetW = img.widthPct
+    ? Math.round(maxImgW * Math.min(100, Math.max(5, img.widthPct)) / 100)
+    : img.widthHint ?? (isBadge ? maxImgW : availableW);
+  const heightCap = img.heightHint ? Math.min(900, img.heightHint)
+    : img.widthPct >= 60 ? Math.max(620, Math.round(maxImgW * 1.15)) : maxHeight;
+  const targetH = img.heightPct ? heightCap * img.heightPct / 100 : heightCap;
+  const scale = Math.min(img.widthPct ? Infinity : 1, Math.min(maxImgW, targetW) / st.width, targetH / st.height);
+  return { w: Math.max(1, Math.round(st.width * scale)), h: Math.max(1, Math.round(st.height * scale)), isBadge };
 }
 
 export default class PlusViewer extends View {
@@ -154,7 +222,9 @@ export default class PlusViewer extends View {
     this.docWidth = 760;
     this.docRev = 0;
     this.editGen = 0;
+    this.notifyScheduled = false;
     this.parsedMd = { blocks: [], headings: [], refMap: {}, footnoteOrder: {}, anchorToBlock: {} };
+    this.resetMdCache();
     this.stagedImages = {}; // src -> { status, relPath, width, height, error }
     this.standaloneImg = null;
     this.imgZoom = "fit"; // "fit" | 0.5 | 1 | 1.5 | 2
@@ -199,11 +269,41 @@ export default class PlusViewer extends View {
 
     const initialReq = shared("plus.viewer.request");
     if (p.root && p.file) {
-      this.loadTarget(p.root, p.file, p.on ?? null, p.line ?? null, cx);
+      this.loadTarget(p.root, p.file, p.on ?? null, p.line ?? null, cx, p.anchor ?? null);
     } else if (initialReq?.root && initialReq?.file) {
       this.lastReqAt = initialReq.at ?? 0;
-      this.loadTarget(initialReq.root, initialReq.file, initialReq.on ?? null, initialReq.line ?? null, cx);
+      this.loadTarget(initialReq.root, initialReq.file, initialReq.on ?? null, initialReq.line ?? null, cx, initialReq.anchor ?? null);
     }
+  }
+
+  resetMdCache() {
+    this.mdCache = {
+      inline: new Map(),
+      chunks: new Map(),
+      tableWeights: new WeakMap(),
+      codeLines: new Map(),
+    };
+  }
+
+  scheduleNotify(cx) {
+    if (this.notifyScheduled) return;
+    this.notifyScheduled = true;
+    cx.timer.after(40, (cx) => {
+      this.notifyScheduled = false;
+      cx.notify();
+    });
+  }
+
+  cachedChunks(text) {
+    const cache = this.mdCache?.chunks;
+    if (!cache) return splitWrapChunks(text);
+    let res = cache.get(text);
+    if (!res) {
+      if (cache.size >= 2000) cache.clear();
+      res = splitWrapChunks(text);
+      cache.set(text, res);
+    }
+    return res;
   }
 
   myPane() {
@@ -405,6 +505,7 @@ export default class PlusViewer extends View {
             cx.timer.after(220, (cx) => {
               if (this.editGen === gen) {
                 this.parsedMd = parseMarkdownBlocks(this.text);
+                this.resetMdCache();
                 if (this.findOpen && this.findQuery) this.recomputeFindHits(false);
                 this.stageDocImages(cx);
                 cx.notify();
@@ -416,6 +517,7 @@ export default class PlusViewer extends View {
 
         if (isMd) {
           this.parsedMd = parseMarkdownBlocks(content);
+          this.resetMdCache();
           if (this.findOpen && this.findQuery) this.recomputeFindHits(false);
           this.stageDocImages(cx);
           if (this.pendingAnchor) {
@@ -452,7 +554,7 @@ export default class PlusViewer extends View {
         if (this.absPath() !== targetAbs) return;
         this.stagedImages[src] = { status: "error", error: String(e.message ?? e) };
       }
-      cx.notify();
+      this.scheduleNotify(cx);
     });
   }
 
@@ -711,12 +813,101 @@ export default class PlusViewer extends View {
   // inline math, footnote refs, links, inline badges/images, alignment)
   // =========================================================================
 
-  renderInlineRich(rawText, keyPrefix, t, { align = null, fontSize = 13.5, baseColor = null, boldBase = false, maxImgW = 360 } = {}) {
-    const isDark = isDarkColorHex(t.background);
+  renderInlineRich(rawText, keyPrefix, t, {
+    align = null, fontSize = this.mdStyle.bodySize, baseColor = this.mdStyle.foreground,
+    boldBase = false, italicBase = false, maxImgW = 360, softBreaks = false, styles = [],
+  } = {}) {
+    const style = this.mdStyle;
+    const isDark = style.dark;
     const font = settings();
     const mono = font?.font || font?.font_family || "JetBrains Mono";
-    const fg = baseColor ?? t.foreground;
-    const tokens = parseInlineTokens(rawText, this.parsedMd.refMap, this.parsedMd.footnoteOrder);
+    const inlineKey = `${softBreaks ? "1" : "0"}\0${rawText}`;
+    const inlineCache = this.mdCache?.inline;
+    let tokens = inlineCache?.get(inlineKey);
+    if (!tokens) {
+      tokens = parseInlineTokens(rawText, this.parsedMd.refMap, this.parsedMd.footnoteOrder, { softBreaks });
+      if (inlineCache) {
+        if (inlineCache.size >= 2000) inlineCache.clear();
+        inlineCache.set(inlineKey, tokens);
+      }
+    }
+    const query = this.findOpen ? this.findQuery.trim() : "";
+    const highlight = withAlpha(t.blocked || t.accent, "44");
+    const lineHeight = (size) => `${Math.max(style.lineHeight, Math.ceil(size * 1.25))}px`;
+    const blockFormat = markdownTextFormat(fontSize, styles);
+    const linked = (el, tok) => {
+      if (tok.title || tok.href) el = el.tooltip(tok.title ?? tok.href);
+      if (tok.href) {
+        el = el.cursor_pointer().hover((s) => s.underline())
+          .on_click((_e, cx) => {
+            this.handleMdLink(tok.href, cx);
+            cx.stop_propagation();
+          });
+      }
+      return el;
+    };
+    const tokenFormat = (tok) => {
+      const format = markdownTextFormat(fontSize, [
+        { bold: boldBase, italic: italicBase }, ...styles,
+        tok.bold || tok.italic || tok.strike ? {
+          ...(tok.bold ? { bold: true } : {}),
+          ...(tok.italic ? { italic: true } : {}),
+          ...(tok.strike ? { strike: true } : {}),
+        } : null,
+        ...(tok.styles ?? []),
+      ]);
+      if (format.script) format.fontSize = Math.max(10, format.fontSize - 3);
+      return format;
+    };
+    const applyTypography = (el, tok, format, rowDefaults = null) => {
+      const resolvedColor = format.color ?? (tok.href ? style.linkColor : baseColor);
+      if (!rowDefaults || resolvedColor !== rowDefaults.color) el = el.text_color(resolvedColor);
+      if (!rowDefaults || format.fontSize !== rowDefaults.fontSize) {
+        el = el.text_size(format.fontSize).line_height(lineHeight(format.fontSize));
+      }
+      if (format.bold) el = el.font_semibold();
+      if (format.italic) el = el.italic();
+      if (format.mono) el = el.font_family(mono);
+      if (format.strike) el = el.line_through();
+      if (format.underline || format.abbreviation) el = el.underline();
+      const background = format.background ?? (format.mark ? (isDark ? "#d2992240" : "#fff8c5") : null);
+      if (background) el = el.bg(background).rounded(format.radius ?? 3);
+      if (format.script === "sup") el = el.mb(5);
+      else if (format.script === "sub") el = el.mt(4);
+      return linked(el, tok);
+    };
+
+    const renderText = (tok, key, rowDefaults) => {
+      const format = tokenFormat(tok);
+      const ranges = query ? findMatchRanges(tok.text, query) : [];
+      let offset = 0;
+      let hitIndex = 0;
+      return this.cachedChunks(tok.text).map((chunk, ci) => {
+        const start = offset;
+        const end = offset += chunk.length;
+
+        const fragments = [];
+        let cursor = start;
+        while (hitIndex < ranges.length && ranges[hitIndex][0] < end) {
+          const [hitStart, hitEnd] = ranges[hitIndex];
+          const left = Math.max(start, hitStart);
+          const right = Math.min(end, hitEnd);
+          if (left > cursor) fragments.push(div().flex_none().child(chunk.slice(cursor - start, left - start)));
+          fragments.push(div().flex_none().bg(highlight).rounded(2).child(chunk.slice(left - start, right - start)));
+          cursor = right;
+          if (hitEnd > end) break;
+          hitIndex++;
+        }
+        let el = div().id(`${key}-${ci}`);
+        if (fragments.length) {
+          el = h_flex().id(`${key}-${ci}`).children(fragments);
+          if (cursor < end) el = el.child(div().flex_none().child(chunk.slice(cursor - start)));
+        } else {
+          el = el.min_w(0).child(chunk);
+        }
+        return applyTypography(el, tok, format, rowDefaults);
+      });
+    };
 
     // Split tokens on explicit line breaks (`br`) so centered/right lines stack properly
     const lines = [[]];
@@ -725,49 +916,30 @@ export default class PlusViewer extends View {
       else lines[lines.length - 1].push(tok);
     }
 
+    const rowColor = blockFormat.color ?? baseColor;
+    const rowDefaults = { fontSize: blockFormat.fontSize, color: rowColor };
+
     const renderLine = (lineToks, li) => {
+      if (lineToks.every((tok) => tok.type === "text" && !tok.text.trim())) {
+        return div().id(`${keyPrefix}-ln-${li}`).w_full().h(8).flex_none();
+      }
+      if (!query && lineToks.length === 1 && PLAIN_INLINE_TYPES.has(lineToks[0].type)) {
+        const tok = lineToks[0];
+        const format = tokenFormat(tok);
+        if (!format.background && !format.mark) {
+          const effectiveAlign = tok.styles?.filter((layer) => layer.align).at(-1)?.align ?? blockFormat.align ?? align;
+          let single = div().id(`${keyPrefix}-ln-${li}`).w_full().min_w(0).child(tok.text);
+          if (effectiveAlign === "center") single = single.text_center();
+          else if (effectiveAlign === "right") single = single.text_right();
+          return applyTypography(single, tok, format, null);
+        }
+      }
       const children = [];
       let ti = 0;
       for (const tok of lineToks) {
         const k = `${keyPrefix}-${li}-${ti++}`;
-        if (tok.type === "text") {
-          for (const [ci, chunk] of splitWrapChunks(tok.text).entries()) {
-            children.push(
-              div()
-                .id(`${k}-t${ci}`)
-                .text_size(fontSize)
-                .text_color(fg)
-                .when(boldBase, (el) => el.font_semibold())
-                .child(chunk),
-            );
-          }
-        } else if (tok.type === "bold") {
-          for (const [ci, chunk] of splitWrapChunks(tok.text).entries()) {
-            children.push(div().id(`${k}-b${ci}`).text_size(fontSize).font_semibold().text_color(fg).child(chunk));
-          }
-        } else if (tok.type === "italic") {
-          for (const [ci, chunk] of splitWrapChunks(tok.text).entries()) {
-            children.push(div().id(`${k}-i${ci}`).text_size(fontSize).italic().text_color(fg).child(chunk));
-          }
-        } else if (tok.type === "bold_italic") {
-          for (const [ci, chunk] of splitWrapChunks(tok.text).entries()) {
-            children.push(div().id(`${k}-bi${ci}`).text_size(fontSize).font_semibold().italic().text_color(fg).child(chunk));
-          }
-        } else if (tok.type === "strike") {
-          children.push(div().id(k).text_size(fontSize).line_through().text_color(t.muted).child(tok.text));
-        } else if (tok.type === "underline") {
-          children.push(div().id(k).text_size(fontSize).underline().text_color(fg).child(tok.text));
-        } else if (tok.type === "mark") {
-          children.push(
-            div()
-              .id(k)
-              .px(4)
-              .rounded(3)
-              .bg(isDark ? "#d2992240" : "#fff8c5")
-              .text_size(fontSize)
-              .text_color(t.foreground)
-              .child(tok.text),
-          );
+        if (PLAIN_INLINE_TYPES.has(tok.type)) {
+          children.push(...renderText(tok, k, rowDefaults));
         } else if (tok.type === "kbd") {
           children.push(
             div()
@@ -788,47 +960,34 @@ export default class PlusViewer extends View {
               .text_color(t.foreground)
               .child(tok.text),
           );
-        } else if (tok.type === "code") {
-          children.push(
-            div()
-              .id(k)
-              .flex_none()
-              .mx(1)
-              .px(5)
-              .py(1)
-              .rounded(4)
-              .bg(isDark ? withAlpha(t.foreground, "14") : withAlpha(t.foreground, "0d"))
-              .font_family(mono)
-              .text_size(Math.max(11, fontSize - 1.5))
-              .text_color(t.foreground)
-              .child(tok.text),
-          );
-        } else if (tok.type === "color_code") {
-          children.push(
-            h_flex()
-              .id(k)
-              .flex_none()
-              .mx(1)
-              .px(5)
-              .py(1)
-              .gap(5)
-              .items_center()
-              .rounded(4)
-              .bg(isDark ? withAlpha(t.foreground, "14") : withAlpha(t.foreground, "0d"))
-              .font_family(mono)
-              .text_size(Math.max(11, fontSize - 1.5))
-              .text_color(t.foreground)
-              .child(tok.text)
-              .child(
-                div()
-                  .size(10)
-                  .flex_none()
-                  .rounded(2)
-                  .border_1()
-                  .border_color(t.border)
-                  .bg(tok.color),
-              ),
-          );
+        } else if (tok.type === "code" || tok.type === "color_code") {
+          const format = tokenFormat(tok);
+          format.fontSize = Math.max(10, format.fontSize - 1.5);
+          format.background ??= style.inlineCodeBg;
+          format.mono = true;
+          format.radius = 5;
+          let box = h_flex()
+            .id(k)
+            .min_w(0)
+            .max_w(maxImgW)
+            .mx(1)
+            .px(5)
+            .py(1)
+            .gap(5)
+            .items_center()
+            .child(div().min_w(0).child(tok.text));
+          if (tok.type === "color_code") {
+            box = box.child(
+              div()
+                .size(10)
+                .flex_none()
+                .rounded(2)
+                .border_1()
+                .border_color(t.border)
+                .bg(tok.color),
+            );
+          }
+          children.push(applyTypography(box, tok, format, rowDefaults));
         } else if (tok.type === "math_inline") {
           children.push(
             div()
@@ -846,24 +1005,6 @@ export default class PlusViewer extends View {
               .tooltip(`LaTeX: ${tok.tex}`)
               .child(tok.formatted),
           );
-        } else if (tok.type === "sup" || tok.type === "sub") {
-          const isSup = tok.type === "sup";
-          const el = div()
-            .id(k)
-            .flex_none()
-            .px(1)
-            .when(isSup, (d) => d.mb(5))
-            .when(!isSup, (d) => d.mt(4))
-            .text_size(Math.max(9.5, fontSize - 3))
-            .text_color(tok.href ? t.accent : t.muted)
-            .when(Boolean(tok.href), (d) =>
-              d
-                .cursor_pointer()
-                .hover((s) => s.underline())
-                .on_click((_e, cx) => this.handleMdLink(tok.href, cx)),
-            )
-            .child(tok.text);
-          children.push(el);
         } else if (tok.type === "footnote_ref") {
           children.push(
             div()
@@ -875,25 +1016,12 @@ export default class PlusViewer extends View {
               .bg(withAlpha(t.accent, "1c"))
               .text_size(Math.max(9.5, fontSize - 3.5))
               .font_semibold()
-              .text_color(t.accent)
+              .text_color(style.linkColor)
               .cursor_pointer()
               .tooltip(tr(`跳转到脚注 [${tok.num}]`, `Jump to footnote [${tok.num}]`))
               .hover((s) => s.bg(withAlpha(t.accent, "32")))
               .on_click(() => this.jumpToAnchor(`fn-${tok.id.toLowerCase()}`))
               .child(`[${tok.num}]`),
-          );
-        } else if (tok.type === "link") {
-          children.push(
-            div()
-              .id(k)
-              .text_size(fontSize)
-              .when(Boolean(tok.bold || boldBase), (el) => el.font_semibold())
-              .text_color(t.accent)
-              .cursor_pointer()
-              .tooltip(tok.href)
-              .hover((s) => s.underline())
-              .on_click((_e, cx) => this.handleMdLink(tok.href, cx))
-              .child(tok.text),
           );
         } else if (tok.type === "image") {
           const effSrc = this.effectiveImageSrc(tok, isDark);
@@ -933,39 +1061,25 @@ export default class PlusViewer extends View {
                 .child(`↻ ${tok.alt || baseName(effSrc)}`),
             );
           } else {
-            const isBadge = st.height <= 44 && st.width <= 340;
-            const capW = tok.widthHint ? Math.min(maxImgW, tok.widthHint) : isBadge ? 340 : maxImgW;
-            const capH = tok.heightHint ? Math.min(320, tok.heightHint) : isBadge ? 44 : 260;
-            const scale = Math.min(1, capW / Math.max(1, st.width), capH / Math.max(1, st.height));
-            const w = Math.max(14, Math.round(st.width * scale));
-            const h = Math.max(14, Math.round(st.height * scale));
-            children.push(
-              div()
-                .id(k)
-                .flex_none()
-                .mx(2)
-                .cursor_pointer()
-                .tooltip(tok.href ? `${tok.alt || tok.href}` : tr("点击放大查看", "Click to zoom"))
-                .on_click((_e, cx) => {
-                  if (tok.href && isBadge) this.handleMdLink(tok.href, cx);
-                  else this.openImageLightbox(st, tok.alt, effSrc);
-                })
-                .child(image(st.relPath).w(w).h(h).flex_none().rounded(isBadge ? 3 : 6)),
-            );
+            const size = markdownImageSize(tok, st, maxImgW, maxImgW, 360);
+            children.push(this.renderMarkdownImage(tok, st, effSrc, k, size));
           }
         }
       }
 
-      const row = h_flex()
+      const firstContent = lineToks.find((tok) => tok.type !== "text" || tok.text.trim());
+      const inlineAlign = firstContent?.styles?.filter((layer) => layer.align).at(-1)?.align;
+      return alignRow(h_flex()
         .id(`${keyPrefix}-ln-${li}`)
         .w_full()
+        .min_w(0)
         .flex_wrap()
         .items_center()
-        .gap_y(3)
-        .when(alignJustify(align) === "center", (el) => el.justify_center())
-        .when(alignJustify(align) === "end", (el) => el.justify_end())
-        .children(children);
-      return row;
+        .gap_y(style.lineGap)
+        .text_size(blockFormat.fontSize)
+        .line_height(lineHeight(blockFormat.fontSize))
+        .text_color(rowColor)
+        .children(children), inlineAlign ?? blockFormat.align ?? align);
     };
 
     if (lines.length === 1) return renderLine(lines[0], 0);
@@ -976,29 +1090,12 @@ export default class PlusViewer extends View {
       .children(lines.map((ln, li) => renderLine(ln, li)));
   }
 
-  renderProseOrRich(rawText, idKey, t, { align = null, fontSize = 13.5, baseColor = null, boldBase = false, maxImgW = 360 } = {}) {
-    if (needsRichInlineRenderer(rawText, align, this.parsedMd.footnoteOrder)) {
-      return this.renderInlineRich(rawText, idKey, t, { align, fontSize, baseColor, boldBase, maxImgW });
-    }
-    const processed = preprocessMarkdownInline(rawText, this.parsedMd.refMap);
-    let tv = TextView.markdown(`${idKey}-${this.docRev}`, processed)
-      .selectable(true)
-      .on_link_click((url, cx) => this.handleMdLink(url, cx));
-    if (this.findOpen && this.findQuery.trim()) {
-      const ranges = findMatchRanges(processed, this.findQuery);
-      const hlColor = withAlpha(t.blocked || t.accent, "55");
-      for (const [s, e] of ranges) tv = tv.highlight_range(s, e, hlColor);
-    }
-    return tv;
-  }
-
   // =========================================================================
   // Images & Badge Rows (with Light/Dark <picture> & #gh-*-mode-only support)
   // =========================================================================
 
   renderImageBlock(b, key, maxImgW, t) {
-    const isDark = isDarkColorHex(t.background);
-    const effSrc = this.effectiveImageSrc(b, isDark);
+    const effSrc = this.effectiveImageSrc(b, this.mdStyle.dark);
     if (!effSrc) return null;
     const st = this.stagedImages[effSrc];
 
@@ -1083,125 +1180,46 @@ export default class PlusViewer extends View {
         );
     }
 
-    const effMaxW = b.widthHint ? Math.min(maxImgW, b.widthHint) : maxImgW;
-    const effMaxH = b.heightHint ? Math.min(540, b.heightHint) : 520;
-    const scale = Math.min(1, effMaxW / Math.max(1, st.width), effMaxH / Math.max(1, st.height));
-    const w = Math.max(24, Math.round(st.width * scale));
-    const h = Math.max(18, Math.round(st.height * scale));
-    const isTinyBadge = st.height <= 42 && st.width <= 340;
-    const just = alignJustify(b.align);
+    const size = markdownImageSize(b, st, maxImgW, maxImgW, 520);
+    return alignRow(h_flex().id(`md-img-${key}`).w_full().flex_none().my(4), b.align)
+      .child(this.renderMarkdownImage(b, st, effSrc, `md-img-open-${key}`, size, { linked: Boolean(b.href) }));
+  }
 
-    if (isTinyBadge) {
-      return h_flex()
-        .id(`md-img-${key}`)
-        .w_full()
-        .flex_none()
-        .my(2)
-        .items_center()
-        .when(just === "center", (el) => el.justify_center())
-        .when(just === "end", (el) => el.justify_end())
-        .child(
-          div()
-            .id(`md-img-open-${key}`)
-            .cursor_pointer()
-            .tooltip(b.href ? `${b.alt || b.href} (${tr("点击打开链接", "Click to open link")})` : tr("点击放大查看", "Click to zoom"))
-            .on_click((_e, cx) => {
-              if (b.href) this.handleMdLink(b.href, cx);
-              else this.openImageLightbox(st, b.alt, effSrc);
-            })
-            .child(image(st.relPath).w(w).h(h).flex_none().rounded(3)),
-        );
-    }
-
-    // Small/medium aligned logo or banner (e.g. centered README logo) renders cleanly without heavy card chrome
-    const isLogoLike = Boolean(b.widthHint && b.widthHint <= 320) || (b.align === "center" && st.width <= 360 && st.height <= 260);
-    if (isLogoLike) {
-      return h_flex()
-        .id(`md-img-${key}`)
-        .w_full()
-        .flex_none()
-        .my(4)
-        .items_center()
-        .when(just === "center", (el) => el.justify_center())
-        .when(just === "end", (el) => el.justify_end())
-        .child(
-          div()
-            .id(`md-img-open-${key}`)
-            .cursor_pointer()
-            .tooltip(b.href ? `${b.alt || b.href}` : tr("点击放大查看原图", "Click to view full size"))
-            .hover((s) => s.opacity(0.92))
-            .on_click((_e, cx) => {
-              if (b.href) this.handleMdLink(b.href, cx);
-              else this.openImageLightbox(st, b.alt, effSrc);
-            })
-            .child(image(st.relPath).w(w).h(h).flex_none().rounded(6)),
-        );
-    }
-
-    return v_flex()
-      .id(`md-img-${key}`)
-      .w_full()
+  renderMarkdownImage(img, st, src, key, size, { linked = Boolean(img.href) } = {}) {
+    const label = `${img.alt || baseName(src)} · ${st.width} × ${st.height}`;
+    const opensLink = Boolean(linked && img.href);
+    return div()
+      .id(key)
       .flex_none()
-      .my(6)
-      .p(10)
-      .gap(6)
-      .items_center()
-      .rounded(10)
-      .border_1()
-      .border_color(t.border)
-      .bg(t.surface)
-      .child(
-        div()
-          .id(`md-img-open-${key}`)
-          .cursor_pointer()
-          .tooltip(tr("点击放大查看原图", "Click to view full size"))
-          .hover((s) => s.opacity(0.92))
-          .on_click(() => this.openImageLightbox(st, b.alt, effSrc))
-          .child(image(st.relPath).w(w).h(h).flex_none().rounded(6)),
-      )
-      .child(
-        h_flex()
-          .gap(8)
-          .items_center()
-          .child(
-            div()
-              .text_size(11.5)
-              .text_color(t.dim)
-              .child(`${b.alt ? b.alt + " · " : ""}${st.width}×${st.height}`),
-          )
-          .when(Boolean(b.href), (el) =>
-            el.child(
-              div()
-                .id(`md-img-href-${key}`)
-                .text_size(11)
-                .text_color(t.accent)
-                .cursor_pointer()
-                .hover((s) => s.opacity(0.8))
-                .on_click((_e, cx) => this.handleMdLink(b.href, cx))
-                .child(tr("打开关联链接 ↗", "Open link ↗")),
-            ),
-          ),
-      );
+      .cursor_pointer()
+      .tooltip(opensLink ? `${label} · ${img.href}` : label)
+      .hover((s) => s.opacity(0.92))
+      .on_click((_e, cx) => {
+        if (opensLink) this.handleMdLink(img.href, cx);
+        else this.openImageLightbox(st, img.alt, src);
+        cx.stop_propagation();
+      })
+      .child(image(st.relPath).w(size.w).h(size.h).flex_none().rounded(3));
   }
 
   renderImageRow(b, key, maxImgW, t) {
-    const isDark = isDarkColorHex(t.background);
     const visibleItems = (b.items ?? [])
-      .map((it) => ({ it, effSrc: this.effectiveImageSrc(it, isDark) }))
-      .filter((x) => Boolean(x.effSrc));
+      .map((it) => ({ it, effSrc: this.effectiveImageSrc(it, this.mdStyle.dark) }))
+      .filter(({ effSrc }) => Boolean(effSrc));
     if (!visibleItems.length) return null;
-    const just = alignJustify(b.align);
+    if (visibleItems.length === 1) {
+      const { it } = visibleItems[0];
+      return this.renderImageBlock({ ...it, align: b.align ?? it.align }, key, maxImgW, t);
+    }
 
-    return h_flex()
+    return alignRow(h_flex()
       .id(`md-imgrow-${key}`)
       .w_full()
       .flex_none()
       .flex_wrap()
       .my(4)
-      .gap(6)
-      .items_center()
-      .when(just === "center", (el) => el.justify_center())
-      .when(just === "end", (el) => el.justify_end())
+      .gap(5)
+      .items_center(), b.align)
       .children(
         visibleItems.map(({ it, effSrc }, ii) => {
           const st = this.stagedImages[effSrc];
@@ -1239,22 +1257,8 @@ export default class PlusViewer extends View {
               .on_click((_e, cx) => this.retryImage(effSrc, cx))
               .child(`↻ ${it.alt || baseName(effSrc)}`);
           }
-          const isBadge = st.height <= 44 && st.width <= 340;
-          const capW = it.widthHint ? Math.min(maxImgW, it.widthHint) : isBadge ? 340 : Math.floor((maxImgW - 12) / 2);
-          const capH = it.heightHint ? Math.min(360, it.heightHint) : isBadge ? 44 : 260;
-          const scale = Math.min(1, capW / Math.max(1, st.width), capH / Math.max(1, st.height));
-          const w = Math.max(16, Math.round(st.width * scale));
-          const h = Math.max(16, Math.round(st.height * scale));
-          return div()
-            .id(`md-ir-i-${key}-${ii}`)
-            .cursor_pointer()
-            .tooltip(it.href ? `${it.alt || it.href}` : tr("点击放大查看", "Click to zoom"))
-            .hover((s) => s.opacity(0.9))
-            .on_click((_e, cx) => {
-              if (it.href && isBadge) this.handleMdLink(it.href, cx);
-              else this.openImageLightbox(st, it.alt, effSrc);
-            })
-            .child(image(st.relPath).w(w).h(h).flex_none().rounded(isBadge ? 3 : 6));
+          const size = markdownImageSize(it, st, maxImgW, Math.floor((maxImgW - 5) / 2), 360);
+          return this.renderMarkdownImage(it, st, effSrc, `md-ir-i-${key}-${ii}`, size);
         }),
       );
   }
@@ -1820,145 +1824,100 @@ export default class PlusViewer extends View {
   // =========================================================================
 
   renderCodeLinesBody(code, lang, key, t) {
+    const primer = this.mdStyle;
     const font = settings();
     const fontFamily = font?.font || font?.font_family || "JetBrains Mono";
     const fontSize = Math.max(11, Math.min(15.5, (font?.font_size ?? 14) - 1.2));
-    const toMono = (s) => (s ? String(s).replace(/ /g, "\u00A0") : "\u00A0");
+    const toMono = (s) => (s || " ").replace(/ /g, "\u00a0");
     const isDiff = /^(?:diff|patch)$/i.test(String(lang || "").trim());
-    const isDark = isDarkColorHex(t.background);
+    const codeStr = String(code ?? "");
+    const codeLines = codeStr.replace(/\t/g, "    ").split("\n");
+    let tokenized = null;
+    if (!isDiff) {
+      const codeKey = `${lang || ""}\0${codeStr}`;
+      tokenized = this.mdCache?.codeLines?.get(codeKey);
+      if (!tokenized) {
+        tokenized = codeLines.map((line) => (line ? tokenizeMarkdownCode(line, lang) : null));
+        if (this.mdCache?.codeLines) {
+          if (this.mdCache.codeLines.size >= 400) this.mdCache.codeLines.clear();
+          this.mdCache.codeLines.set(codeKey, tokenized);
+        }
+      }
+    }
 
-    const colorForRole = (role) => {
-      if (role === "keyword") return t.ansi5 || t.accent;
-      if (role === "key") return t.ansi4 || t.accent;
-      if (role === "string") return t.ansi2;
-      if (role === "comment") return t.dim;
-      if (role === "number") return t.ansi3;
-      return t.foreground;
-    };
-
-    const codeLines = String(code ?? "").replace(/\t/g, "    ").split("\n");
-    return v_flex()
+    return div()
       .id(`md-code-body-${key}`)
+      .flex()
       .w_full()
-      .p(12)
-      .gap(1)
+      .min_w(0)
       .overflow_x_scrollbar()
-      .font_family(fontFamily)
-      .text_size(fontSize)
-      .children(
-        codeLines.map((line, lineIdx) => {
-          if (!line) {
-            return div()
-              .id(`md-code-${key}-l-${lineIdx}`)
-              .h(fontSize + 5)
-              .flex_none()
-              .child("\u00A0");
-          }
-          if (isDiff) {
-            const kind = classifyDiffLine(line);
-            const rowBg =
-              kind === "add"
-                ? withAlpha(t.ansi2, isDark ? "22" : "1c")
-                : kind === "del"
-                  ? withAlpha(t.ansi1, isDark ? "22" : "1c")
-                  : kind === "hunk"
-                    ? withAlpha(t.ansi4 || t.accent, isDark ? "1c" : "14")
-                    : null;
-            const rowFg =
-              kind === "add"
-                ? t.ansi2
-                : kind === "del"
-                  ? t.ansi1
-                  : kind === "hunk"
-                    ? t.ansi4 || t.accent
-                    : kind === "meta"
-                      ? t.dim
-                      : t.foreground;
-            return div()
-              .id(`md-code-${key}-l-${lineIdx}`)
-              .w_full()
-              .px(6)
-              .py(1)
-              .rounded(3)
-              .flex_none()
-              .when(Boolean(rowBg), (el) => el.bg(rowBg))
-              .text_color(rowFg)
-              .child(toMono(line));
-          }
-          const tokens = tokenizeMarkdownCode(line, lang);
-          return h_flex()
-            .id(`md-code-${key}-l-${lineIdx}`)
-            .flex_none()
-            .items_center()
-            .children(
-              tokens.map((tok, ti) =>
-                div()
-                  .id(`md-code-${key}-l-${lineIdx}-t${ti}`)
-                  .flex_none()
-                  .text_color(colorForRole(tok.role))
-                  .child(toMono(tok.text)),
-              ),
-            );
-        }),
+      .child(
+        v_flex()
+          .flex_none()
+          .min_w_full()
+          .w_auto()
+          .p(12)
+          .gap(2)
+          .font_family(fontFamily)
+          .text_size(fontSize)
+          .line_height(`${Math.ceil(fontSize * 1.35)}px`)
+          .children(codeLines.map((line, lineIdx) => {
+            const kind = isDiff ? classifyDiffLine(line) : null;
+            const diffColor = { add: t.ansi2, del: t.ansi1, hunk: t.ansi4 || t.accent }[kind];
+            let row = h_flex().id(`md-code-${key}-l-${lineIdx}`).flex_none().whitespace_nowrap();
+            if (diffColor) row = row.rounded(3).bg(withAlpha(diffColor, "22"));
+            if (isDiff || !line) {
+              const color = diffColor ?? (kind === "meta" ? this.mdStyle.muted : primer.syntax.plain);
+              return row.child(div().flex_none().text_color(color).child(toMono(line)));
+            }
+            const toks = tokenized[lineIdx] ?? [];
+            return row.children(toks.map((tok) =>
+              div().flex_none().text_color(primer.syntax[tok.role] ?? primer.syntax.plain).child(toMono(tok.text)),
+            ));
+          })),
       );
   }
 
   renderCodeBlock(b, key, t) {
-    if (/^mermaid$/i.test(String(b.lang || "").trim())) {
-      return this.renderMermaidBlock(b, key, t);
-    }
+    if (/^mermaid$/i.test(String(b.lang || "").trim())) return this.renderMermaidBlock(b, key, t);
+    const style = this.mdStyle;
     const copied = this.copiedKey === key;
+    const copyLabel = copied ? tr("已复制", "Copied") : tr("复制", "Copy");
     const font = settings();
     const fontFamily = font?.font || font?.font_family || "JetBrains Mono";
     return v_flex()
       .id(`md-code-${key}`)
       .w_full()
+      .min_w(0)
       .flex_none()
-      .my(6)
-      .rounded(8)
-      .border_1()
-      .border_color(t.border)
-      .bg(t.surface)
-      .overflow_hidden()
+      .my(4)
+      .rounded(6)
+      .bg(style.panel)
       .child(
         h_flex()
           .w_full()
-          .h(28)
+          .h(24)
           .px(12)
           .items_center()
           .justify_between()
-          .bg(t.raised)
-          .border_b(1)
-          .border_color(t.border)
-          .child(
-            div()
-              .text_size(11)
-              .text_color(t.dim)
-              .font_family(fontFamily)
-              .child(b.lang || tr("代码", "Code")),
-          )
+          .child(div().text_size(11).text_color(style.muted).font_family(fontFamily).child(b.lang ?? ""))
           .child(
             h_flex()
               .id(`md-copy-${key}`)
               .px(7)
               .py(2)
-              .gap(4)
               .items_center()
               .rounded(5)
-              .border_1()
-              .border_color(t.border)
-              .bg(t.surface)
-              .text_size(11)
-              .text_color(copied ? t.ansi2 : t.muted)
+              .text_color(copied ? t.ansi2 : style.muted)
+              .tooltip(copyLabel)
               .cursor_pointer()
-              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .hover((s) => s.bg(t.hover).text_color(style.foreground))
               .on_click((_e, cx) => {
                 cx.write_to_clipboard(b.code);
                 this.copiedKey = key;
                 cx.notify();
               })
-              .child(svg(`mods/plus-viewer/assets/${copied ? "check" : "copy"}.svg`).size(11))
-              .child(copied ? tr("已复制", "Copied") : tr("复制", "Copy")),
+              .child(svg(`mods/plus-viewer/assets/${copied ? "check" : "copy"}.svg`).size(11)),
           ),
       )
       .child(this.renderCodeLinesBody(b.code, b.lang, key, t));
@@ -1968,92 +1927,76 @@ export default class PlusViewer extends View {
   // GitHub-Style Table Renderer (GFM + HTML <table>, alignment, h-scroll, images)
   // =========================================================================
 
-  renderTableBlock(b, key, maxImgW, t) {
-    const colCount = Math.max(b.headers?.length ?? 0, ...(b.rows ?? []).map((r) => r.length));
-    if (colCount <= 0) return null;
-    const headers = b.headers?.length ? b.headers : [];
-    const aligns = b.aligns ?? [];
-
-    // Estimate sensible per-column natural width so wide tables scroll horizontally instead of crushing!
-    const colWeights = [];
-    for (let ci = 0; ci < colCount; ci++) {
-      const hLen = (headers[ci] ?? "").replace(/!\[[^\]]*\]\([^)]+\)|<[^>]+>/g, "IMAGE_CELL").length;
-      let maxCell = hLen;
-      for (const r of b.rows ?? []) {
-        const cLen = (r[ci] ?? "").replace(/!\[[^\]]*\]\([^)]+\)|<[^>]+>/g, "IMAGE_CELL_WIDE").length;
-        if (cLen > maxCell) maxCell = cLen;
+  renderTableBlock(b, key, maxImgW, t, { baseColor, italicBase, styles = [] } = {}) {
+    const headers = b.headers ?? [];
+    const rows = b.rows ?? [];
+    const colCount = b.colCount ?? Math.max(headers.length, ...rows.map((row) => row.length));
+    if (!colCount) return null;
+    const primer = this.mdStyle;
+    const grid = !b.borderless;
+    const markdownCells = (row, header) => Array.from({ length: colCount }, (_, col) => ({
+      text: row[col] ?? "", col, colspan: 1, align: b.aligns?.[col], header,
+    }));
+    const headerCells = b.headerCells ?? (headers.length ? markdownCells(headers, true) : []);
+    const bodyCells = b.rowCells ?? rows.map((row) => markdownCells(row, false));
+    let cachedWeights = this.mdCache?.tableWeights?.get(b);
+    if (!cachedWeights) {
+      const measured = Array(colCount).fill(0);
+      for (const cell of [headerCells, ...bodyCells].flat()) {
+        const widthPerColumn = measureDisplayWidth(cell.text, this.parsedMd.refMap) / cell.colspan;
+        for (let col = cell.col; col < cell.col + cell.colspan; col++) measured[col] = Math.max(measured[col], widthPerColumn);
       }
-      colWeights.push(Math.max(10, Math.min(44, maxCell)));
+      const weights = measured.map((width) => Math.max(10, Math.min(110, Math.round(width ** 0.85))));
+      cachedWeights = { measured, weights };
+      this.mdCache?.tableWeights?.set(b, cachedWeights);
     }
-    const naturalTotalW = colWeights.reduce((sum, w) => sum + Math.max(96, Math.min(280, w * 8 + 26)), 0);
-    const needHScroll = colCount >= 4 && naturalTotalW > maxImgW;
-    const cellImgCap = Math.max(100, Math.floor((needHScroll ? naturalTotalW : maxImgW) / colCount) - 24);
+    const { weights } = cachedWeights;
+    const hints = b.colWidths ?? [];
+    const naturalWidth = weights.reduce((sum, weight, col) =>
+      sum + (hints[col]?.px ?? Math.max(96, Math.min(260, weight * 7 + 24))), 0);
+    const tableWidth = colCount >= 4 ? Math.max(maxImgW, naturalWidth) : maxImgW;
+    const explicitWeights = weights.map((_, col) => hints[col]?.pct ?? (hints[col]?.px ?? 0) * 100 / tableWidth);
+    const explicitTotal = explicitWeights.reduce((sum, weight) => sum + weight, 0);
+    const remainingTotal = weights.reduce((sum, weight, col) => sum + (explicitWeights[col] ? 0 : weight), 0);
+    const columns = explicitTotal ? weights.map((weight, col) =>
+      explicitWeights[col] || weight * Math.max(15, 100 - explicitTotal) / remainingTotal) : weights;
+    const total = columns.reduce((sum, weight) => sum + weight, 0);
 
-    const makeCell = (content, ci, isHeader, cellKey) => {
-      const colAlign = aligns[ci] || "left";
-      const cell = v_flex()
-        .id(cellKey)
-        .flex_grow(colWeights[ci])
-        .flex_basis(0)
-        .min_w(needHScroll ? Math.max(96, Math.min(260, colWeights[ci] * 7.5 + 24)) : 0)
-        .overflow_hidden()
-        .px(12)
-        .py(7)
-        .when(ci > 0, (el) => el.border_l(1).border_color(t.border))
-        .when(colAlign === "center", (el) => el.items_center())
-        .when(colAlign === "right", (el) => el.items_end())
-        .when(isHeader, (el) => el.font_semibold().text_size(12.5).text_color(t.foreground))
-        .when(!isHeader, (el) => el.text_size(12.5).text_color(t.foreground))
-        .child(
-          this.renderProseOrRich(content ?? "", cellKey, t, {
-            align: colAlign,
-            fontSize: 12.5,
-            baseColor: isHeader ? t.foreground : t.foreground,
-            boldBase: isHeader,
-            maxImgW: cellImgCap,
-          }),
-        );
-      return cell;
+    const renderCell = (cell, cellKey) => {
+      const share = columns.slice(cell.col, cell.col + cell.colspan).reduce((sum, weight) => sum + weight, 0);
+      const contentWidth = Math.max(1, Math.floor(tableWidth * share / total) - 26);
+      const cellStyles = [...styles, cell.style];
+      const content = cell.children
+        ? v_flex().w_full().gap(4).children(this.renderBlockList(cell.children, cellKey, contentWidth, t, {
+          baseColor, italicBase, styles: [{ bold: cell.header, align: cell.align }, ...cellStyles],
+        }))
+        : this.renderInlineRich(cell.text, cellKey, t, {
+          align: cell.align, baseColor, italicBase, boldBase: cell.header, maxImgW: contentWidth,
+          styles: cellStyles, softBreaks: b.fromHtml,
+        });
+      let cellBox = v_flex().id(cellKey).flex_grow(share).flex_basis(0).min_w(0);
+      if (grid && cell.col > 0) cellBox = cellBox.border_l(1).border_color(primer.border);
+      if (cell.valign === "middle") cellBox = cellBox.justify_center();
+      else if (cell.valign === "bottom") cellBox = cellBox.justify_end();
+      else cellBox = cellBox.justify_start();
+      return cellBox.child(div().w_full().min_w(0).px(12).py(7).child(content));
     };
-
-    const innerTable = v_flex()
-      .w_full()
-      .when(needHScroll, (el) => el.min_w(naturalTotalW))
-      .when(headers.length > 0, (el) =>
-        el.child(
-          h_flex()
-            .w_full()
-            .bg(t.raised)
-            .border_b(1)
-            .border_color(t.border)
-            .children(Array.from({ length: colCount }, (_, ci) => makeCell(headers[ci] ?? "", ci, true, `md-th-${key}-${ci}`))),
-        ),
-      )
-      .children(
-        (b.rows ?? []).map((r, ri) =>
-          h_flex()
-            .id(`md-tr-${key}-${ri}`)
-            .w_full()
-            .when(ri > 0 || headers.length > 0, (el) => el.border_t(1).border_color(t.border))
-            .bg(ri % 2 === 1 ? t.surface : t.background)
-            .children(Array.from({ length: colCount }, (_, ci) => makeCell(r[ci] ?? "", ci, false, `md-tc-${key}-${ri}-${ci}`))),
-        ),
-      );
-
-    return div()
-      .id(`md-tbl-${key}`)
-      .w_full()
-      .flex_none()
-      .my(6)
-      .rounded(8)
-      .border_1()
-      .border_color(t.border)
-      .overflow_hidden()
-      .child(
-        needHScroll
-          ? div().id(`md-tbl-sc-${key}`).w_full().overflow_x_scrollbar().child(innerTable)
-          : innerTable,
-      );
+    const renderRow = (cells, rowKey, divider, stripe) => {
+      const last = cells.at(-1);
+      const covered = last ? last.col + last.colspan : 0;
+      const row = covered < colCount ? [...cells, { text: "", col: covered, colspan: colCount - covered }] : cells;
+      let rowBox = h_flex().id(rowKey).w_full().items_stretch();
+      if (grid && divider) rowBox = rowBox.border_t(1).border_color(primer.border);
+      if (grid && stripe) rowBox = rowBox.bg(primer.panel);
+      return rowBox.children(row.map((cell) => renderCell(cell, `${rowKey}-${cell.col}`)));
+    };
+    let table = v_flex().w_full();
+    if (tableWidth > maxImgW) table = table.min_w(tableWidth);
+    if (headerCells.length > 0) table = table.child(renderRow(headerCells, `md-th-${key}`, false, false));
+    table = table.children(bodyCells.map((cells, row) => renderRow(cells, `md-tr-${key}-${row}`, headerCells.length > 0 || row > 0, row % 2 === 1)));
+    let wrapper = div().id(`md-tbl-${key}`).w_full().min_w(0).flex_none().my(4);
+    if (grid) wrapper = wrapper.border_1().border_color(primer.border);
+    return wrapper.child(tableWidth > maxImgW ? div().id(`md-tbl-sc-${key}`).w_full().overflow_x_scrollbar().child(table) : table);
   }
 
   // =========================================================================
@@ -2172,8 +2115,9 @@ export default class PlusViewer extends View {
   // Recursive Block List Renderer (All GitHub Block Types)
   // =========================================================================
 
-  renderBlockList(blocks, prefix, maxImgW, t, { topLevel = false } = {}) {
-    const isDark = isDarkColorHex(t.background);
+  renderBlockList(blocks, prefix, maxImgW, t, { topLevel = false, baseColor, italicBase, styles = [] } = {}) {
+    const md = this.mdStyle;
+    const isDark = md.dark;
     const activeHitBlock =
       topLevel && this.findOpen && this.findHits.length > 0 ? this.findHits[this.findIdx]?.blockIndex : -1;
     const hitSet = topLevel && this.findOpen ? new Set(this.findHits.map((h) => h.blockIndex)) : null;
@@ -2181,6 +2125,7 @@ export default class PlusViewer extends View {
     const out = [];
     for (let idx = 0; idx < (blocks?.length ?? 0); idx++) {
       const b = blocks[idx];
+      const blockStyles = b.styles?.length ? [...styles, ...b.styles] : styles;
       const key = `${prefix}-${idx}`;
       const isActiveHit = topLevel && idx === activeHitBlock;
       const isAnyHit = Boolean(hitSet && hitSet.has(idx));
@@ -2192,55 +2137,31 @@ export default class PlusViewer extends View {
         el = div().id(`md-hr-${key}`).my(10).h(2).w_full().flex_none().rounded(1).bg(t.border);
       } else if (b.type === "heading") {
         const hasRule = b.level <= 2;
-        const size = HEADING_SIZES[b.level] ?? 13.5;
-        const hColor = b.level === 6 ? t.muted : t.foreground;
-        const topPad = b.level === 1 ? 4 : b.level === 2 ? 14 : 10;
-        const just = alignJustify(b.align);
-        el = h_flex()
+        el = v_flex()
           .id(`md-h-${key}`)
           .w_full()
+          .min_w(0)
           .flex_none()
-          .pt(topPad)
+          .mt(b.level === 1 ? 4 : b.level === 2 ? 22 : b.level === 3 ? 16 : 10)
           .pb(hasRule ? 7 : 2)
-          .gap(6)
-          .items_center()
-          .when(just === "center", (d) => d.justify_center())
-          .when(just === "end", (d) => d.justify_end())
-          .when(hasRule, (d) => d.border_b(1).border_color(t.border))
-          .child(
-            div()
-              .when(just === "start", (d) => d.flex_1().min_w(0))
-              .child(
-                this.renderInlineRich(b.text, `md-ht-${key}`, t, {
-                  align: b.align,
-                  fontSize: size,
-                  baseColor: hColor,
-                  boldBase: true,
-                  maxImgW,
-                }),
-              ),
+          .when(hasRule, (d) => d.border_b(1).border_color(withAlpha(md.border, "b3")))
+          .when(Boolean(b.slug), (d) => d.cursor_pointer()
+            .tooltip(`#${b.slug} · ${tr("点击复制锚点", "Click to copy anchor")}`)
+            .on_click((_e, cx) => {
+              cx.write_to_clipboard(`#${b.slug}`);
+              notify({ title: tr("已复制标题锚点", "Copied heading anchor"), body: `#${b.slug}`, level: "info", timeout: 1500 });
+            }),
           )
-          .when(Boolean(b.slug) && just === "start", (d) =>
-            d.child(
-              div()
-                .id(`md-hlink-${key}`)
-                .flex_none()
-                .px(4)
-                .py(1)
-                .rounded(4)
-                .text_size(12)
-                .text_color(t.dim)
-                .opacity(0.45)
-                .cursor_pointer()
-                .tooltip(`#${b.slug} (${tr("点击复制锚点", "Click to copy anchor")})`)
-                .hover((s) => s.opacity(1).bg(t.hover).text_color(t.accent))
-                .on_click((_e, cx) => {
-                  cx.write_to_clipboard(`#${b.slug}`);
-                  notify({ title: tr("已复制标题锚点", "Copied heading anchor"), body: `#${b.slug}`, level: "info", timeout: 1500 });
-                })
-                .child("#"),
-            ),
-          );
+          .child(this.renderInlineRich(b.text, `md-ht-${key}`, t, {
+            align: b.align,
+            fontSize: md.headingSizes[b.level - 1] ?? md.bodySize,
+            baseColor: baseColor ?? (b.level === 6 ? md.muted : md.foreground),
+            boldBase: true,
+            italicBase,
+            maxImgW,
+            styles: blockStyles,
+            softBreaks: b.softBreaks,
+          }));
       } else if (b.type === "alert") {
         const style = ALERT_STYLES[b.alertType] ?? ALERT_STYLES.NOTE;
         const accent = isDark ? style.dark : style.light;
@@ -2263,130 +2184,53 @@ export default class PlusViewer extends View {
               .child(svg(`mods/plus-viewer/assets/${style.icon}.svg`).size(14.5).flex_none().text_color(accent))
               .child(div().text_size(12.8).font_semibold().text_color(accent).child(tr(style.zh, style.en))),
           )
-          .children(this.renderBlockList(b.children, `al-${key}`, Math.max(200, maxImgW - 36), t));
+          .children(this.renderBlockList(b.children, `al-${key}`, Math.max(1, maxImgW - 36), t, { baseColor, italicBase }));
       } else if (b.type === "blockquote") {
-        el = v_flex()
-          .id(`md-bq-${key}`)
-          .w_full()
-          .flex_none()
-          .my(4)
-          .pl(14)
-          .pr(8)
-          .py(3)
-          .gap(6)
-          .border_l_4()
-          .border_color(t.border)
-          .text_color(t.muted)
-          .children(this.renderBlockList(b.children, `bq-${key}`, Math.max(200, maxImgW - 28), t));
+        el = v_flex().id(`md-bq-${key}`).w_full().flex_none().my(4).px(14).py(2).gap(md.blockGap)
+          .border_l(4).border_color(md.border)
+          .children(this.renderBlockList(b.children, `bq-${key}`, Math.max(1, maxImgW - 32), t, {
+            baseColor: md.muted, italicBase, styles: blockStyles,
+          }));
       } else if (b.type === "details") {
         const isOpen = this.detailsState.has(b.detailId) ? this.detailsState.get(b.detailId) : Boolean(b.open);
         el = v_flex()
           .id(`md-det-${key}`)
           .w_full()
           .flex_none()
-          .my(5)
-          .rounded(8)
-          .border_1()
-          .border_color(t.border)
-          .bg(t.surface)
-          .overflow_hidden()
           .child(
             h_flex()
               .id(`md-det-hd-${key}`)
               .w_full()
-              .px(12)
-              .py(9)
+              .py(4)
               .gap(8)
               .items_center()
-              .bg(isOpen ? t.raised : t.surface)
-              .when(isOpen, (d) => d.border_b(1).border_color(t.border))
               .cursor_pointer()
               .hover((s) => s.bg(t.hover))
               .on_click((_e, cx) => {
                 this.detailsState.set(b.detailId, !isOpen);
                 cx.notify();
               })
+              .child(div().flex_none().text_size(11).text_color(md.muted).child(isOpen ? "▾" : "▸"))
               .child(
-                svg(`mods/plus-viewer/assets/${isOpen ? "chevron-down" : "chevron-right"}.svg`)
-                  .size(13)
-                  .flex_none()
-                  .text_color(t.muted),
-              )
-              .child(
-                div()
-                  .flex_1()
-                  .min_w(0)
-                  .child(
-                    this.renderInlineRich(b.summary || tr("详情", "Details"), `md-dets-${key}`, t, {
-                      fontSize: 13,
-                      baseColor: t.foreground,
-                      boldBase: true,
-                      maxImgW: maxImgW - 48,
-                    }),
-                  ),
+                div().flex_1().min_w(0).child(this.renderInlineRich(b.summary || tr("详情", "Details"), `md-dets-${key}`, t, {
+                  baseColor, italicBase, boldBase: Boolean(b.summaryLevel), maxImgW: Math.max(1, maxImgW - 20),
+                  fontSize: b.summaryLevel ? md.headingSizes[b.summaryLevel - 1] : md.bodySize,
+                  styles: [...blockStyles, ...(b.summaryStyles ?? [])], softBreaks: true,
+                })),
               ),
           )
-          .when(isOpen, (d) =>
-            d.child(
-              v_flex()
-                .w_full()
-                .p(14)
-                .gap(8)
-                .bg(t.background)
-                .children(this.renderBlockList(b.children, `det-${key}`, Math.max(200, maxImgW - 36), t)),
-            ),
-          );
+          .when(isOpen, (d) => d.child(
+            v_flex().w_full().pt(10).gap(md.blockGap)
+              .children(this.renderBlockList(b.children, `det-${key}`, maxImgW, t, { baseColor, italicBase, styles: blockStyles })),
+          ));
       } else if (b.type === "code") {
         el = this.renderCodeBlock(b, key, t);
       } else if (b.type === "math") {
         el = this.renderMathBlock(b, key, t);
       } else if (b.type === "table") {
-        el = this.renderTableBlock(b, key, maxImgW, t);
-      } else if (b.type === "task_list") {
-        el = v_flex()
-          .id(`md-tasks-${key}`)
-          .w_full()
-          .flex_none()
-          .my(3)
-          .gap(5)
-          .children(
-            (b.items ?? []).map((it, ii) =>
-              h_flex()
-                .id(`md-task-${key}-${ii}`)
-                .w_full()
-                .pl(it.indent * 22)
-                .gap(8)
-                .items_start()
-                .child(
-                  div()
-                    .mt(3)
-                    .size(15)
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(4)
-                    .border_1()
-                    .border_color(it.checked ? t.accent : t.border)
-                    .bg(it.checked ? t.accent : t.surface)
-                    .when(it.checked, (box) =>
-                      box.child(svg("mods/plus-viewer/assets/check.svg").size(10.5).text_color(t.accent_foreground || "#ffffff")),
-                    ),
-                )
-                .child(
-                  div()
-                    .flex_1()
-                    .min_w(0)
-                    .child(
-                      this.renderProseOrRich(it.text, `md-taskt-${key}-${ii}`, t, {
-                        fontSize: 13.5,
-                        baseColor: it.checked ? t.muted : t.foreground,
-                        maxImgW: maxImgW - 40 - it.indent * 22,
-                      }),
-                    ),
-                ),
-            ),
-          );
+        el = this.renderTableBlock(b, key, maxImgW, t, { baseColor, italicBase, styles: blockStyles });
+      } else if (b.type === "list" || b.type === "task_list") {
+        el = this.renderMarkdownList(b, key, maxImgW, t, { baseColor, italicBase, styles: blockStyles });
       } else if (b.type === "def_list") {
         el = v_flex()
           .id(`md-dl-${key}`)
@@ -2416,7 +2260,7 @@ export default class PlusViewer extends View {
                       .border_l(2)
                       .border_color(t.border)
                       .child(
-                        this.renderProseOrRich(def, `md-ddt-${key}-${ii}-${di}`, t, {
+                        this.renderInlineRich(def, `md-ddt-${key}-${ii}-${di}`, t, {
                           fontSize: 13,
                           baseColor: t.muted,
                           maxImgW: maxImgW - 24,
@@ -2426,6 +2270,17 @@ export default class PlusViewer extends View {
                 ),
             ),
           );
+      } else if (b.type === "group") {
+        el = v_flex().id(`md-group-${key}`).w_full().gap(md.blockGap)
+          .children(this.renderBlockList(b.children, key, maxImgW, t, { baseColor, italicBase, styles: blockStyles }));
+      } else if (b.type === "figure") {
+        el = v_flex().id(`md-figure-${key}`).w_full().gap(4)
+          .children(this.renderBlockList([b.media], `fig-${key}`, maxImgW, t))
+          .when(Boolean(b.caption), (d) => d.child(this.renderInlineRich(b.caption, `md-cap-${key}`, t, {
+            align: "center", baseColor: md.muted, fontSize: 12.5, maxImgW, softBreaks: true, styles: blockStyles,
+          })));
+      } else if (b.type === "float_media") {
+        el = this.renderFloatedImage(b, key, maxImgW, t, { baseColor, italicBase, styles: blockStyles });
       } else if (b.type === "image") {
         el = this.renderImageBlock(b, key, maxImgW, t);
       } else if (b.type === "image_row") {
@@ -2461,7 +2316,7 @@ export default class PlusViewer extends View {
                     .flex_1()
                     .min_w(0)
                     .gap(4)
-                    .children(this.renderBlockList(fn.children, `fn-${key}-${fi}`, Math.max(200, maxImgW - 50), t)),
+                    .children(this.renderBlockList(fn.children, `fn-${key}-${fi}`, Math.max(1, maxImgW - 50), t, { baseColor, italicBase })),
                 )
                 .when(fn.backBlockIndices?.length > 0, (d) =>
                   d.child(
@@ -2488,7 +2343,7 @@ export default class PlusViewer extends View {
           .id(`md-prose-${key}`)
           .w_full()
           .flex_none()
-          .child(this.renderProseOrRich(b.text, `md-tv-${key}`, t, { align: b.align, maxImgW }));
+          .child(this.renderInlineRich(b.text, `md-tv-${key}`, t, { align: b.align, maxImgW, baseColor, italicBase, softBreaks: true, styles: blockStyles }));
       }
 
       if (!el) {
@@ -2500,11 +2355,7 @@ export default class PlusViewer extends View {
           .id(`md-hit-${key}`)
           .w_full()
           .flex_none()
-          .px(6)
-          .py(2)
           .rounded(6)
-          .border_l_4()
-          .border_color(isActiveHit ? t.accent : withAlpha(t.blocked || t.accent, "66"))
           .bg(isActiveHit ? withAlpha(t.accent, "14") : withAlpha(t.blocked || t.accent, "0c"))
           .child(el);
       }
@@ -2513,10 +2364,59 @@ export default class PlusViewer extends View {
     return out;
   }
 
-  renderMarkdownBlocks(t) {
-    const gutter = this.showToc ? 290 : 96;
-    const maxImgW = Math.min(860, Math.max(220, this.docWidth - gutter));
-    return this.renderBlockList(this.parsedMd.blocks, "top", maxImgW, t, { topLevel: true });
+  renderFloatedImage(b, key, maxImgW, t, textOptions) {
+    const src = this.effectiveImageSrc(b.image, this.mdStyle.dark);
+    if (!src) return v_flex().w_full().children(this.renderBlockList(b.children, key, maxImgW, t, textOptions));
+    if (maxImgW < 240) {
+      return v_flex().w_full().children(this.renderBlockList([b.image, ...b.children], key, maxImgW, t, textOptions));
+    }
+    const requested = b.image.widthHint ?? maxImgW * b.image.widthPct / 100;
+    const width = Math.max(1, Math.round(Math.min(requested, maxImgW * 0.55)));
+    const fitted = { ...b.image, widthHint: width, widthPct: null };
+    const picture = div().w(width).flex_none().child(this.renderImageBlock(fitted, `float-${key}`, width, t));
+    const beside = v_flex().flex_1().min_w(0).gap(this.mdStyle.blockGap)
+      .children(this.renderBlockList(b.children, `float-text-${key}`, Math.max(1, maxImgW - width - 16), t, textOptions));
+    return h_flex().id(`md-float-${key}`).w_full().gap(16).items_start()
+      .children(b.align === "right" ? [beside, picture] : [picture, beside]);
+  }
+
+  renderMarkdownList(b, key, maxImgW, t, { baseColor, italicBase, styles }) {
+    const style = this.mdStyle;
+    return v_flex()
+      .id(`md-list-${key}`)
+      .w_full()
+      .flex_none()
+      .gap(4)
+      .children(b.items.map((item, index) => {
+        const label = item.number == null ? ["•", "◦", "▪"][item.indent % 3] : `${item.number}.`;
+        const indent = Math.min(item.indent * 22, maxImgW / 2);
+        const markerWidth = Math.max(18, label.length * 8);
+        const marker = item.checked == null
+          ? div().w(markerWidth).text_right().child(label)
+          : div().mt(3).size(15).flex().items_center().justify_center().rounded(4)
+            .border_1().border_color(item.checked ? t.accent : t.border).bg(item.checked ? t.accent : style.background)
+            .when(item.checked, (d) => d.child(
+              svg("mods/plus-viewer/assets/check.svg").size(10.5).text_color(t.accent_foreground || "#ffffff"),
+            ));
+        const contentWidth = Math.max(1, maxImgW - indent - markerWidth - 14);
+        const itemStyles = [...styles, item.style];
+        const itemColor = baseColor ?? (item.checked ? style.muted : style.foreground);
+        const content = item.children
+          ? v_flex().w_full().gap(4).children(this.renderBlockList(item.children, `li-${key}-${index}`, contentWidth, t, {
+            baseColor: itemColor, italicBase, styles: itemStyles,
+          }))
+          : this.renderInlineRich(item.text, `md-list-text-${key}-${index}`, t, {
+            align: b.align, baseColor: itemColor, italicBase, maxImgW: contentWidth, softBreaks: true, styles: itemStyles,
+          });
+        return h_flex()
+          .id(`md-list-${key}-${index}`)
+          .w_full()
+          .pl(indent + 6)
+          .gap(8)
+          .items_start()
+          .child(div().w(markerWidth).flex_none().text_color(baseColor ?? style.foreground).child(marker))
+          .child(div().flex_1().min_w(0).child(content));
+      }));
   }
 
   renderStandaloneImage(t) {
@@ -2728,6 +2628,7 @@ export default class PlusViewer extends View {
 
   render(cx) {
     const t = theme();
+    const md = this.mdStyle = primerMarkdown(t);
     const p = props() ?? {};
     if (p.lightbox) return this.renderLightbox(p.lightbox, t);
 
@@ -2773,7 +2674,11 @@ export default class PlusViewer extends View {
 
     const compact = this.docWidth < 740;
     const tight = this.docWidth < 580;
-    const padX = this.mode === "split" || this.docWidth < 640 ? 18 : 34;
+    const showToc = this.showToc && this.parsedMd.headings.length > 0 && this.docWidth > 500;
+    const previewWidth = (this.docWidth - (showToc ? 210 : 0)) / (this.mode === "split" ? 2 : 1);
+    const minPad = previewWidth < 640 ? 18 : 34;
+    const padX = Math.max(minPad, Math.floor((previewWidth - md.measure - 12) / 2));
+    const docContentWidth = Math.max(1, Math.min(md.measure, previewWidth - padX * 2 - 12));
 
     const pillBtn = (id, iconName, labelText, active, onClick, tip = null) =>
       h_flex()
@@ -2905,7 +2810,7 @@ export default class PlusViewer extends View {
           )
           .when(isMd, (el) =>
             el
-              .child(pillBtn("vw-m-prev", "eye", tight ? null : tr("预览", "Preview"), this.mode === "preview", (_e, cx) => { this.mode = "preview"; cx.notify(); }, tr("GitHub 排版预览", "GitHub Preview")))
+              .child(pillBtn("vw-m-prev", "eye", tight ? null : tr("预览", "Preview"), this.mode === "preview", (_e, cx) => { this.mode = "preview"; cx.notify(); }, tr("Markdown 预览", "Markdown preview")))
               .child(pillBtn("vw-m-split", "columns", tight ? null : tr("分栏", "Split"), this.mode === "split", (_e, cx) => { this.mode = "split"; cx.notify(); }, tr("分栏编辑与预览", "Split")))
               .child(pillBtn("vw-m-edit", "code", tight ? null : tr("源码", "Source"), this.mode === "edit", (_e, cx) => { this.mode = "edit"; cx.notify(); }, tr("源码编辑", "Source")))
               .when(this.mode !== "edit", (x) =>
@@ -3029,13 +2934,14 @@ export default class PlusViewer extends View {
                     .track_scroll(this.mdScroll)
                     .px(padX)
                     .py(22)
-                    .gap(8)
-                    .when(this.mode === "preview" && this.docWidth > 1020, (el) =>
-                      el.px(Math.min(140, Math.round((this.docWidth - (this.showToc ? 210 : 0) - 920) / 2))),
-                    )
-                    .children(this.renderMarkdownBlocks(t)),
+                    .gap(md.blockGap)
+                    .bg(md.background)
+                    .text_size(md.bodySize)
+                    .text_color(md.foreground)
+                    .line_height(`${md.lineHeight}px`)
+                    .children(this.renderBlockList(this.parsedMd.blocks, "top", docContentWidth, t, { topLevel: true })),
                 )
-                .when(this.showToc && this.parsedMd.headings.length > 0 && this.docWidth > 500, (r) =>
+                .when(showToc, (r) =>
                   r.child(
                     v_flex()
                       .id("md-toc")

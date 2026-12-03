@@ -25,10 +25,12 @@ import {
   closeWorkspaceExplicitly,
   createSpaceWithNewTab,
   findLayoutNode,
+  formatShortcutLabel,
   openDiffTab,
   openSessionsTab,
   openSubagentsTab,
   syncAllSpaceFoldersFromTerminals,
+  toggleSidebarSheet,
 } from "./shared/utils.js";
 import { getLang, isEn, setLang, toggleLang, tr } from "./shared/i18n.js";
 
@@ -124,7 +126,7 @@ const NAMED = [
   ["plus.panel-sessions", {}, "Agent", "切换右侧「对话」历史面板", "Toggle Agent Sessions side panel", "sessions conversations sidebar 对话 会话 侧边栏"],
   ["plus.panel-subagents", {}, "Agent", "切换右侧「协同」子智能体面板", "Toggle Sub-agents side panel", "subagents collab planner executor sidebar 协同 子智能体 规划者 执行者 侧边栏"],
 
-  ["layout.toggle", { id: "sidebar" }, "Layout", "显示 / 隐藏左侧栏", "Toggle left sidebar", "sidebar toggle hide show 侧栏 折叠 展开"],
+  ["plus.toggle-sidebar", {}, "Layout", "折叠 / 隐藏左侧栏", "Toggle left sidebar (rail / hide)", "sidebar toggle rail hide show 侧栏 折叠 展开"],
   ["layout.switch", {}, "Layout", "切换到下一个布局", "Next layout", "layout switch next look 切换 布局"],
   ["layout.reset", {}, "Layout", "重置官方布局到默认状态", "Reset layout", "layout reset default restore 重置 默认 布局"],
   ["layout.clone", {}, "Layout", "复制当前布局（用于自定义）", "Duplicate layout", "layout clone copy customize 复制 克隆 布局"],
@@ -138,7 +140,7 @@ const NAMED = [
 
   ["mod.open", { name: "plus-sessions" }, "Agent", "多智能体对话管理中心（Claude / Codex / Antigravity / Pi / OpenCode）…", "Agent Conversations Hub (Claude / Codex / Antigravity / Pi / OpenCode)…", "sessions conversations history resume fork handoff claude codex antigravity pi opencode 对话 会话 历史 恢复 接力"],
   ["plus.sessions-tab", {}, "Agent", "在全屏标签页中打开多智能体对话管理", "Open Agent Conversations in full tab", "sessions tab conversations history 对话 标签页 历史"],
-  ["mod.open", { name: "plus-subagents" }, "Agent", "子智能体与协同管理中心（规划者 / 执行者 CLI 适配）…", "Sub-agents & Collaboration Hub (Planner / Executor CLI)…", "subagents collab planner executor explorer hc agents 子智能体 协同 规划者 执行者 模板"],
+  ["mod.open", { name: "plus-subagents" }, "Agent", "子智能体与协同管理中心（规划者 / 执行者 / 审核者 CLI 与模型）…", "Sub-agents & Collaboration Hub (Planner / Executor / Reviewer)…", "subagents collab planner executor reviewer model hc agents 子智能体 协同 规划者 执行者 审核者 模型 模板"],
   ["plus.subagents-tab", {}, "Agent", "在全屏标签页中打开子智能体协同管理", "Open Sub-agents Collaboration in full tab", "subagents tab collab 子智能体 协同 标签页"],
   ["agent.next", {}, "Agent", "切换到下一个智能体", "Next agent", "agent next 下一个 智能体"],
   ["agent.prev", {}, "Agent", "切换到上一个智能体", "Previous agent", "agent prev previous 上一个 智能体"],
@@ -160,6 +162,7 @@ const NAMED = [
   ["app.welcome", {}, "App", "重新打开欢迎引导", "Welcome screen", "welcome intro onboarding 欢迎 引导"],
   ["app.feedback", {}, "App", "提交使用反馈", "Send feedback", "feedback bug report 反馈"],
   ["app.reset", {}, "App", "重置为默认布局与快捷键（安全恢复）", "Reset to default screen", "reset escape hatch broken restore 恢复 重置"],
+  ["app.restart", {}, "App", "重启 Herdr 客户端（保持终端运行）", "Restart Herdr (keep terminals running)", "restart relaunch wsl 重启 终端"],
   ["app.quit", {}, "App", "退出 Herdr", "Quit Herdr", "quit exit 退出"],
 ];
 
@@ -259,6 +262,17 @@ async function modPalettes(root) {
   return found;
 }
 
+async function loadLayoutTitles(root, names) {
+  const titles = new Map();
+  for (const name of names) {
+    try {
+      const { title } = JSON.parse(await readFile(`${root}/layouts/${name}.json`, "utf8"));
+      if (typeof title === "string" && title.trim()) titles.set(name, title.trim());
+    } catch {}
+  }
+  return titles;
+}
+
 const TARGET_ARGS = new Set(["id", "pane", "space", "terminal", "target"]);
 
 function modEntry(p, known) {
@@ -296,7 +310,7 @@ function entryId(name, args) {
   )}`;
 }
 
-function entries(mods = []) {
+function entries(mods, layoutTitles) {
   const en = isEn();
   const known = new Map(commands().map((c) => [c.name, c]));
   const mac = win()?.platform === "macos";
@@ -314,8 +328,9 @@ function entries(mods = []) {
 
   const shown = layouts();
   for (const l of shown) {
-    const loc = LAYOUT_NAMES[l];
-    const label = loc ? (en ? loc.en : loc.zh) : l.charAt(0).toUpperCase() + l.slice(1);
+    const loc = Object.hasOwn(LAYOUT_NAMES, l) ? LAYOUT_NAMES[l] : null;
+    const fallback = loc ? (en ? loc.en : loc.zh) : l.charAt(0).toUpperCase() + l.slice(1);
+    const label = layoutTitles.get(l) ?? fallback;
     list.push({
       name: "layout.switch",
       args: { name: l },
@@ -391,10 +406,6 @@ function keyOf(e, bound) {
   return null;
 }
 
-function keyParts(k) {
-  return k.endsWith("--") ? [...k.slice(0, -2).split("-"), "-"] : k.split("-");
-}
-
 function fuzzy(q, text) {
   const t = text.toLowerCase();
   let score = 0;
@@ -447,12 +458,19 @@ export default class PlusPalette extends View {
     } catch {}
     this.handle = cx.focus_handle();
     this.mods = [];
+    this.layoutTitles = new Map();
     if (checking()) return;
     cx.timer.after(300, () => this.input.focus());
+    const root = appHome();
+    const names = layouts();
     cx.spawn(async (cx) => {
-      const mods = await modPalettes(appHome());
+      const mods = await modPalettes(root);
       if (!mods.length) return;
       this.mods = mods;
+      cx.notify();
+    });
+    cx.spawn(async (cx) => {
+      this.layoutTitles = await loadLayoutTitles(root, names);
       cx.notify();
     });
   }
@@ -513,6 +531,10 @@ export default class PlusPalette extends View {
       toggleRightPanel("subagents");
       return;
     }
+    if (e.name === "plus.toggle-sidebar") {
+      toggleSidebarSheet();
+      return;
+    }
     if (e.name === "plus.sync-folders") {
       const n = syncAllSpaceFoldersFromTerminals();
       notify({
@@ -562,7 +584,7 @@ export default class PlusPalette extends View {
   }
 
   rows() {
-    const all = entries(this.mods);
+    const all = entries(this.mods, this.layoutTitles);
     const q = this.query.trim().toLowerCase().replace(/\s+/g, "");
     if (!q) {
       const recent = this.recent
@@ -621,6 +643,7 @@ export default class PlusPalette extends View {
     const t = theme();
     const rows = this.rows();
     const bound = keys();
+    const mac = win()?.platform === "macos";
     this.at = Math.min(this.at, Math.max(0, rows.length - 1));
 
     const tops = [];
@@ -641,21 +664,8 @@ export default class PlusPalette extends View {
     }
     this.scroll = Math.max(0, Math.min(this.scroll, this.maxScroll));
 
-    const keyBadge = (k) =>
-      h_flex().gap(3).children(
-        keyParts(k).map((p) =>
-          div()
-            .px(5)
-            .py(1)
-            .rounded(4)
-            .border_1()
-            .border_color(t.border)
-            .bg(t.raised)
-            .text_size(10.5)
-            .text_color(t.dim)
-            .child(p.toUpperCase()),
-        ),
-      );
+    const keyBadge = (k) => div().flex_none().px(5).py(1).rounded(4).border_1().border_color(t.border)
+      .bg(t.raised).text_size(10.5).text_color(t.dim).child(formatShortcutLabel(k, mac));
 
     const place = (el, start, end) =>
       fixed

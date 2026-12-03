@@ -34,8 +34,8 @@ function inferRole(k) {
   if (k?.template === "executor" || roleLabel === "executor") {
     return { key: "executor", zh: "执行者", en: "Executor" };
   }
-  if (k?.template === "explorer" || roleLabel === "explorer") {
-    return { key: "explorer", zh: "浏览者", en: "Explorer" };
+  if (k?.template === "reviewer" || roleLabel === "reviewer") {
+    return { key: "reviewer", zh: "审核者", en: "Reviewer" };
   }
   if (k?.parent) return { key: "sub", zh: "子智能体", en: "Sub-agent" };
   return { key: "agent", zh: "智能体", en: "Agent" };
@@ -357,16 +357,16 @@ export default class PlusPeek extends View {
               status === "blocked" &&
                 (Boolean(term?.parent) ||
                   term?.template === "executor" ||
-                  term?.template === "explorer" ||
+                  term?.template === "reviewer" ||
                   term?.labels?.role === "executor" ||
-                  term?.labels?.role === "explorer"),
+                  term?.labels?.role === "reviewer"),
               (row) =>
                 row.child(
                   this.actionPill(
                     t,
                     "pk-ask-planner",
                     "shield",
-                    this.busyAction ? tr("审核中…", "Reviewing…") : tr("规划者立即审核", "Planner Review"),
+                    this.busyAction ? tr("审核中…", "Reviewing…") : tr("审核者立即审核", "Reviewer Check"),
                     (_e, cx) => {
                       if (this.busyAction) return;
                       this.busyAction = true;
@@ -376,14 +376,14 @@ export default class PlusPeek extends View {
                           const res = await reviewBlockedSubagentInstant(term, { force: true });
                           if (res?.decision === "approve" && res?.applied) {
                             notify({
-                              title: tr("规划者审核通过并已放行", "Planner approved & executed"),
+                              title: tr("审核者通过并已放行", "Reviewer approved & executed"),
                               body: res.reason || tr("子智能体已恢复执行", "Sub-agent resumed execution"),
                               level: "success",
                               timeout: 3000,
                             });
                           } else if (res?.decision === "reject" && res?.applied) {
                             notify({
-                              title: tr("规划者审核已拒绝", "Planner rejected"),
+                              title: tr("审核者已拒绝", "Reviewer rejected"),
                               body: res.reason || tr("已拒绝并引导子智能体修正", "Rejected and steered sub-agent"),
                               level: "warning",
                               timeout: 3400,
@@ -402,7 +402,7 @@ export default class PlusPeek extends View {
                         }
                       });
                     },
-                    { tip: tr("带外调用规划者 CLI 立即审核（不进入规划者等待队列），通过后自动执行", "Run instant out-of-band Planner CLI review (bypasses Planner wait queue) and execute if approved") },
+                    { tip: tr("调用独立审核者即时审核（走快路径或常驻 Worker），通过后自动执行", "Run instant Reviewer check (fast-path or warm worker) and execute if approved") },
                   ),
                 ),
             )

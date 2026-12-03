@@ -1,5 +1,5 @@
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { run, props, closeOverlay, openOverlay, theme, keys, terminals, spaces, panes, exec, hc, checking, shared, setShared, notify } from "herdr";
 import {
   bumpGitState,
@@ -7,7 +7,10 @@ import {
   closeTabKeepSpace,
   closeWorkspaceExplicitly,
   confirmIfNeeded,
+  DEFAULT_SPACE_COLOR,
   effectiveSpaceFolder,
+  formatShortcutLabel,
+  isWslMode,
   NEW_TAB_ICON,
   openDiffTab,
   openExternalTerminal,
@@ -16,9 +19,13 @@ import {
   openNewTabInSpace,
   openSubagentPeek,
   openViewerTabOrPane,
+  safeLayoutOptions,
   sendToActiveAgent,
   setSpaceFolderOverride,
   shortPath,
+  SPACE_MARK_PALETTE,
+  spaceMarkFill,
+  spaceMarkInk,
   syncAllSpaceFoldersFromTerminals,
   toSlash,
 } from "./shared/utils.js";
@@ -53,6 +60,7 @@ function buildItems(p, git) {
   const ps = panes();
   const sp = spaces();
   const allTerms = terminals();
+  const wsl = isWslMode();
 
   switch (p.tab) {
     case "pane": {
@@ -74,7 +82,7 @@ function buildItems(p, git) {
               { label: paneObj?.zoomed ? tr("还原分屏大小", "Unzoom Pane") : tr("最大化分屏", "Zoom Pane"), cmd: "pane.zoom", args: { pane: tg.pane }, icon: paneObj?.zoomed ? "unzoom" : "zoom" },
             ]
           : []),
-        ...(cwd
+        ...(cwd && (machine || !wsl)
           ? [
               { sep: true },
               { label: tr("在资源管理器中打开", "Open in Explorer"), fn: () => openInExplorer(cwd, machine), icon: "folder-open" },
@@ -197,7 +205,7 @@ function buildItems(p, git) {
             });
           },
         },
-        ...(folder
+        ...(folder && (machine || !wsl)
           ? [
               { sep: true },
               { label: tr("在资源管理器中打开", "Open in Explorer"), icon: "folder-open", fn: () => openInExplorer(folder, machine) },
@@ -216,6 +224,7 @@ function buildItems(p, git) {
           ? [{ label: tr("移除当前工作树…", "Remove Current Worktree…"), overlay: { mod: "plus-worktree", kind: "dialog", width: 440, height: 260, props: { space: tg.id, folder, action: "remove" } }, icon: "git-branch" }]
           : []),
         { sep: true },
+        { label: tr("标记颜色", "Color"), icon: "circle-check", colorPicker: true },
         {
           label: tr("关闭工作区", "Close Workspace"),
           icon: "x",
@@ -247,7 +256,7 @@ function buildItems(p, git) {
         ...(live && isBlocked
           ? [
               {
-                label: tr("规划者立即审核", "Planner Instant Review"),
+                label: tr("审核者立即审核", "Reviewer Instant Check"),
                 icon: "shield",
                 fn: () => {
                   reviewBlockedSubagentInstant(
@@ -256,14 +265,14 @@ function buildItems(p, git) {
                   ).then((res) => {
                     if (res?.decision === "approve" && res?.applied) {
                       notify({
-                        title: tr("规划者审核通过并已放行", "Planner approved & executed"),
+                        title: tr("审核者通过并已放行", "Reviewer approved & executed"),
                         body: res.reason || tr("子智能体已恢复执行", "Sub-agent resumed execution"),
                         level: "success",
                         timeout: 3000,
                       });
                     } else if (res?.decision === "reject" && res?.applied) {
                       notify({
-                        title: tr("规划者审核已拒绝", "Planner rejected"),
+                        title: tr("审核者已拒绝", "Reviewer rejected"),
                         body: res.reason || tr("已拒绝并引导修正", "Rejected and steered sub-agent"),
                         level: "warning",
                         timeout: 3400,
@@ -434,7 +443,7 @@ function buildItems(p, git) {
           icon: "file-text",
           fn: () => dispatch("export"),
         },
-        ...(s.cwd && !machine
+        ...(s.cwd && !machine && !wsl
           ? [
               {
                 label: tr("在资源管理器中打开目录", "Open Folder in Explorer"),
@@ -496,7 +505,7 @@ function buildItems(p, git) {
             : []),
           { sep: true },
           copyPathItem,
-          ...(!on ? [{ label: tr("在资源管理器中打开", "Open in Explorer"), icon: "folder-open", fn: () => openInExplorer(absPath, on) }] : []),
+          ...(!on && !wsl ? [{ label: tr("在资源管理器中打开", "Open in Explorer"), icon: "folder-open", fn: () => openInExplorer(absPath, on) }] : []),
         ];
       }
 
@@ -571,7 +580,7 @@ function buildItems(p, git) {
           : []),
         { sep: true },
         copyPathItem,
-        ...(!on ? [{ label: tr("在资源管理器中打开", "Open in Explorer"), icon: "folder-open", fn: () => openInExplorer(root, on) }] : []),
+        ...(!on && !wsl ? [{ label: tr("在资源管理器中打开", "Open in Explorer"), icon: "folder-open", fn: () => openInExplorer(root, on) }] : []),
       ];
     }
 
@@ -593,13 +602,16 @@ function shortcut(name, args) {
   if (!name) return "";
   const value = args && Object.values(args)[0];
   const k = keys().find((b) => b.section === "global" && (b.action === name || b.action === `${name}:${value}`));
-  return k ? k.keys : "";
+  return k ? formatShortcutLabel(k.keys) : "";
 }
 
 export default class PlusMenu extends View {
   init(_props, cx) {
     this.at = 0;
     this.git = null;
+    this.showColors = false;
+    this.colorAt = -1;
+    this.scroll = ScrollHandle.new();
     this.handle = cx.focus_handle();
     this.handle.focus();
     if (checking()) return;
@@ -614,24 +626,61 @@ export default class PlusMenu extends View {
     }
   }
 
-  choose(idx, cx) {
-    const items = buildItems(props(), this.git).filter((it) => !it.sep);
-    const it = items[idx];
+  choose(it, cx) {
     if (!it) return;
+    if (it.colorPicker) {
+      this.showColors = !this.showColors;
+      this.colorAt = -1;
+      return;
+    }
     closeOverlay(props()?.overlay);
     if (it.fn) it.fn(cx);
     else if (it.overlay) openOverlay(it.overlay);
     else if (it.cmd) run(it.cmd, it.args ?? {});
   }
 
+  chooseColor(token) {
+    const p = props();
+    const id = p?.target?.id;
+    if (spaces().some((s) => s.id === id)) {
+      setShared("space.colors", { ...(shared("space.colors") ?? {}), [id]: token });
+    }
+    closeOverlay(p?.overlay);
+  }
+
+  swatches(t, spaceId) {
+    const selected = shared("space.colors")?.[spaceId] ?? DEFAULT_SPACE_COLOR;
+    const letters = safeLayoutOptions().space_marks !== "color";
+    return h_flex().h(33).px(6).gap(3).items_center().children(
+      SPACE_MARK_PALETTE.map(([token, zh, en], i) => {
+        const fill = spaceMarkFill(t, token, letters);
+        return h_flex()
+          .id(`swatch-${token}`)
+          .size(28)
+          .flex_none()
+          .items_center()
+          .justify_center()
+          .rounded(5)
+          .tooltip(tr(zh, en))
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover))
+          .when(i === this.colorAt, (el) => el.bg(t.selected))
+          .on_click(() => this.chooseColor(token))
+          .child(h_flex().size(16).items_center().justify_center().rounded(4).bg(fill)
+            .when(token === selected, (el) => el.child(svg("mods/plus-menu/assets/check.svg").size(11).text_color(spaceMarkInk(fill)))));
+      }),
+    );
+  }
+
   render() {
     const t = theme();
-    const raw = buildItems(props(), this.git);
+    const p = props();
+    const raw = buildItems(p, this.git);
     const actionItems = raw.filter((it) => !it.sep);
     if (this.at >= actionItems.length) this.at = Math.max(0, actionItems.length - 1);
     let actionIdx = -1;
     const sepCount = raw.length - actionItems.length;
-    const contentH = 10 + actionItems.length * 30 + sepCount * 9;
+    const contentH = 10 + actionItems.length * 30 + sepCount * 9 + (this.showColors ? 33 : 0);
     const menuH = Math.min(420, Math.max(40, contentH));
 
     return v_flex()
@@ -642,13 +691,30 @@ export default class PlusMenu extends View {
       .p(5)
       .bg(t.popover)
       .text_size(12.8)
-      .when(contentH > 420, (el) => el.overflow_y_scrollbar())
+      .when(contentH > 420, (el) => el.overflow_y_scrollbar().track_scroll(this.scroll))
       .on_key_down((e, cx) => {
-        if (e.key === "down") this.at = (this.at + 1) % Math.max(1, actionItems.length);
-        else if (e.key === "up") this.at = (this.at + Math.max(1, actionItems.length) - 1) % Math.max(1, actionItems.length);
-        else if (e.key === "enter") this.choose(this.at, cx);
-        else if (e.key === "escape") closeOverlay(props()?.overlay);
-        else return;
+        if (e.key === "down" || e.key === "up") {
+          const count = Math.max(1, actionItems.length);
+          this.at = (this.at + (e.key === "down" ? 1 : count - 1)) % count;
+          this.colorAt = -1;
+          this.scroll.scroll_to_item(raw.indexOf(actionItems[this.at]));
+        } else if (this.showColors && (e.key === "left" || e.key === "right")) {
+          const count = SPACE_MARK_PALETTE.length;
+          const forward = e.key === "right";
+          this.at = actionItems.findIndex((it) => it.colorPicker);
+          this.colorAt = this.colorAt < 0 ? (forward ? 0 : count - 1) : (this.colorAt + (forward ? 1 : count - 1)) % count;
+          this.scroll.scroll_to_item(raw.indexOf(actionItems[this.at]));
+        } else if (e.key === "enter") {
+          const item = actionItems[this.at];
+          if (this.showColors && this.colorAt >= 0) this.chooseColor(SPACE_MARK_PALETTE[this.colorAt][0]);
+          else this.choose(item, cx);
+          if (item?.colorPicker && this.showColors) this.scroll.scroll_to_item(raw.indexOf(item));
+        } else if (e.key === "escape") {
+          if (this.showColors) {
+            this.showColors = false;
+            this.colorAt = -1;
+          } else closeOverlay(p?.overlay);
+        } else return;
         cx.stop_propagation();
         cx.notify();
       })
@@ -660,7 +726,7 @@ export default class PlusMenu extends View {
           actionIdx++;
           const idx = actionIdx;
           const sc = shortcut(it.shortcutCmd ?? it.cmd, it.args);
-          return h_flex()
+          const row = h_flex()
             .id(`pmi-${idx}`)
             .h(30)
             .flex_none()
@@ -673,10 +739,21 @@ export default class PlusMenu extends View {
             .text_color(it.danger ? t.ansi1 : t.foreground)
             .when(idx === this.at, (el) => el.bg(t.selected))
             .hover((s) => s.bg(t.hover))
-            .on_click((_e, cx) => this.choose(idx, cx))
+            .on_click((_e, cx) => {
+              this.at = idx;
+              this.choose(it, cx);
+              if (it.colorPicker && this.showColors) this.scroll.scroll_to_item(rawIdx);
+              cx.notify();
+            })
             .child(svg(`mods/plus-menu/assets/${it.icon || "terminal"}.svg`).size(13.5).flex_none().text_color(it.danger ? t.ansi1 : t.muted))
             .child(div().flex_1().min_w(0).truncate().child(it.label))
-            .when(Boolean(sc), (el) => el.child(div().text_size(11).text_color(t.dim).child(sc)));
+            .when(Boolean(sc), (el) => el.child(div().text_size(11).text_color(t.dim).child(sc)))
+            .when(it.colorPicker, (el) => el.child(
+              svg(`mods/plus-menu/assets/chevron-${this.showColors ? "down" : "right"}.svg`).size(11).flex_none().text_color(t.dim),
+            ));
+          return it.colorPicker && this.showColors
+            ? v_flex().flex_none().child(row).child(this.swatches(t, p.target?.id))
+            : row;
         }),
       );
   }

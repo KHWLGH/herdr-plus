@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, agents, theme, run, window, keys, panes, shared, setShared, nextCommand, checking } from "herdr";
-import { effectiveSpaceFolder, shortPath, withAlpha } from "./shared/utils.js";
+import { spaces, agents, theme, run, window, panes, shared, setShared, nextCommand, checking, openOverlay } from "herdr";
+import { activeWslDistro, effectiveSpaceFolder, SETTINGS_OVERLAY, shortPath, withAlpha } from "./shared/utils.js";
 import { setLang, toggleLang, tr } from "./shared/i18n.js";
 import { getHerdStatus } from "./shared/herd-client.js";
 import { backoffMultiplier, isWindowVisible, recordTimerTick, withBgSlot } from "./shared/perf-guard.js";
@@ -102,24 +102,6 @@ export default class PlusStatus extends View {
     }
   }
 
-  hint() {
-    const mac = window()?.platform === "macos";
-    const mod = {
-      cmd: mac ? "⌘" : "Ctrl+",
-      ctrl: mac ? "⌃" : "Ctrl+",
-      shift: mac ? "⇧" : "Shift+",
-      alt: mac ? "⌥" : "Alt+",
-      option: mac ? "⌥" : "Alt+",
-    };
-    const b = keys().find(
-      (k) => k.section === "global" && (k.action === "mod.open:plus-palette" || k.action === "app.palette"),
-    );
-    const parts = b && b.keys.endsWith("--") ? [...b.keys.slice(0, -2).split("-"), "-"] : b?.keys.split("-");
-    const key = parts && parts.map((p) => mod[p.toLowerCase()] ?? p.toUpperCase()).join("");
-    const title = tr("命令面板", "Command Palette");
-    return key ? `${key}  ${title}` : title;
-  }
-
   renderHerdBadge(t, activeMachine) {
     const h = this.herd ?? shared("plus.herd.summary");
     if (!h?.joined) return null;
@@ -177,6 +159,7 @@ export default class PlusStatus extends View {
   render() {
     const t = theme();
     const space = spaces().find((s) => s.active);
+    const distro = space?.machine ? null : activeWslDistro();
     const ps = panes();
     const folder = effectiveSpaceFolder(space, ps);
     const list = agents();
@@ -209,6 +192,19 @@ export default class PlusStatus extends View {
           .child(svg(`mods/plus-status/assets/${space?.machine ? "server" : "monitor"}.svg`).size(12.5))
           .child(space?.machine ?? tr("本机", "Local")),
       )
+      .when(Boolean(distro), (el) => el.child(
+        h_flex()
+          .id("status-wsl")
+          .h(20)
+          .px(6)
+          .items_center()
+          .rounded(5)
+          .bg(t.raised)
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_click(() => openOverlay({ mod: "plus-settings", kind: "dialog", ...SETTINGS_OVERLAY, props: { section: "machines" } }))
+          .child(`WSL · ${distro}`),
+      ))
       .when(Boolean(herdPill), (el) => el.child(herdPill))
       .when(Boolean(space?.branch), (el) => el.child(label("branch", space.branch)))
       .when(Boolean(folder), (el) =>
@@ -230,16 +226,6 @@ export default class PlusStatus extends View {
           .when(needs > 0, (el) =>
             el.child(div().text_color(t.blocked).child(tr(`· ${needs} 待确认`, `· ${needs} waiting`))),
           ),
-      )
-      .child(div().flex_1())
-      .child(
-        div()
-          .id("palette")
-          .text_color(t.dim)
-          .cursor_pointer()
-          .hover((s) => s.text_color(t.foreground))
-          .on_click(() => run("mod.open", { name: "plus-palette" }))
-          .child(this.hint()),
       );
   }
 }

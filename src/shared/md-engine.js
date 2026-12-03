@@ -1,6 +1,6 @@
 import * as fs from "fs/promises";
 import { appHome, exec, readTextFile } from "herdr";
-import { execPwsh, isWindows, joinPath, toNativePath, toSlash } from "./utils.js";
+import { execPwsh, isWindowsExec, joinPath, toNativePath, toSlash } from "./utils.js";
 import { tr } from "./i18n.js";
 import { lruSet } from "./perf-guard.js";
 
@@ -127,19 +127,24 @@ export function parseImageDimensions(u8, ext, utf8Text = null) {
   try {
     if (lower === "svg") {
       const txt = utf8Text ?? bytesToAscii(u8, 12288);
-      const openSvg = /<svg\b[^>]*>/i.exec(txt)?.[0] ?? txt;
-      const vb = /viewBox\s*=\s*["']\s*[-+\d.]+[\s,]+[-+\d.]+[\s,]+([\d.]+)[\s,]+([\d.]+)/i.exec(openSvg);
-      const wM = /\bwidth\s*=\s*["']\s*([\d.]+)(?:px)?\s*["']/i.exec(openSvg);
-      const hM = /\bheight\s*=\s*["']\s*([\d.]+)(?:px)?\s*["']/i.exec(openSvg);
-      const wNum = wM ? Number(wM[1]) : 0;
-      const hNum = hM ? Number(hM[1]) : 0;
+      const openSvg = /<svg(?=[\s>])(?:"[^"]*"|'[^']*'|[^'">])*>/i.exec(txt.replace(/<!--[\s\S]*?-->/g, ""))?.[0] ?? "";
+      const attrs = new Map();
+      for (const match of openSvg.matchAll(/\s([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+        attrs.set(match[1].toLowerCase(), (match[2] ?? match[3]).trim());
+      }
+      const viewBox = (attrs.get("viewbox") ?? "").split(/[\s,]+/).map(Number);
+      const [, , vw, vh] = viewBox;
+      const pixels = (key) => Number(/^([\d.]+)(?:px)?$/i.exec(attrs.get(key) ?? "")?.[1]) || 0;
+      const wNum = pixels("width");
+      const hNum = pixels("height");
       if (wNum > 0 && hNum > 0) return { width: Math.round(wNum), height: Math.round(hNum) };
-      if (vb && Number(vb[1]) > 0 && Number(vb[2]) > 0) {
-        const vw = Number(vb[1]);
-        const vh = Number(vb[2]);
+      if (viewBox.length === 4 && viewBox.every(Number.isFinite) && vw > 0 && vh > 0) {
+        if (attrs.get("width")?.endsWith("%") || attrs.get("height")?.endsWith("%")) {
+          return { width: Math.max(1, Math.round(vw)), height: Math.max(1, Math.round(vh)) };
+        }
         if (wNum > 0) return { width: Math.round(wNum), height: Math.max(1, Math.round((wNum * vh) / vw)) };
         if (hNum > 0) return { width: Math.max(1, Math.round((hNum * vw) / vh)), height: Math.round(hNum) };
-        return { width: Math.round(vw), height: Math.round(vh) };
+        return { width: Math.max(1, Math.round(vw)), height: Math.max(1, Math.round(vh)) };
       }
       return { width: 800, height: 420 };
     }
@@ -237,7 +242,7 @@ function safeDecodeLocalPath(raw) {
 }
 
 async function copyLocalFileBinary(srcPath, dstPath) {
-  if (isWindows()) {
+  if (isWindowsExec(null)) {
     const srcWin = toNativePath(srcPath);
     const dstWin = toNativePath(dstPath);
     const hasCmdMeta = /[&^%!<>|]/.test(srcWin) || /[&^%!<>|]/.test(dstWin);
@@ -270,7 +275,7 @@ async function writeBase64Binary(cleanB64, dstPath) {
   const b64Path = `${dstPath}.b64`;
   await fs.writeFile(b64Path, cleanB64);
   try {
-    if (isWindows()) {
+    if (isWindowsExec(null)) {
       const b64Win = toNativePath(b64Path);
       const dstWin = toNativePath(dstPath);
       const cr = await exec("certutil", ["-f", "-decode", b64Win, dstWin], { timeout: 20000 }).catch(() => null);
@@ -329,7 +334,7 @@ async function downloadRemoteUrl(url, cacheDir, hash, guessedExt) {
   // Fast zero-subprocess path for SVG / badge URLs via built-in fetch()
   const likelySvg =
     guessedExt === "svg" ||
-    /img\.shields\.io|badgen\.net|badge\.fury\.io|shields\.io\/badge/i.test(url);
+    /img\.shields\.io|badgen\.net|badge\.fury\.io|shields\.io\/badge|readme-typing-svg|capsule-render|github-readme-stats|github-readme-streak-stats|streak-stats\.demolab\.com|github-profile-trophy|skillicons\.dev|go-skill-icons|contrib\.rocks|star-history\.com|komarev\.com|visitor-badge|hits\.seeyoufarm\.com|raw\.githubusercontent\.com\/[^?#]*\.svg(?:[?#]|$)/i.test(url);
   if (likelySvg && typeof fetch === "function") {
     try {
       const resp = await fetch(url, {
@@ -362,7 +367,8 @@ async function downloadRemoteUrl(url, cacheDir, hash, guessedExt) {
   }
 
   const tmpPath = `${cacheDir}/${CACHE_VER}_url_${hash}.dl.tmp`;
-  const curlCmd = isWindows() ? "curl.exe" : "curl";
+  const windowsExec = isWindowsExec(null);
+  const curlCmd = windowsExec ? "curl.exe" : "curl";
   let downloaded = false;
   let lastErr = "";
 
@@ -381,7 +387,7 @@ async function downloadRemoteUrl(url, cacheDir, hash, guessedExt) {
         "-A",
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 HerdrPlus/1.0",
         "-o",
-        isWindows() ? toNativePath(tmpPath) : tmpPath,
+        windowsExec ? toNativePath(tmpPath) : tmpPath,
         url,
       ],
       { timeout: 32000 },
@@ -392,7 +398,7 @@ async function downloadRemoteUrl(url, cacheDir, hash, guessedExt) {
     lastErr = String(e?.message ?? e);
   }
 
-  if (!downloaded && isWindows()) {
+  if (!downloaded && windowsExec) {
     const dstWin = toNativePath(tmpPath).replace(/'/g, "''");
     const urlEsc = url.replace(/'/g, "''");
     const ps = `$ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -TimeoutSec 25 -Uri '${urlEsc}' -OutFile '${dstWin}'`;
@@ -794,6 +800,7 @@ export {
   GITHUB_EMOJI,
   githubSlug,
   isDarkColorHex,
+  measureDisplayWidth,
   needsRichInlineRenderer,
   parseCssColorChip,
   parseInlineTokens,

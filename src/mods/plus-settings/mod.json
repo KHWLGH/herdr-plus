@@ -1,7 +1,7 @@
 {
   "place": "none",
   "title": "设置",
-  "overlay": { "kind": "dialog", "width": 780, "height": 620 },
+  "overlay": { "kind": "dialog", "width": 880, "height": 620 },
   "palette": [
     {
       "title": "打开设置（外观 / 远程主机 / 提示音 / 更新 / 隐私）",

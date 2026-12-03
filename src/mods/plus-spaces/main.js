@@ -1,15 +1,23 @@
-import { View, div, svg } from "gpui-kit";
+import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, layout, checking } from "herdr";
+import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, layout, checking, keys, window } from "herdr";
 import {
   baseName,
   createSpaceWithNewTab,
+  DEFAULT_SIDEBAR_WIDTH,
+  DEFAULT_SPACE_COLOR,
   effectiveSpaceFolder,
   findLayoutNode,
+  formatShortcutLabel,
+  isWslMode,
   openEmptyTabInSpace,
   openInExplorer,
   safeLayoutOptions,
   setSpaceFolderOverride,
+  SETTINGS_OVERLAY,
+  SPACE_MARK_PALETTE,
+  spaceMarkFill,
+  spaceMarkInk,
   toSlash,
   withAlpha,
 } from "./shared/utils.js";
@@ -48,11 +56,13 @@ async function both(a, b) {
   return done.map((d) => d.value);
 }
 
-const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
 const EMOJI = /^(?:[#*0-9]\uFE0F?\u20E3|\p{Regional_Indicator}{2}|(?:\p{Emoji_Presentation}|(?=[\u{1F000}-\u{1FFFF}])\p{Extended_Pictographic}|\p{Extended_Pictographic}(?=\uFE0F)|\p{Emoji_Modifier_Base}(?=\p{Emoji_Modifier}))\uFE0F?[\p{Emoji_Modifier}\u{E0020}-\u{E007F}]*(?:\u200D\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?)*)(?![\p{Grapheme_Extend}\p{Emoji_Modifier}\u200D])/u;
 function spaceAvatar(name) {
   return EMOJI.exec(name)?.[0] ?? ([...name][0]?.toUpperCase() ?? "?");
 }
+const letterMark = (name, fill, size, textSize) =>
+  h_flex().size(size).flex_none().rounded(5).bg(fill).items_center().justify_center()
+    .text_size(textSize).font_bold().text_color(spaceMarkInk(fill)).child(spaceAvatar(name));
 
 export function glyph(status) {
   return status === "blocked" || status === "done" ? "●" : "·";
@@ -569,8 +579,12 @@ export default class PlusSpaces extends View {
     const ms = machines();
     const rows = this.ordered(sp, ps, ms);
     const fromIndex = this.pressed === null ? -1 : sp.findIndex((s) => s.id === this.pressed);
-    const rowContext = { ps, colors, fromIndex };
-    const draw = (r) => (collapsed ? this.compact(r, t) : this.row(r, t, rowContext));
+    const letters = safeLayoutOptions().space_marks !== "color";
+    const rowContext = { ps, fromIndex, letters, wsl: isWslMode() };
+    const draw = (r) => {
+      const fill = spaceMarkFill(t, colors[r.w.id], letters);
+      return collapsed ? this.compact(r, t, fill, letters) : this.row(r, t, fill, rowContext);
+    };
     this.activeAt = -1;
     let before = 0;
     const remote = [...new Set([...rows.map((r) => r.w.machine).filter(Boolean), ...this.machines.map((m) => m.name), ...Object.keys(this.reconnecting)])].sort();
@@ -638,7 +652,7 @@ export default class PlusSpaces extends View {
         .hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => {
           if (collapsed && login) {
-            openOverlay({ mod: "plus-settings", kind: "dialog", width: 780, height: 620, props: { section: "machines" } });
+            openOverlay({ mod: "plus-settings", kind: "dialog", ...SETTINGS_OVERLAY, props: { section: "machines" } });
             return;
           }
           folded ? this.folded.delete(m) : this.folded.add(m);
@@ -825,12 +839,12 @@ export default class PlusSpaces extends View {
       .when(g.behind > 0, (el) => el.child(div().flex_none().text_color(t.ansi1).child(`\u2193${g.behind}`)));
   }
 
-  row({ w, i, g, tree }, t, { ps, colors, fromIndex }) {
+  row({ w, i, g, tree }, t, fill, { ps, fromIndex, letters, wsl }) {
     const on = w.active;
     const hovered = this.hoveredRow === w.id;
     const folder = effectiveSpaceFolder(w, ps);
-    const color = colors[w.id] ?? "ansi6";
-    const fill = color.startsWith("#") ? color : (MARK[color] ?? t[color]);
+    const emoji = EMOJI.exec(w.name)?.[0];
+    const name = emoji && !tree ? w.name.slice(emoji.length).trimStart() || w.name : w.name;
     const quickBtn = (id, iconName, tip, fn) =>
       div()
         .id(id)
@@ -912,36 +926,22 @@ export default class PlusSpaces extends View {
           .gap(8)
           .items_center()
           .when(Boolean(tree), (el) => el.pl(22).child(svg("mods/plus-spaces/assets/branch.svg").size(13).flex_none().text_color(t.dim)))
-          .when(!tree && safeLayoutOptions().space_marks === "color", (el) =>
+          .when(!tree && letters, (el) => el.child(letterMark(w.name, fill, 18, 10.5)))
+          .when(!tree && !letters, (el) =>
             el.child(
               h_flex()
-                .size(18)
+                .w(16)
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .child(div().size(8).rounded_full().bg(fill)),
+                .child(emoji ? div().text_size(13).child(emoji) : div().size(9).rounded(3).bg(fill)),
             ),
           )
-          .when(!tree && safeLayoutOptions().space_marks !== "color", (el) =>
-            el.child(
-              h_flex()
-                .size(18)
-                .flex_none()
-                .rounded(5)
-                .bg(fill)
-                .items_center()
-                .justify_center()
-                .text_size(10.5)
-                .font_bold()
-                .text_color("#ffffff")
-                .child(spaceAvatar(w.name)),
-            ),
-          )
-          .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(t.foreground).tooltip(folder).child(w.name))
+          .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(t.foreground).tooltip(folder).child(name))
           .when(hovered, (el) =>
             el
               .child(div().flex_1())
-              .when(Boolean(folder) && !w.machine, (x) =>
+              .when(Boolean(folder) && !w.machine && !wsl, (x) =>
                 x.child(quickBtn(`sp-exp-${w.id}`, "folder-open", tr("在资源管理器打开", "Open in Explorer"), () => openInExplorer(folder, w.machine))),
               )
               .child(quickBtn(`sp-newtab-${w.id}`, "plus", tr("在此工作区新建标签", "New tab in this workspace"), () => run("tab.new", { space: w.id, ...(folder ? { folder } : {}) }))),
@@ -950,7 +950,11 @@ export default class PlusSpaces extends View {
       );
   }
 
-  compact({ w, i }, t) {
+  compact({ w }, t, fill, letters) {
+    const emoji = EMOJI.exec(w.name)?.[0];
+    const mark = letters
+      ? letterMark(w.name, fill, 18, 10.5)
+      : emoji ? div().text_size(14).child(emoji) : div().size(12).rounded(4).bg(fill).opacity(w.active ? 1 : 0.75);
     return railCell(
       h_flex()
         .id(`space-${w.id}`)
@@ -962,16 +966,49 @@ export default class PlusSpaces extends View {
         .items_center()
         .when(w.active, (el) => el.bg(t.selected))
         .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
+        .tooltip(w.name)
         .on_click(() => run("space.select", { id: w.id }))
-        .child(div().text_color(w.active ? t.foreground : t.muted).child(String(i + 1)))
-        .child(div().absolute().right(5).text_color(tone(t, w.status)).child(glyph(w.status))),
+        .on_mouse_down("right", (_e, cx) => {
+          cx.stop_propagation();
+          this.menu(w);
+        })
+        .child(mark)
+        .child(div().absolute().right(2).text_size(10).text_color(tone(t, w.status)).child(glyph(w.status))),
     );
+  }
+
+  search(t, mac, width) {
+    const b = keys().find(
+      (k) => k.section === "global" && (k.action === "mod.open:plus-palette" || k.action === "app.palette"),
+    );
+    const hint = formatShortcutLabel(b?.keys, mac);
+    return h_flex()
+      .id("sheet-search")
+      .h(28)
+      .flex_1()
+      .min_w(0)
+      .items_center()
+      .px(9)
+      .gap(8)
+      .rounded(7)
+      .bg(t.hover)
+      .text_color(t.dim)
+      .hover((s) => s.bg(t.selected).text_color(t.foreground))
+      .cursor_pointer()
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click(() => run("mod.open", { name: "plus-palette" }))
+      .child(image("frame/welcome/herdr.png").size(16).rounded(4).flex_none())
+      .child(div().flex_1().min_w(0).truncate().text_size(12.5).child(tr("搜索或运行", "Search or run")))
+      .when(Boolean(hint) && width >= 210, (el) => el.child(div().flex_none().text_size(11).child(hint)));
   }
 
   render() {
     const t = theme();
+    const w = window();
+    const mac = w?.platform === "macos";
+    const sidebarWidth = findLayoutNode(layout(), "sidebar")?.size?.px ?? DEFAULT_SIDEBAR_WIDTH;
     const collapsed = narrow();
-    const palette = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
+    const searchRow = mac && !collapsed && !w?.fullscreen;
     const sp = spaces();
     const ps = panes();
     const colors = shared("space.colors") ?? {};
@@ -981,7 +1018,7 @@ export default class PlusSpaces extends View {
     for (const p of sp) {
       if (kept[p.id] || p.name === "~") continue;
       const uses = (c) => Object.values(kept).filter((v) => v === c).length;
-      kept[p.id] = palette.reduce((best, c) => (uses(c) < uses(best) ? c : best));
+      kept[p.id] = SPACE_MARK_PALETTE.reduce((best, [c]) => (uses(c) < uses(best) ? c : best), DEFAULT_SPACE_COLOR);
       changed = true;
     }
     if (changed) setShared("space.colors", kept);
@@ -997,6 +1034,13 @@ export default class PlusSpaces extends View {
       .min_h(0)
       .bg(t.chrome)
       .text_size(13)
+      .on_window_mouse_move((e, cx) => {
+        if (e.pressed_button !== "left" && this.pressed !== null) {
+          this.pressed = this.over = null;
+          cx.notify();
+        }
+      })
+      .when(searchRow, (el) => el.child(h_flex().flex_none().px(8).child(this.search(t, mac, sidebarWidth))))
       .child(
         h_flex()
           .h(31)
@@ -1043,7 +1087,7 @@ export default class PlusSpaces extends View {
             }
           })
           .on_mouse_up("left", (_e, cx) => {
-            this.pressed = null;
+            this.pressed = this.over = null;
             cx.notify();
           })
           .children(list),

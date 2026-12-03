@@ -1,5 +1,5 @@
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, ScrollHandle, Popup } from "gpui-base";
 import {
   agents,
   terminals,
@@ -36,20 +36,29 @@ import {
   recordTimerTick,
   withBgSlot,
 } from "./shared/perf-guard.js";
+import { daemonHcKeys, daemonHcList, daemonHcRead, resetReviewerWorker } from "./shared/herd-client.js";
 import {
   checkCliCollabSkills,
+  COLLAB_REVIEW_HISTORY_KEY,
   findInstalledAgent,
   getCollabRoles,
-  isAutoPlannerReviewEnabled,
+  isReviewerEnabled,
   launchPlannerTab,
+  loadCliModels,
+  normalizeCliKey,
   reviewBlockedSubagentInstant,
   sendMessageToTerminal,
-  setAutoPlannerReviewEnabled,
   setCollabRoles,
+  setReviewerEnabled,
   spawnSubagentWorker,
   syncCliCollabSkills,
   syncHcTemplates,
 } from "./shared/cli-collab.js";
+import {
+  createPopupToggleGuard,
+  renderRoleConfigPopover,
+  renderRoleTriggerCard,
+} from "./shared/collab-picker.js";
 
 const I = (name) => `mods/plus-subagents/assets/${name}.svg`;
 const KNOWN_CACHE_KEY = "new-menu.agents";
@@ -71,7 +80,7 @@ function cliIcon(program, size, color) {
 function inferRole(t) {
   const roleLabel = String(t.labels?.role || "").toLowerCase();
   if (t.template === "executor" || roleLabel === "executor") return { key: "executor", zh: "执行者", en: "Executor" };
-  if (t.template === "explorer" || roleLabel === "explorer") return { key: "explorer", zh: "浏览者", en: "Explorer" };
+  if (t.template === "reviewer" || roleLabel === "reviewer") return { key: "reviewer", zh: "审核者", en: "Reviewer" };
   if (t.parent) return { key: "sub", zh: "子智能体", en: "Sub-agent" };
   if (t.hasChildren || String(t.name || "").startsWith("规划") || String(t.name || "").startsWith("Planner")) {
     return { key: "planner", zh: "规划者", en: "Planner" };
@@ -99,13 +108,16 @@ export default class PlusSubagents extends View {
 
     this.scope = "workspace"; // "workspace" | "all"
     this.showFinished = false;
-    this.pickingRole = null; // "planner" | "executor" | "explorer" | null
+    this.pickingRole = null; // "planner" | "executor" | "reviewer" | null
+    this.popupGuard = createPopupToggleGuard();
     this.spawnOpen = false;
     this.spawnRole = "executor";
     this.spawnParent = "auto"; // "auto" | "none" | terminal address
     this.spawning = false;
     this.launchingPlanner = false;
     this.syncingSkills = false;
+    this.modelsLoading = false;
+    this.resettingReviewer = false;
     this.skillsState = { claude: false, agents: false };
 
     const activeMachine = spaces().find((s) => s.active)?.machine ?? null;
@@ -136,6 +148,7 @@ export default class PlusSubagents extends View {
     if (checking()) return;
 
     this.refreshInstalled(activeMachine, cx);
+    this.refreshModels(false, cx);
     if (isWindowVisible() && this.isVisible() && this.showFinished) this.refreshHcList(cx);
     cx.spawn(async (cx) => {
       this.skillsState = await checkCliCollabSkills();
@@ -149,10 +162,10 @@ export default class PlusSubagents extends View {
       this.refreshHcList(cx);
     });
 
-    cx.timer.every(2000, (cx) => {
+    cx.timer.every(1000, (cx) => {
       const addr = this.selectedAddr;
       if (!isWindowVisible() || !this.isVisible() || !addr || this.screenLoading) return;
-      if (Date.now() - this.lastScreenAt < 2000 * backoffMultiplier()) return;
+      if (Date.now() - this.lastScreenAt < 1000 * backoffMultiplier()) return;
       if (pressureLevel() >= 2 && this.screenAddr === addr && this.isCompact() && this.mobileStep === "list") return;
       const term = terminals().find((t) => t.address === addr);
       if (this.screenAddr !== addr) {
@@ -222,20 +235,48 @@ export default class PlusSubagents extends View {
     });
   }
 
+  refreshModels(forceRefresh = false, cx) {
+    if (this.modelsLoading) return;
+    this.modelsLoading = true;
+    cx.spawn(async (cx) => {
+      try {
+        await loadCliModels({ refresh: forceRefresh });
+      } catch {
+      } finally {
+        this.modelsLoading = false;
+        cx.notify();
+      }
+    });
+  }
+
   refreshHcList(cx) {
     if (this.hcListLoading || !isWindowVisible() || !this.isVisible()) return;
     this.hcListLoading = true;
     cx.spawn(async (cx) => {
       try {
-        const { skipped, value: r } = await withBgSlot(() => {
+        const { skipped, value: res } = await withBgSlot(async () => {
           if (!isWindowVisible() || !this.isVisible()) return;
           this.lastHcAt = Date.now();
-          return hc(["ls", "--all", "--json"]);
+          try {
+            const dRes = await daemonHcList(true);
+            if (dRes?.ok && Array.isArray(dRes.terminals)) {
+              return { daemon: true, terminals: dRes.terminals };
+            }
+          } catch {}
+          return await hc(["ls", "--all", "--json"]);
         }, { priority: "low", maxHoldMs: 8000, label: "subagents.ls" });
-        if (!skipped && r?.code === 0 && r.stdout.trim() && r.stdout !== this.hcListJson) {
-          const parsed = JSON.parse(r.stdout);
+        if (skipped || !res) return;
+        if (res.daemon) {
+          const nextJson = JSON.stringify(res.terminals);
+          if (nextJson !== this.hcListJson) {
+            this.allHcRecords = res.terminals;
+            this.hcListJson = nextJson;
+            cx.notify();
+          }
+        } else if (res.code === 0 && res.stdout.trim() && res.stdout !== this.hcListJson) {
+          const parsed = JSON.parse(res.stdout);
           this.allHcRecords = Array.isArray(parsed) ? parsed : (parsed.terminals ?? []);
-          this.hcListJson = r.stdout;
+          this.hcListJson = res.stdout;
           cx.notify();
         }
       } catch {
@@ -252,10 +293,16 @@ export default class PlusSubagents extends View {
       const prevText = this.screenText;
       const prevAddr = this.screenAddr;
       try {
-        const { skipped, value: r } = await withBgSlot(() => {
+        const { skipped, value: r } = await withBgSlot(async () => {
           if (this.selectedAddr !== addr || !isWindowVisible() || !this.isVisible()) return;
           this.lastScreenAt = Date.now();
-          return hc(["read", "--lines", "80", addr]);
+          try {
+            const dRes = await daemonHcRead(addr, 80);
+            if (dRes?.ok && typeof dRes.text === "string") {
+              return { code: 0, stdout: dRes.text, stderr: "" };
+            }
+          } catch {}
+          return await hc(["read", "--lines", "80", addr]);
         }, { priority: "normal", maxHoldMs: 8000, label: "subagents.read" });
         if (skipped || !r) return;
         if (this.selectedAddr === addr) {
@@ -320,9 +367,9 @@ export default class PlusSubagents extends View {
           a ||
             t.program?.agent ||
             t.template === "executor" ||
-            t.template === "explorer" ||
+            t.template === "reviewer" ||
             t.labels?.role === "executor" ||
-            t.labels?.role === "explorer",
+            t.labels?.role === "reviewer",
         ),
       });
     }
@@ -335,9 +382,9 @@ export default class PlusSubagents extends View {
         const isCollab =
           Boolean(r.parent) ||
           r.template === "executor" ||
-          r.template === "explorer" ||
+          r.template === "reviewer" ||
           r.labels?.role === "executor" ||
-          r.labels?.role === "explorer";
+          r.labels?.role === "reviewer";
         if (!isCollab) continue;
         map.set(addr, {
           address: addr,
@@ -385,10 +432,10 @@ export default class PlusSubagents extends View {
       if (!relevant) return false;
       if (this.scope === "workspace" && activeSpace) {
         if (r.resolvedSpaceId) return r.resolvedSpaceId === activeSpace.id;
-        // Include parentless executor/explorer workers whose cwd matches active workspace
+        // Include parentless executor/reviewer workers whose cwd matches active workspace
         const rcwd = (r.cwd || "").replace(/\\/g, "/").toLowerCase();
         if (wsFolder && rcwd) return rcwd === wsFolder || rcwd.startsWith(wsFolder + "/");
-        return r.template === "executor" || r.template === "explorer";
+        return r.template === "executor" || r.template === "reviewer";
       }
       return true;
     });
@@ -441,19 +488,22 @@ export default class PlusSubagents extends View {
 
   pickRole(role, cliKey, cx) {
     const machine = spaces().find((s) => s.active)?.machine ?? null;
-    setCollabRoles({ [role]: cliKey });
-    this.pickingRole = null;
+    const prev = getCollabRoles(this.installedAgents);
+    const cliChanged = normalizeCliKey(prev[role]) !== normalizeCliKey(cliKey);
+    const patch = {
+      [role]: cliKey,
+      ...(role === "reviewer" ? { reviewerEnabled: true } : {}),
+      ...(cliChanged ? { models: { [role]: "" } } : {}),
+    };
+    setCollabRoles(patch);
     cx.notify();
-    if (role === "executor" || role === "explorer") {
+    if (role === "executor" || role === "reviewer") {
       cx.spawn(async (cx) => {
         try {
           await syncHcTemplates({ installedAgents: this.installedAgents, on: machine });
           notify({
             title: tr("已同步 hc CLI 角色模板", "Synced hc CLI templates"),
-            body:
-              role === "explorer" && !cliKey
-                ? tr("已关闭浏览者角色", "Explorer role disabled")
-                : `${role} → ${cliKey}`,
+            body: `${role} → ${cliKey}`,
             level: "success",
             timeout: 2000,
           });
@@ -467,6 +517,60 @@ export default class PlusSubagents extends View {
         cx.notify();
       });
     }
+  }
+
+  pickRoleModel(role, modelId, cx) {
+    const machine = spaces().find((s) => s.active)?.machine ?? null;
+    setCollabRoles({ models: { [role]: modelId || "" } });
+    cx.notify();
+    if (role === "executor" || role === "reviewer") {
+      cx.spawn(async (cx) => {
+        try {
+          await syncHcTemplates({ installedAgents: this.installedAgents, on: machine });
+        } catch {}
+        cx.notify();
+      });
+    }
+  }
+
+  pickRoleEffort(role, effort, cx) {
+    const machine = spaces().find((s) => s.active)?.machine ?? null;
+    setCollabRoles({ efforts: { [role]: effort || "" } });
+    cx.notify();
+    if (role === "executor" || role === "reviewer") {
+      cx.spawn(async (cx) => {
+        try {
+          await syncHcTemplates({ installedAgents: this.installedAgents, on: machine });
+        } catch {}
+        cx.notify();
+      });
+    }
+  }
+
+  pickRoleMode(role, mode, cx) {
+    const machine = spaces().find((s) => s.active)?.machine ?? null;
+    setCollabRoles({ modes: { [role]: mode || "review" } });
+    cx.notify();
+    if (role === "executor") {
+      cx.spawn(async (cx) => {
+        try {
+          await syncHcTemplates({ installedAgents: this.installedAgents, on: machine });
+        } catch {}
+        cx.notify();
+      });
+    }
+  }
+
+  toggleReviewerRole(enabled, cx) {
+    const machine = spaces().find((s) => s.active)?.machine ?? null;
+    setReviewerEnabled(enabled);
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await syncHcTemplates({ installedAgents: this.installedAgents, on: machine });
+      } catch {}
+      cx.notify();
+    });
   }
 
   ensureScreenLoaded(cx) {
@@ -538,7 +642,7 @@ export default class PlusSubagents extends View {
           }
           this.refreshHcList(cx);
           notify({
-            title: tr(`已后台派发 ${this.spawnRole === "explorer" ? "浏览者" : "执行者"}`, `Spawned ${this.spawnRole}`),
+            title: tr(`已后台派发 ${this.spawnRole === "reviewer" ? "审核者" : "执行者"}`, `Spawned ${this.spawnRole}`),
             body: res.name,
             level: "success",
             timeout: 2400,
@@ -630,31 +734,52 @@ export default class PlusSubagents extends View {
   }
 
   renderRoleHeader(t, roles, compact) {
-    const rolePill = (role, label, selectedKey, allowOff = false) => {
-      const ag = selectedKey ? findInstalledAgent(this.installedAgents, selectedKey) : null;
+    const roleDropdown = (role, label, selectedKey, disabled = false) => {
       const open = this.pickingRole === role;
-      const name = ag ? ag.name : allowOff && !selectedKey ? tr("关闭", "Off") : selectedKey || "—";
-      return h_flex()
-        .id(`sa-role-${role}`)
-        .h(24)
-        .px(7)
-        .gap(4)
-        .flex_none()
-        .items_center()
-        .rounded(6)
-        .border_1()
-        .border_color(open ? t.accent : t.border)
-        .bg(open ? withAlpha(t.accent, "20") : t.raised)
-        .text_size(11)
-        .cursor_pointer()
-        .hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => {
+      const trigger = renderRoleTriggerCard({
+        t,
+        id: `sa-role-${role}`,
+        role,
+        roleLabel: label,
+        cliKey: selectedKey,
+        modelId: roles.models?.[role] || "",
+        effort: roles.efforts?.[role] ?? (role === "reviewer" ? "low" : ""),
+        mode: role === "reviewer" ? "decision" : roles.modes?.[role] || "review",
+        disabled,
+        open,
+        installedAgents: this.installedAgents,
+        compact,
+        assetFn: I,
+        onClick: (_e, cx) => {
+          if (!open && this.popupGuard.shouldIgnoreReopen(role)) return;
           this.pickingRole = open ? null : role;
           cx.notify();
-        })
-        .child(div().text_color(t.dim).child(label))
-        .when(Boolean(ag), (el) => el.child(cliIcon(ag, 11.5, t.foreground)))
-        .child(div().font_medium().text_color(ag ? t.foreground : t.dim).child(name));
+        },
+      });
+      return Popup.new(`sa-pop-${role}`, trigger).when(open, (el) =>
+        el.content(
+          renderRoleConfigPopover({
+            t,
+            idPrefix: "sa",
+            role,
+            roles,
+            installedAgents: this.installedAgents,
+            modelsLoading: this.modelsLoading,
+            assetFn: I,
+            onPickCli: (r, k, cx) => this.pickRole(r, k, cx),
+            onPickModel: (r, m, cx) => this.pickRoleModel(r, m, cx),
+            onPickEffort: (r, ef, cx) => this.pickRoleEffort(r, ef, cx),
+            onPickMode: (r, md, cx) => this.pickRoleMode(r, md, cx),
+            onToggleReviewer: (en, cx) => this.toggleReviewerRole(en, cx),
+            onRefreshModels: (force, cx) => this.refreshModels(force, cx),
+            onClose: (cx) => {
+              this.popupGuard.markClosed(role);
+              this.pickingRole = null;
+              cx.notify();
+            },
+          }),
+        ),
+      );
     };
 
     const skillsReady = this.skillsState.claude || this.skillsState.agents;
@@ -768,71 +893,16 @@ export default class PlusSubagents extends View {
             ),
           ),
       )
-      // Role Binding Row (Planner -> Executor + optional Explorer)
+      // Floating Dropdown Role Binding Row (Planner -> Executor + Reviewer)
       .child(
         h_flex()
           .gap(5)
           .flex_wrap()
           .items_center()
-          .child(rolePill("planner", tr("规划", "Plan"), roles.planner, false))
+          .child(roleDropdown("planner", tr("规划", "Plan"), roles.planner, false))
           .child(div().text_size(11).text_color(t.dim).child("→"))
-          .child(rolePill("executor", tr("执行", "Exec"), roles.executor, false))
-          .child(rolePill("explorer", tr("浏览", "Expl"), roles.explorer, true)),
-      )
-      // Inline CLI Picker when clicking a role pill
-      .when(Boolean(this.pickingRole), (box) =>
-        box.child(
-          h_flex()
-            .gap(5)
-            .flex_wrap()
-            .p(6)
-            .rounded(7)
-            .border_1()
-            .border_color(withAlpha(t.accent, "44"))
-            .bg(t.background)
-            .when(this.pickingRole === "explorer", (el) => {
-              const isOff = !roles.explorer;
-              return el.child(
-                h_flex()
-                  .id("sa-pick-off")
-                  .h(24)
-                  .px(7)
-                  .items_center()
-                  .rounded(5)
-                  .border_1()
-                  .border_color(isOff ? t.accent : t.border)
-                  .bg(isOff ? withAlpha(t.accent, "20") : t.raised)
-                  .text_size(11)
-                  .text_color(isOff ? t.foreground : t.muted)
-                  .cursor_pointer()
-                  .on_click((_e, cx) => this.pickRole("explorer", null, cx))
-                  .child(tr("关闭", "Off")),
-              );
-            })
-            .children(
-              this.installedAgents.map((a) => {
-                const cur = roles[this.pickingRole];
-                const active = Boolean(cur && findInstalledAgent([a], cur));
-                return h_flex()
-                  .id(`sa-pick-${a.key}`)
-                  .h(24)
-                  .px(7)
-                  .gap(4)
-                  .items_center()
-                  .rounded(5)
-                  .border_1()
-                  .border_color(active ? t.accent : t.border)
-                  .bg(active ? withAlpha(t.accent, "20") : t.raised)
-                  .text_size(11)
-                  .text_color(active ? t.foreground : t.muted)
-                  .cursor_pointer()
-                  .hover((s) => s.bg(t.hover))
-                  .on_click((_e, cx) => this.pickRole(this.pickingRole, a.key, cx))
-                  .child(cliIcon(a, 11.5, active ? t.accent : t.muted))
-                  .child(a.name);
-              }),
-            ),
-        ),
+          .child(roleDropdown("executor", tr("执行", "Exec"), roles.executor, false))
+          .child(roleDropdown("reviewer", tr("审核", "Rev"), roles.reviewer, !roles.reviewerEnabled)),
       )
       // Quick Action Row: Start Planner / Direct Spawn Sub-agent
       .child(
@@ -886,22 +956,47 @@ export default class PlusSubagents extends View {
               t,
               "sa-auto-review",
               "shield",
-              isAutoPlannerReviewEnabled()
-                ? tr("子体待审时自动带外即时审核（不占规划者队列）：已开启（点击关闭）", "Instant out-of-band Planner review on approval prompts: ON (click to disable)")
-                : tr("子体待审时自动带外即时审核（不占规划者队列）：已关闭（点击开启）", "Instant out-of-band Planner review on approval prompts: OFF (click to enable)"),
+              isReviewerEnabled()
+                ? tr("审核者自动门禁（快路径+常驻 Worker）：已开启（点击关闭）", "Reviewer auto-gate (fast-path + warm worker): ON (click to disable)")
+                : tr("审核者自动门禁：已关闭（点击开启）", "Reviewer auto-gate: OFF (click to enable)"),
               (_e, cx) => {
-                const next = !isAutoPlannerReviewEnabled();
-                setAutoPlannerReviewEnabled(next);
+                const next = !isReviewerEnabled();
+                this.toggleReviewerRole(next, cx);
                 notify({
                   title: next
-                    ? tr("已开启：子体待审时自动即时审核", "Enabled: Instant auto-review for blocked sub-agents")
-                    : tr("已关闭：子体待审自动即时审核", "Disabled: Instant auto-review for blocked sub-agents"),
+                    ? tr("已开启：审核者自动实时门禁", "Enabled: Reviewer instant auto-gate")
+                    : tr("已关闭：审核者自动门禁", "Disabled: Reviewer auto-gate"),
                   level: "info",
                   timeout: 2000,
                 });
-                cx.notify();
               },
-              { active: isAutoPlannerReviewEnabled() },
+              { active: isReviewerEnabled() },
+            ),
+          )
+          .child(
+            this.iconBtn(
+              t,
+              "sa-reset-reviewer",
+              "discard",
+              tr("重置常驻审核者上下文并清除临时会话", "Reset warm Reviewer context & clear retry locks"),
+              (_e, cx) => {
+                if (this.resettingReviewer) return;
+                this.resettingReviewer = true;
+                cx.notify();
+                cx.spawn(async (cx) => {
+                  try {
+                    await resetReviewerWorker();
+                    notify({
+                      title: tr("已重置审核者上下文", "Reviewer context reset"),
+                      level: "success",
+                      timeout: 1800,
+                    });
+                  } finally {
+                    this.resettingReviewer = false;
+                    cx.notify();
+                  }
+                });
+              },
             ),
           )
           .child(
@@ -942,22 +1037,22 @@ export default class PlusSubagents extends View {
                     })
                     .child(tr("执行者 (executor)", "Executor")),
                 )
-                .when(Boolean(roles.explorer), (el) =>
+                .when(Boolean(roles.reviewerEnabled), (el) =>
                   el.child(
                     div()
-                      .id("sa-sp-expl")
+                      .id("sa-sp-rev")
                       .px(7)
                       .py(2)
                       .rounded(5)
                       .text_size(11)
                       .cursor_pointer()
-                      .bg(this.spawnRole === "explorer" ? withAlpha(t.accent, "24") : t.raised)
-                      .text_color(this.spawnRole === "explorer" ? t.foreground : t.muted)
+                      .bg(this.spawnRole === "reviewer" ? withAlpha(t.accent, "24") : t.raised)
+                      .text_color(this.spawnRole === "reviewer" ? t.foreground : t.muted)
                       .on_click((_e, cx) => {
-                        this.spawnRole = "explorer";
+                        this.spawnRole = "reviewer";
                         cx.notify();
                       })
-                      .child(tr("浏览者 (explorer)", "Explorer")),
+                      .child(tr("审核者 (reviewer)", "Reviewer")),
                   ),
                 ),
             )
@@ -1223,6 +1318,19 @@ export default class PlusSubagents extends View {
 
     const screenText = this.screenAddr === node.address ? this.screenText : "";
     const lines = (screenText || tr("正在读取实时画面…", "Reading live screen…")).split("\n");
+    const reviewHist = shared(COLLAB_REVIEW_HISTORY_KEY);
+    const revRec = Array.isArray(reviewHist) ? reviewHist.find((x) => x.terminal === node.address) : null;
+    const revTiming = revRec?.elapsedMs ? (revRec.elapsedMs < 1000 ? `${revRec.elapsedMs}ms` : `${(revRec.elapsedMs / 1000).toFixed(1)}s`) : "";
+    const revBadgeText = revRec
+      ? revRec.fastPath
+        ? tr(`⚡ 快路径 ${revTiming}`, `⚡ Fast-path ${revTiming}`)
+        : revRec.decision === "approve"
+          ? tr(`已放行 ${revTiming}`, `Approved ${revTiming}`)
+          : revRec.decision === "reject"
+            ? tr(`已拒绝 ${revTiming}`, `Rejected ${revTiming}`)
+            : tr(`需确认`, `Escalated`)
+      : "";
+    const revBadgeColor = revRec?.decision === "approve" ? t.ansi2 : revRec?.decision === "reject" ? t.blocked : t.muted;
 
     return v_flex()
       .flex_1()
@@ -1274,6 +1382,19 @@ export default class PlusSubagents extends View {
                           .text_size(10)
                           .text_color(sm.color)
                           .child(sm.text),
+                      )
+                      .when(Boolean(revBadgeText), (el) =>
+                        el.child(
+                          div()
+                            .px(5)
+                            .py(1)
+                            .rounded(4)
+                            .bg(withAlpha(revBadgeColor, "18"))
+                            .text_size(10)
+                            .text_color(revBadgeColor)
+                            .tooltip(revRec?.reason || "")
+                            .child(revBadgeText),
+                        ),
                       ),
                   )
                   .child(
@@ -1335,24 +1456,24 @@ export default class PlusSubagents extends View {
                   node.status === "blocked" &&
                   (Boolean(node.parent) ||
                     node.template === "executor" ||
-                    node.template === "explorer" ||
+                    node.template === "reviewer" ||
                     node.labels?.role === "executor" ||
-                    node.labels?.role === "explorer"),
+                    node.labels?.role === "reviewer"),
                 (el) =>
                   el.child(
-                    actBtn("sa-act-planner-review", "shield", tr("规划者立即审核", "Planner Review"), (_e, cx) => {
+                    actBtn("sa-act-planner-review", "shield", tr("审核者立即审核", "Reviewer Check"), (_e, cx) => {
                       cx.spawn(async (cx) => {
                         const res = await reviewBlockedSubagentInstant(node, { force: true });
                         if (res?.decision === "approve" && res?.applied) {
                           notify({
-                            title: tr("规划者审核通过并已放行", "Planner approved & executed"),
+                            title: tr("审核者通过并已放行", "Reviewer approved & executed"),
                             body: res.reason || tr("子智能体已恢复执行", "Sub-agent resumed execution"),
                             level: "success",
                             timeout: 3000,
                           });
                         } else if (res?.decision === "reject" && res?.applied) {
                           notify({
-                            title: tr("规划者审核已拒绝", "Planner rejected"),
+                            title: tr("审核者已拒绝", "Reviewer rejected"),
                             body: res.reason || tr("已拒绝并引导修正", "Rejected and steered sub-agent"),
                             level: "warning",
                             timeout: 3400,
@@ -1378,8 +1499,12 @@ export default class PlusSubagents extends View {
                     tr("发送回车确认", "Send Enter"),
                     (_e, cx) => {
                       cx.spawn(async (cx) => {
-                        await hc(["keys", node.address, "enter"]);
-                        cx.timer.after(400, (cx) => this.refreshScreen(node.address, cx));
+                        try {
+                          await daemonHcKeys(node.address, ["enter"]);
+                        } catch {
+                          await hc(["keys", node.address, "enter"]);
+                        }
+                        cx.timer.after(300, (cx) => this.refreshScreen(node.address, cx));
                       });
                     },
                     { primary: true },
@@ -1539,7 +1664,7 @@ export default class PlusSubagents extends View {
 
     const { rows, all } = this.buildRecords();
     if (!this.selectedAddr || !all.some((x) => x.address === this.selectedAddr)) {
-      const firstSub = all.find((x) => Boolean(x.parent) || x.template === "executor" || x.template === "explorer");
+      const firstSub = all.find((x) => Boolean(x.parent) || x.template === "executor" || x.template === "reviewer");
       this.selectedAddr = firstSub?.address ?? all[0]?.address ?? null;
     }
     if (!checking() && visible) {

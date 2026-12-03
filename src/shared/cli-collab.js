@@ -1,24 +1,39 @@
 import { agents, exec, hc, home, knownAgents, notify, panes, run, setShared, shared, spaces, terminals, theme } from "herdr";
 import { effectiveSpaceFolder, execPwsh, isWindows, joinPath, normalizeHexColor, syncActiveDisplayTheme, toNativePath } from "./utils.js";
-import { daemonExePath } from "./herd-client.js";
+import {
+  daemonExePath,
+  daemonHcKeys,
+  daemonHcSend,
+  ensureDaemonRunning,
+  getCliModels,
+  postDaemonReview,
+  postDaemonSpawn,
+  prewarmReviewer,
+  syncReviewerConfig,
+} from "./herd-client.js";
 import { tr } from "./i18n.js";
 
 export const COLLAB_ROLES_KEY = "plus.collab.roles";
 export const COLLAB_SKILL_SYNCED_KEY = "plus.collab.skillSyncedAt";
-export const COLLAB_SKILL_VERSION = 4;
+export const COLLAB_SKILL_VERSION = 6;
 export const COLLAB_SKILL_VER_KEY = "plus.collab.skillVersion";
 export const COLLAB_TPL_SYNCED_KEY = "plus.collab.templatesSyncedAt";
+export const COLLAB_TPL_SIG_KEY = "plus.collab.templatesSig";
+export const COLLAB_SKILL_SIG_KEY = "plus.collab.skillSig";
 export const COLLAB_AUTO_REVIEW_KEY = "plus.collab.autoNotifyPlanner";
 export const COLLAB_BLOCKED_NOTIFIED_KEY = "plus.collab.blockedNotified";
 export const COLLAB_REVIEW_HISTORY_KEY = "plus.collab.reviewHistory";
+export const COLLAB_MODELS_CACHE_KEY = "plus.collab.cliModels";
 
-export function isAutoPlannerReviewEnabled() {
-  return shared(COLLAB_AUTO_REVIEW_KEY) !== false;
-}
-
-export function setAutoPlannerReviewEnabled(enabled) {
-  setShared(COLLAB_AUTO_REVIEW_KEY, Boolean(enabled));
-}
+export const EFFORT_LABELS = {
+  minimal: { zh: "极简", en: "Minimal" },
+  low: { zh: "低", en: "Low" },
+  medium: { zh: "中", en: "Medium" },
+  high: { zh: "高", en: "High" },
+  xhigh: { zh: "极高", en: "XHigh" },
+  max: { zh: "最大", en: "Max" },
+  ultra: { zh: "极致", en: "Ultra" },
+};
 
 const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -82,14 +97,99 @@ export function findInstalledAgent(installedAgents, key) {
   );
 }
 
+export function normalizeEffort(raw) {
+  const k = String(raw ?? "").trim().toLowerCase();
+  if (!k) return "";
+  if (["minimal", "low", "medium", "high", "xhigh", "max", "ultra"].includes(k)) return k;
+  return "";
+}
+
+export function normalizeRunMode(role, raw) {
+  if (role === "reviewer") return "decision";
+  const k = String(raw ?? "").trim().toLowerCase();
+  if (k === "full" || k === "bypass" || k === "full-access" || k === "fullaccess") return "full";
+  return "review";
+}
+
+function mapEffortForCli(cliKey, rawEffort) {
+  const eff = normalizeEffort(rawEffort);
+  if (!eff) return "";
+  if (cliKey === "claude" || cliKey === "antigravity") {
+    if (eff === "minimal") return "low";
+    if (eff === "ultra") return "max";
+  }
+  return eff;
+}
+
+function stripConflictingFlags(argv, { stripModel = false, stripEffort = false, stripMode = false } = {}) {
+  const out = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = String(argv[i] ?? "");
+    if (stripModel) {
+      if (a === "--model" || a === "-m") {
+        i++;
+        continue;
+      }
+      if (a.startsWith("--model=") || a.startsWith("-m=")) continue;
+    }
+    if (stripEffort) {
+      if (a === "--effort") {
+        i++;
+        continue;
+      }
+      if (a.startsWith("--effort=")) continue;
+      if ((a === "-c" || a === "--config") && i + 1 < argv.length && /^model_reasoning_effort\s*=/.test(String(argv[i + 1] ?? "").trim())) {
+        i++;
+        continue;
+      }
+      if (/^(?:-c|--config)=model_reasoning_effort=/.test(a)) continue;
+    }
+    if (stripMode) {
+      if (
+        a === "--permission-mode" ||
+        a === "--allowedTools" ||
+        a === "--allowed-tools" ||
+        a === "--disallowedTools" ||
+        a === "--disallowed-tools" ||
+        a === "-s" ||
+        a === "--sandbox" ||
+        a === "-a" ||
+        a === "--ask-for-approval" ||
+        a === "--mode"
+      ) {
+        i++;
+        continue;
+      }
+      if (
+        a.startsWith("--permission-mode=") ||
+        a.startsWith("--allowedTools=") ||
+        a.startsWith("--allowed-tools=") ||
+        a.startsWith("--disallowedTools=") ||
+        a.startsWith("--disallowed-tools=") ||
+        a.startsWith("-s=") ||
+        a.startsWith("--sandbox=") ||
+        a.startsWith("-a=") ||
+        a.startsWith("--ask-for-approval=") ||
+        a.startsWith("--mode=") ||
+        a === "--dangerously-skip-permissions" ||
+        a === "--dangerously-bypass-approvals-and-sandbox" ||
+        a === "--approve-for-me"
+      ) {
+        continue;
+      }
+    }
+    out.push(a);
+  }
+  return out;
+}
+
 /**
- * Pure CLI launch adapter (zero model hardcoding).
- * Respects user's own model/provider config inside each CLI tool while applying
- * Herdr `hc`-compatible interactive / read-only CLI flags.
+ * CLI launch adapter supporting per-role permissions, thinking effort, run mode, and per-role model overrides.
+ * When `model` or `effort` is empty, respects the CLI tool's own default config.
  */
-export function resolveCliCommand(agentObj, role = "executor") {
+export function resolveCliCommand(agentObj, role = "executor", model = "", { effort = "", mode = "" } = {}) {
   const key = normalizeCliKey(agentObj?.key || agentObj?.run?.[0] || "");
-  const baseRun =
+  const rawRun =
     Array.isArray(agentObj?.run) && agentObj.run.length
       ? [...agentObj.run]
       : key === "antigravity"
@@ -100,58 +200,93 @@ export function resolveCliCommand(agentObj, role = "executor") {
             ? [key]
             : ["claude"];
 
+  const cleanModel = String(model ?? "").trim();
+  const cleanEffort = mapEffortForCli(key, effort);
+  const explicitMode = String(mode ?? "").trim().toLowerCase();
+  const effMode = role === "reviewer" ? "decision" : normalizeRunMode(role, explicitMode || "review");
+  const shouldApplyMode = role === "reviewer" || role === "executor" || (role === "planner" && Boolean(explicitMode));
+
+  const baseRun = stripConflictingFlags(rawRun, {
+    stripModel: Boolean(cleanModel),
+    stripEffort: Boolean(cleanEffort),
+    stripMode: shouldApplyMode,
+  });
+
   if (key === "codex") {
     const out = baseRun.includes("--no-daemon")
       ? [...baseRun]
       : [baseRun[0], "--no-daemon", ...baseRun.slice(1)];
-    const hasSandbox = out.includes("--sandbox") || out.includes("-s") || out.includes("--dangerously-bypass-approvals-and-sandbox");
-    const hasApproval = out.includes("--ask-for-approval") || out.includes("-a") || out.includes("--dangerously-bypass-approvals-and-sandbox");
-    if (role === "explorer") {
-      if (!hasSandbox) out.push("-s", "read-only");
-      if (!hasApproval) out.push("-a", "on-request");
-    } else if (role === "executor") {
-      // Auto-execute edits & verification inside workspace; pause with `blocked` for Planner review on escalations
-      if (!hasSandbox) out.push("-s", "workspace-write");
-      if (!hasApproval) out.push("-a", "on-request");
+    if (cleanModel) out.push("-m", cleanModel);
+    if (cleanEffort) out.push("-c", `model_reasoning_effort=${cleanEffort}`);
+    if (role === "reviewer") {
+      out.push("-s", "read-only", "-a", "never");
+    } else if (shouldApplyMode) {
+      if (effMode === "full") {
+        out.push("--dangerously-bypass-approvals-and-sandbox");
+      } else {
+        out.push("-s", "workspace-write", "-a", "on-request");
+      }
     }
     return out;
   }
 
   if (key === "claude") {
-    const hasPerm = baseRun.includes("--permission-mode") || baseRun.includes("--dangerously-skip-permissions");
-    if (role === "explorer") {
-      if (!hasPerm) return [...baseRun, "--permission-mode", "plan"];
-    } else if (role === "executor") {
-      if (!hasPerm) return [...baseRun, "--permission-mode", "acceptEdits"];
+    const out = [...baseRun];
+    if (cleanModel) out.push("--model", cleanModel);
+    if (cleanEffort) out.push("--effort", cleanEffort);
+    if (role === "reviewer") {
+      out.push(
+        "--permission-mode",
+        "dontAsk",
+        "--allowedTools",
+        "Read,Glob,Grep,Bash(git status*),Bash(git diff*),Bash(git log*),Bash(git show*)",
+        "--disallowedTools",
+        "Edit,Write,NotebookEdit",
+      );
+    } else if (shouldApplyMode) {
+      if (effMode === "full") {
+        out.push("--dangerously-skip-permissions");
+      } else {
+        out.push("--permission-mode", "acceptEdits");
+      }
     }
-    return baseRun;
+    return out;
   }
 
   if (key === "antigravity") {
-    const hasMode = baseRun.includes("--mode") || baseRun.includes("--dangerously-skip-permissions");
-    if (role === "explorer") {
-      if (!hasMode) return [...baseRun, "--mode", "plan"];
-    } else if (role === "executor") {
-      if (!hasMode) return [...baseRun, "--mode", "accept-edits"];
+    const out = [...baseRun];
+    if (cleanModel) out.push("--model", cleanModel);
+    if (cleanEffort) out.push("--effort", cleanEffort);
+    if (role === "reviewer") {
+      out.push("--mode", "plan");
+    } else if (shouldApplyMode) {
+      if (effMode === "full") {
+        out.push("--dangerously-skip-permissions");
+      } else {
+        out.push("--mode", "accept-edits");
+      }
     }
-    return baseRun;
+    return out;
   }
 
-  // pi, opencode, cursor/agent, etc.: always keep interactive argv (never -p / one-shot print)
-  return baseRun;
+  if (key === "opencode") {
+    return cleanModel ? [...baseRun, "-m", cleanModel] : baseRun;
+  }
+
+  return cleanModel ? [...baseRun, "--model", cleanModel] : baseRun;
 }
 
 /**
- * Builds the exact interactive launch argv for a CLI tool with an optional initial prompt.
- * Avoids `herdr-app`'s bare positional `task` append which breaks CLIs like `agy` (requires `-i`)
- * and `opencode` (requires `--prompt`).
+ * Builds the exact interactive launch argv for a CLI tool with an optional initial prompt, model, effort & mode.
  */
-export function buildInteractiveLaunch(agentObj, { role = "executor", task = "", singleLine = false } = {}) {
-  const baseArgv = resolveCliCommand(agentObj, role);
+export function buildInteractiveLaunch(
+  agentObj,
+  { role = "executor", model = "", effort = "", mode = "", task = "", singleLine = false } = {},
+) {
+  const baseArgv = resolveCliCommand(agentObj, role, model, { effort, mode });
   let cleanTask = String(task ?? "").trim();
   if (!cleanTask) return { argv: baseArgv };
   const key = normalizeCliKey(agentObj?.key || baseArgv[0] || "");
-  // Windows npm CLI wrappers (.cmd/.bat, e.g. codex.cmd / claude.cmd) reject arguments containing line breaks.
   const needsSingleLine = singleLine || (isWindows() && key !== "antigravity");
   if (needsSingleLine) {
     cleanTask = cleanTask
@@ -180,6 +315,37 @@ export function formatCommandLine(argv) {
     .join(" ");
 }
 
+function readRoleCliValue(v) {
+  if (v && typeof v === "object") return String(v.cli ?? "").trim() || null;
+  if (typeof v === "string" && v.trim()) return v.trim();
+  return null;
+}
+
+function readRoleModelValue(obj, role) {
+  const direct = obj?.models && typeof obj.models === "object" ? obj.models[role] : "";
+  if (typeof direct === "string" && direct.trim()) return direct.trim();
+  const nested = obj?.[role] && typeof obj[role] === "object" ? obj[role].model : "";
+  return typeof nested === "string" ? nested.trim() : "";
+}
+
+function readRoleEffortValue(obj, role) {
+  if (obj?.efforts && typeof obj.efforts === "object" && Object.prototype.hasOwnProperty.call(obj.efforts, role)) {
+    return normalizeEffort(obj.efforts[role]);
+  }
+  if (obj?.[role] && typeof obj[role] === "object" && Object.prototype.hasOwnProperty.call(obj[role], "effort")) {
+    return normalizeEffort(obj[role].effort);
+  }
+  return role === "reviewer" ? "low" : "";
+}
+
+function readRoleModeValue(obj, role) {
+  if (role === "reviewer") return "decision";
+  const direct = obj?.modes && typeof obj.modes === "object" ? obj.modes[role] : "";
+  if (typeof direct === "string" && direct.trim()) return normalizeRunMode(role, direct);
+  const nested = obj?.[role] && typeof obj[role] === "object" ? obj[role].mode : "";
+  return normalizeRunMode(role, nested);
+}
+
 export function getCollabRoles(installedAgents = []) {
   const saved = shared(COLLAB_ROLES_KEY);
   const obj = saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
@@ -195,7 +361,7 @@ export function getCollabRoles(installedAgents = []) {
     return other?.key ?? list[0]?.key ?? preferred[0];
   };
 
-  let planner = obj.planner ?? null;
+  let planner = readRoleCliValue(obj.planner);
   if (list.length) {
     const hit = findInstalledAgent(list, planner);
     planner = hit ? hit.key : pickFirst(["claude", "antigravity", "codex", "pi", "opencode"]);
@@ -203,7 +369,7 @@ export function getCollabRoles(installedAgents = []) {
     planner = "claude";
   }
 
-  let executor = obj.executor ?? null;
+  let executor = readRoleCliValue(obj.executor);
   if (list.length) {
     const hit = findInstalledAgent(list, executor);
     executor = hit ? hit.key : pickFirst(["codex", "claude", "antigravity", "pi", "opencode"], planner);
@@ -211,22 +377,235 @@ export function getCollabRoles(installedAgents = []) {
     executor = "codex";
   }
 
-  // Explorer is optional and disabled (null) by default
-  let explorer = obj.explorer ?? null;
-  if (explorer && list.length) {
-    const hit = findInstalledAgent(list, explorer);
-    explorer = hit ? hit.key : null;
+  // Reviewer replaces Explorer and is enabled by default
+  let reviewer = readRoleCliValue(obj.reviewer);
+  if (list.length) {
+    const hit = findInstalledAgent(list, reviewer);
+    reviewer = hit ? hit.key : pickFirst(["antigravity", "claude", "codex", "opencode", "pi"]);
+  } else if (!reviewer) {
+    reviewer = "antigravity";
   }
 
-  return { planner, executor, explorer };
+  let reviewerEnabled = true;
+  if (typeof obj.reviewerEnabled === "boolean") {
+    reviewerEnabled = obj.reviewerEnabled;
+  } else if (obj.reviewer && typeof obj.reviewer === "object" && typeof obj.reviewer.enabled === "boolean") {
+    reviewerEnabled = obj.reviewer.enabled;
+  } else if (shared(COLLAB_AUTO_REVIEW_KEY) === false) {
+    reviewerEnabled = false;
+  }
+
+  const fastPath = obj.fastPath !== false;
+  const models = {
+    planner: readRoleModelValue(obj, "planner"),
+    executor: readRoleModelValue(obj, "executor"),
+    reviewer: readRoleModelValue(obj, "reviewer"),
+  };
+  const efforts = {
+    planner: readRoleEffortValue(obj, "planner"),
+    executor: readRoleEffortValue(obj, "executor"),
+    reviewer: readRoleEffortValue(obj, "reviewer"),
+  };
+  const modes = {
+    planner: readRoleModeValue(obj, "planner"),
+    executor: readRoleModeValue(obj, "executor"),
+    reviewer: "decision",
+  };
+
+  return { planner, executor, reviewer, reviewerEnabled, fastPath, models, efforts, modes };
 }
 
 export function setCollabRoles(patch) {
   const cur = shared(COLLAB_ROLES_KEY);
   const base = cur && typeof cur === "object" && !Array.isArray(cur) ? cur : {};
-  const next = { ...base, ...patch };
+  const nextModels = {
+    ...(base.models && typeof base.models === "object" ? base.models : {}),
+    ...(patch?.models && typeof patch.models === "object" ? patch.models : {}),
+  };
+  const baseEfforts =
+    base.efforts && typeof base.efforts === "object"
+      ? base.efforts
+      : { reviewer: readRoleEffortValue(base, "reviewer") };
+  const nextEfforts = {
+    ...baseEfforts,
+    ...(patch?.efforts && typeof patch.efforts === "object" ? patch.efforts : {}),
+  };
+  const nextModes = {
+    ...(base.modes && typeof base.modes === "object" ? base.modes : {}),
+    ...(patch?.modes && typeof patch.modes === "object" ? patch.modes : {}),
+    reviewer: "decision",
+  };
+  const next = {
+    ...base,
+    ...patch,
+    models: nextModels,
+    efforts: nextEfforts,
+    modes: nextModes,
+  };
+  // Clean up deprecated explorer field on save
+  if ("explorer" in next) delete next.explorer;
+
   setShared(COLLAB_ROLES_KEY, next);
+  if (typeof next.reviewerEnabled === "boolean") {
+    setShared(COLLAB_AUTO_REVIEW_KEY, next.reviewerEnabled);
+  }
+
+  const resolved = getCollabRoles();
+  syncReviewerConfig({
+    enabled: resolved.reviewerEnabled,
+    cli: normalizeCliKey(resolved.reviewer),
+    model: resolved.models.reviewer || "",
+    effort: resolved.efforts.reviewer || "",
+    fast_path: resolved.fastPath,
+  }).catch(() => {});
+
+  return resolved;
+}
+
+export function isReviewerEnabled() {
+  return getCollabRoles().reviewerEnabled;
+}
+
+export function setReviewerEnabled(enabled) {
+  return setCollabRoles({ reviewerEnabled: Boolean(enabled) });
+}
+
+export function isAutoPlannerReviewEnabled() {
+  return isReviewerEnabled();
+}
+
+export function setAutoPlannerReviewEnabled(enabled) {
+  return setReviewerEnabled(enabled);
+}
+
+export function getCachedCliModels() {
+  const raw = shared(COLLAB_MODELS_CACHE_KEY);
+  if (raw && typeof raw === "object" && raw.catalogs && typeof raw.catalogs === "object") {
+    return raw.catalogs;
+  }
+  return {};
+}
+
+export async function loadCliModels({ cli = "", refresh = false } = {}) {
+  const normFilter = normalizeCliKey(cli);
+  const res = await getCliModels({ cli: normFilter, refresh });
+  const prev = getCachedCliModels();
+  const next = { ...prev };
+  for (const cat of res?.catalogs ?? []) {
+    const k = normalizeCliKey(cat?.cli);
+    if (k) next[k] = cat;
+  }
+  setShared(COLLAB_MODELS_CACHE_KEY, { updatedAt: Date.now(), catalogs: next });
   return next;
+}
+
+export function getModelOptionsForCli(cliKey) {
+  const k = normalizeCliKey(cliKey);
+  const cat = getCachedCliModels()[k];
+  return {
+    models: Array.isArray(cat?.models) ? cat.models : [],
+    defaultModel: String(cat?.default_model ?? "").trim(),
+    source: cat?.source ?? "",
+    error: cat?.error ?? "",
+  };
+}
+
+export function getEffortOptionsForCli(cliKey, modelId = "") {
+  const k = normalizeCliKey(cliKey);
+  const { models } = getModelOptionsForCli(k);
+  const cleanModel = String(modelId ?? "").trim();
+  const hit = cleanModel ? models.find((m) => m.id === cleanModel) : null;
+  let list = Array.isArray(hit?.reasoning_efforts) && hit.reasoning_efforts.length ? [...hit.reasoning_efforts] : null;
+  if (!list) {
+    if (k === "claude" || k === "antigravity") list = ["low", "medium", "high", "xhigh", "max"];
+    else if (k === "codex") list = ["minimal", "low", "medium", "high", "xhigh"];
+    else list = [];
+  }
+  return list.map((id) => {
+    const loc = EFFORT_LABELS[id] ?? { zh: id, en: id };
+    return { id, label: tr(loc.zh, loc.en) };
+  });
+}
+
+export function getRunModeOptionsForRole(role, cliKey) {
+  const k = normalizeCliKey(cliKey);
+  if (role === "reviewer") {
+    return [
+      {
+        id: "decision",
+        zh: "免审 · 仅决策",
+        en: "No-Approval · Decision",
+        locked: true,
+        descZh: "不弹出审批确认，严格限制为只读与决策",
+        descEn: "Never prompts for approval; strictly read-only & decision-only",
+      },
+    ];
+  }
+  if (k === "claude" || k === "codex" || k === "antigravity") {
+    return [
+      {
+        id: "review",
+        zh: "需要审核",
+        en: "Requires Approval",
+        descZh:
+          k === "codex"
+            ? "沙盒写工作区 + 按需审核 (-s workspace-write -a on-request)"
+            : k === "claude"
+              ? "自动允许编辑，命令需确认 (--permission-mode acceptEdits)"
+              : "自动允许编辑，命令需确认 (--mode accept-edits)",
+        descEn:
+          k === "codex"
+            ? "Workspace-write sandbox + on-request approval"
+            : k === "claude"
+              ? "Auto-accept edits, prompts for commands (acceptEdits)"
+              : "Auto-accept edits, prompts for commands (accept-edits)",
+      },
+      {
+        id: "full",
+        zh: k === "codex" ? "不审核 (FullAccess)" : "不审核 (全权限)",
+        en: "No Approval (FullAccess)",
+        danger: true,
+        descZh:
+          k === "codex"
+            ? "跳过全部确认并解除沙盒 (--dangerously-bypass-approvals-and-sandbox)"
+            : "跳过全部权限确认 (--dangerously-skip-permissions)",
+        descEn:
+          k === "codex"
+            ? "Bypass all approvals and sandbox (FullAccess)"
+            : "Skip all permission prompts (--dangerously-skip-permissions)",
+      },
+    ];
+  }
+  return [];
+}
+
+export function formatEffortShort(effort) {
+  const norm = normalizeEffort(effort);
+  if (!norm) return "";
+  const loc = EFFORT_LABELS[norm];
+  return loc ? tr(loc.zh, loc.en) : norm;
+}
+
+export function formatModeShort(role, mode, cliKey) {
+  const k = normalizeCliKey(cliKey);
+  if (role === "reviewer") return tr("仅决策", "Decision");
+  if (k !== "claude" && k !== "codex" && k !== "antigravity") return "";
+  const norm = normalizeRunMode(role, mode);
+  if (norm === "full") return tr("FullAccess", "FullAccess");
+  return tr("需审核", "Approval");
+}
+
+export function formatModelShortLabel(cliKey, modelId) {
+  const clean = String(modelId ?? "").trim();
+  if (!clean) return "";
+  const { models } = getModelOptionsForCli(cliKey);
+  const hit = models.find((m) => m.id === clean);
+  let text = hit?.label || clean;
+  // Strip noisy gateway suffixes like " · SHUAIAPI GPT"
+  const dotIdx = text.indexOf(" · ");
+  if (dotIdx > 0) text = text.slice(0, dotIdx);
+  text = text.replace(/^Gemini\s+/i, "").replace(/^Claude\s+/i, "");
+  return text.length > 20 ? text.slice(0, 19) + "…" : text;
 }
 
 export function buildExecutorTemplateMd(commandLine) {
@@ -245,28 +624,32 @@ export function buildExecutorTemplateMd(commandLine) {
   ].join("\n");
 }
 
-export function buildExplorerTemplateMd(commandLine) {
+export function buildReviewerTemplateMd(commandLine) {
   return [
     "---",
-    "name: explorer",
-    "description: Herdr Plus Explorer read-only sub-agent (CLI-adapted, codebase research)",
+    "name: reviewer",
+    "description: Herdr Plus Reviewer read-only sub-agent (CLI-adapted, diff & quality review)",
     `command: ${commandLine}`,
     "---",
-    "You are the **Explorer** read-only sub-agent running inside a managed `herdr-core` (`hc`) terminal.",
-    "- Inspect files, trace symbols, and run strictly read-only commands to answer your parent Planner's question.",
+    "You are the **Reviewer** read-only sub-agent running inside a managed `herdr-core` (`hc`) terminal.",
+    "- Inspect git diffs, modified files, and test results to verify correctness, edge cases, and adherence to scope.",
     "- NEVER edit, write, or delete project files, and do NOT spawn nested sub-agents.",
     "- On Windows, use PowerShell 7 (`pwsh`) or Herdr `hc` terminals — never invoke legacy Windows PowerShell 5.1 (`powershell.exe`).",
-    "- Output concise, high-signal findings (exact file paths, line numbers, symbols) directly in your response and end your turn. Do NOT invoke `hc` inside a sandboxed shell; your parent Planner automatically detects completion via `hc wait` and reads your output via `hc read`.",
+    "- Output concise, actionable review findings (severity, exact file/line, concrete fix if needed) directly in your response and end your turn. Do NOT invoke `hc` inside a sandboxed shell; your parent Planner automatically detects completion via `hc wait` and reads your output via `hc read`.",
     "",
   ].join("\n");
 }
 
-function buildDirectRoleLaunchHint(agentObj, role = "executor", { cwdHint = "", windows = false } = {}) {
-  const baseArgv = resolveCliCommand(agentObj, role);
+function buildDirectRoleLaunchHint(
+  agentObj,
+  role = "executor",
+  { model = "", effort = "", mode = "", cwdHint = "", windows = false } = {},
+) {
+  const baseArgv = resolveCliCommand(agentObj, role, model, { effort, mode });
   const key = normalizeCliKey(agentObj?.key || baseArgv[0] || "");
   const taskFlag = key === "antigravity" ? " -i" : key === "opencode" ? " --prompt" : "";
   const cliPart = `${formatCommandLine(baseArgv)}${taskFlag}`;
-  const labelArg = ` --no-notify --label role=${role} --label auto_review=planner`;
+  const labelArg = ` --no-notify --label role=${role} --label auto_review=reviewer`;
   if (windows) {
     return `& "$env:USERPROFILE\\.herdr\\bin\\plus-daemon.exe" spawn --bg --name <short-slug>${cwdHint}${labelArg} -- ${cliPart} "<single-line task>"`;
   }
@@ -275,17 +658,35 @@ function buildDirectRoleLaunchHint(agentObj, role = "executor", { cwdHint = "", 
 
 export function buildHerdrCollabSkillMd({
   executorAgent = null,
-  explorerAgent = null,
+  reviewerAgent = null,
+  executorModel = "",
+  reviewerModel = "",
+  executorEffort = "",
+  reviewerEffort = "",
+  executorMode = "review",
+  reviewerEnabled = true,
   windows = isWindows(),
 } = {}) {
   const execCmdWin = buildDirectRoleLaunchHint(executorAgent ?? { key: "codex", run: ["codex", "--no-daemon"] }, "executor", {
+    model: executorModel,
+    effort: executorEffort,
+    mode: executorMode,
     cwdHint: ' --cwd "C:\\path\\to\\repo"',
     windows: true,
   });
-  const explCmdWin = explorerAgent
-    ? buildDirectRoleLaunchHint(explorerAgent, "explorer", { cwdHint: ' --cwd "C:\\path\\to\\repo"', windows: true })
+  const revCmdWin = reviewerEnabled && reviewerAgent
+    ? buildDirectRoleLaunchHint(reviewerAgent, "reviewer", {
+        model: reviewerModel,
+        effort: reviewerEffort,
+        mode: "decision",
+        cwdHint: ' --cwd "C:\\path\\to\\repo"',
+        windows: true,
+      })
     : null;
   const execCmdUnix = buildDirectRoleLaunchHint(executorAgent ?? { key: "codex", run: ["codex", "--no-daemon"] }, "executor", {
+    model: executorModel,
+    effort: executorEffort,
+    mode: executorMode,
     cwdHint: ' --cwd "/path/to/repo"',
     windows: false,
   });
@@ -293,69 +694,64 @@ export function buildHerdrCollabSkillMd({
   return [
     "---",
     "name: herdr-collab",
-    "description: Coordinate Planner and Executor CLI sub-agents natively inside Herdr using herdr-core (hc).",
+    "description: Coordinate Planner, Executor, and Reviewer CLI sub-agents natively inside Herdr using herdr-core (hc).",
     "---",
     `<!-- herdr-collab-version: ${COLLAB_SKILL_VERSION} -->`,
     "# Herdr Multi-CLI Collaboration (`hc`)",
     "",
-    "When running inside a Herdr terminal (Windows PowerShell: `$env:HC_TERMINAL_ID`; Unix/macOS: `$HC_TERMINAL_ID`), you can act as **Planner** and delegate bounded work to CLI-bound sub-agents via `hc` without hardcoding models.",
+    "When running inside a Herdr terminal (Windows PowerShell: `$env:HC_TERMINAL_ID`; Unix/macOS: `$HC_TERMINAL_ID`), you can act as **Planner** and delegate bounded work to CLI-bound sub-agents via `hc` while the **Reviewer** automatically handles blocked approval gates out-of-band.",
     "",
     "## Available Roles",
-    "- `executor`: Implementation & verification worker CLI (configured for automatic workspace execution; pauses for Planner review only when escalation/approval is required).",
-    "- `explorer` *(optional, only when enabled)*: Read-only codebase exploration CLI.",
-    "- Run `hc templates --json` to inspect configured templates (note: on Windows without `sh` on the `herdr-core` daemon `PATH`, launching by template name can fail with `cannot start \"sh\"`; always use direct `-- <cli>` argv + `--label role=executor` on Windows!).",
+    "- `executor`: Implementation & verification worker CLI (configured for automatic workspace execution with optional per-role model override).",
+    ...(reviewerEnabled
+      ? ["- `reviewer` *(enabled by default)*: Independent Reviewer CLI — handles fast-path + warm out-of-band approval gating when workers block, and can also be spawned read-only (`--label role=reviewer`) to review git diffs/changes."]
+      : ["- `reviewer` *(currently disabled in settings)*: Independent read-only approval & diff Reviewer CLI."]),
+    "- Run `hc templates --json` to inspect configured templates (on Windows, prefer `plus-daemon spawn` / direct `-- <cli>` argv rather than template names when `sh` is absent).",
     "",
     "## Critical Reliability Rules (Learned from Production Runs)",
     "1. **Theme-Matched Sub-Agent Spawning (`plus-daemon spawn` preferred, `hc run --bg` fallback)**:",
-    "   - Always prefer `plus-daemon spawn` over raw `hc run --bg`: it passes Herdr's live active light/dark terminal palette (`display.fg`/`display.bg`) via `hc connect` from millisecond 0, defaults to `--no-notify` when `auto_review=planner` is set so `herdr-core` never injects `<hc>... is blocked</hc>` notes into the Planner's input, and automatically links `--parent $HC_TERMINAL_ID`:",
+    "   - Always prefer `plus-daemon spawn` over raw `hc run --bg`: it passes Herdr's live light/dark terminal palette, suppresses disruptive `<hc>` parent notes (`--no-notify`), and links `--parent $HC_TERMINAL_ID`:",
     "     ```powershell",
     `     ${execCmdWin}`,
-    ...(explCmdWin ? [`     # Explorer (read-only):`, `     ${explCmdWin}`] : []),
+    ...(revCmdWin ? [`     # Reviewer (read-only diff/quality review):`, `     ${revCmdWin}`] : []),
     "     ```",
     "   - On macOS/Linux (or remote Unix hosts):",
     "     ```sh",
     `     ${execCmdUnix}`,
     "     ```",
-    "   - If `plus-daemon` is absent on a remote host, fall back to `hc run --bg --no-notify --name <slug> --cwd <repo> --label role=executor --label auto_review=planner -- <cli-argv> \"<single-line task>\"`.",
+    "   - If `plus-daemon` is absent on a remote host, fall back to `hc run --bg --no-notify --name <slug> --cwd <repo> --label role=executor --label auto_review=reviewer -- <cli-argv> \"<single-line task>\"`.",
     "2. **Always Use Short Single-Line Launch & Follow-up Prompts (< 350 chars, ZERO line breaks)**:",
     "   - Windows `.cmd`/`.bat` CLI wrappers (`codex.cmd`, `claude.cmd`) **reject any argument containing newlines** (`can't take an argument with a line break`).",
     "   - Large inline pastes (> ~800 chars) into `hc send` can fold into an unsubmitted `[Pasted Content ...]` draft in TUI composers (returning `{\"started\":false,\"status\":\"idle\"}`).",
-    "   - **Best Practice**: For any multi-step or multi-file task, write the detailed specification to a scratch/temp markdown file first, then dispatch a short 1-line pointer:",
+    "   - **Best Practice**: For multi-step or multi-file tasks, write the detailed specification to a scratch/temp markdown file first, then dispatch a short 1-line pointer:",
     '     `"Read and execute <abs-spec-path>. Stay strictly within the listed files, run <verify-cmd>, do not spawn sub-agents, and output a concise final summary."`',
     "3. **Do NOT Require Sandboxed Workers to Run `hc send` on Completion**:",
     "   - Sandboxed CLIs (such as Codex workspace-write sandbox) cannot access `hc.exe` outside the repo and will stall on an approval dialog (`status: blocked`) if told to run `hc send`.",
     "   - Instead, tell workers to output a concise final summary directly in their response and end their turn. `hc wait --children any` automatically wakes up when a child transitions to `done`, `blocked`, or `error`, and you inspect output with `hc read --lines 80 <name>`.",
-    "4. **Event-Driven Wait Loop (`--children any`) & Instant Out-of-Band Approval Review**:",
-    "   - **Always wait with `--children any` in a loop** (NOT `--children all`) until all workers finish, so you react **immediately** whenever ANY child hits `blocked`, `done`, or `error` while sibling workers keep running:",
+    "4. **Event-Driven Wait Loop (`--children any`) & Daemon-Managed Reviewer**:",
+    "   - **Always wait with `--children any` in a loop** (NOT `--children all`) until all workers finish, so you react immediately whenever ANY child hits `done`, `error`, or an escalated `blocked`:",
     "     ```powershell",
     "     hc wait --children any --timeout 300",
     "     ```",
-    "   - When you are busy (`working`), Herdr Plus automatically runs an **out-of-band Planner Review (`plus-daemon review`)** using your configured Planner CLI (never queueing prompts behind your active turn) and immediately sends approval/rejection keys via `hc keys` so sub-agents never stall.",
-    "   - If `hc wait --children any` wakes you directly on a `blocked` child:",
-    "     1. Inspect the exact confirmation/approval dialog via `hc read --lines 40 <child>`.",
-    "     2. **Review** whether the requested command, file edit, or workspace trust prompt is safe and within the assigned task scope:",
-    "        - **Approved**: immediately confirm it so the sub-agent resumes execution automatically — e.g. `hc keys <child> enter` (or the matching menu option + enter, such as `hc keys <child> 1 enter` or `hc keys <child> y enter`), then confirm it returned to `working` via `hc read --lines 20 <child>`.",
-    "        - **Rejected / Unsafe / Out of Scope**: reject via `hc keys <child> esc` (or the reject option) and steer the worker with `hc send <child> \"<safe alternative>\"`.",
-    "        - Only pause and ask the human user if the action is truly irreversible or destructive outside project scope (e.g. `git push --force`, deleting user data, modifying credentials/system files).",
+    "   - `plus-daemon` continuously watches `hc connect` events (`events.subscribe`) and resolves blocked sub-agents via deterministic fast-path (<20ms) + warm persistent Reviewer worker (zero session bloat, bounded context). Only high-risk or repeated-unblock prompts escalate to human confirmation.",
     "5. **Follow-up & Draft Recovery (`hc send --json`)**:",
     "   ```powershell",
     '   hc send --json <name> "Read and apply the 2 follow-up fixes in <spec-path>, run tests, and summarize."',
     "   ```",
-    "   - Check the JSON response: if `\"started\": false` (a TUI folded the paste as an unsubmitted draft), press Enter once with `hc keys <name> enter` and re-check `hc read --lines 30 <name>`. If still stuck, clean up (`hc kill <name>; hc rm <name>`) and spawn a fresh worker pointing to the spec file.",
+    "   - Check the JSON response: if `\"started\": false`, press Enter once with `hc keys <name> enter` and re-check `hc read --lines 30 <name>`. Clean up finished workers with `" + (windows ? "hc kill <name>; hc rm <name>" : "hc kill <name> && hc rm <name>") + "`.",
     "6. **Modern Shell Standard (PowerShell 7 `pwsh` / Herdr `hc`, No PowerShell 5.1)**:",
     windows
-      ? "   - On Windows, prefer **PowerShell 7 (`pwsh`)** or Herdr `hc` terminals (Herdr's default shell is `pwsh` 7); do NOT invoke legacy `powershell.exe` (5.1). Use `$env:HC_TERMINAL_ID` and clean up with `hc kill <name>; hc rm <name>` (works in `pwsh` 7 and every PowerShell host)."
-      : "   - Unix/macOS: `hc kill <name> && hc rm <name>`. On Windows hosts, prefer PowerShell 7 (`pwsh`) or Herdr `hc` terminals (never legacy `powershell.exe` 5.1) with `$env:HC_TERMINAL_ID` and `hc kill <name>; hc rm <name>`.",
+      ? "   - On Windows, prefer **PowerShell 7 (`pwsh`)** or Herdr `hc` terminals; do NOT invoke legacy `powershell.exe` (5.1)."
+      : "   - Unix/macOS: `hc kill <name> && hc rm <name>`. On Windows hosts, prefer PowerShell 7 (`pwsh`) or Herdr `hc` terminals (never legacy `powershell.exe` 5.1).",
     "",
     "## General Rules",
-    "- Never run one-shot print modes (`-p`); always keep sub-agent CLIs interactive so users can peek, split, and steer them.",
-    "- After reviewing and approving a blocked child, continue your `hc wait --children any` loop until every active worker reaches `done` or exits.",
+    "- Never run one-shot print modes (`-p`) inside interactive worker tabs; always keep sub-agent CLIs interactive so users can peek, split, and steer them.",
+    "- After an executor finishes substantial edits, consider spawning a read-only `reviewer` sub-agent to audit `git diff` and verification output before finalizing.",
     "",
   ].join("\n");
 }
 
 async function writeExternalFiles(fileSpecs, { on = null } = {}) {
-  // fileSpecs: [{ pathRelHome?, pathRelAppData?, content: string | null, managedMarker?: string }]
   if (!on && isWindows()) {
     const scriptLines = [
       "$ErrorActionPreference = 'Stop'",
@@ -402,7 +798,6 @@ async function writeExternalFiles(fileSpecs, { on = null } = {}) {
     return;
   }
 
-  // Unix local or remote SSH/Herd machine
   const shLines = ["set -e"];
   for (const spec of fileSpecs) {
     if (!spec.pathRelHome) continue;
@@ -424,7 +819,24 @@ async function writeExternalFiles(fileSpecs, { on = null } = {}) {
   }
 }
 
-export async function syncHcTemplates({ roles = null, installedAgents = null, on = null } = {}) {
+function computeCollabSyncSig(roles, execAg, revAg, win) {
+  return JSON.stringify({
+    v: COLLAB_SKILL_VERSION,
+    win: Boolean(win),
+    exec: execAg?.key || roles.executor || "",
+    execRun: execAg?.run || null,
+    execModel: roles.models?.executor || "",
+    execEffort: roles.efforts?.executor || "",
+    execMode: roles.modes?.executor || "review",
+    revEnabled: roles.reviewerEnabled !== false,
+    rev: revAg?.key || roles.reviewer || "",
+    revRun: revAg?.run || null,
+    revModel: roles.models?.reviewer || "",
+    revEffort: roles.efforts?.reviewer || "",
+  });
+}
+
+export async function syncHcTemplates({ roles = null, installedAgents = null, on = null, force = false } = {}) {
   let installed = Array.isArray(installedAgents) ? installedAgents.filter((a) => a.installed !== false) : [];
   if (!installed.length) {
     try {
@@ -433,11 +845,29 @@ export async function syncHcTemplates({ roles = null, installedAgents = null, on
   }
   const r = roles ?? getCollabRoles(installed);
   const execAg = findInstalledAgent(installed, r.executor) ?? installed[0] ?? { key: r.executor || "codex", run: null };
-  const execCmd = formatCommandLine(resolveCliCommand(execAg, "executor"));
+  const execCmd = formatCommandLine(
+    resolveCliCommand(execAg, "executor", r.models?.executor, {
+      effort: r.efforts?.executor || "",
+      mode: r.modes?.executor || "review",
+    }),
+  );
   const executorMd = buildExecutorTemplateMd(execCmd);
 
-  const explAg = r.explorer ? findInstalledAgent(installed, r.explorer) : null;
-  const explorerMd = explAg ? buildExplorerTemplateMd(formatCommandLine(resolveCliCommand(explAg, "explorer"))) : null;
+  const revAg = r.reviewerEnabled && r.reviewer ? findInstalledAgent(installed, r.reviewer) : null;
+  const revCmd = revAg
+    ? formatCommandLine(
+        resolveCliCommand(revAg, "reviewer", r.models?.reviewer, {
+          effort: r.efforts?.reviewer || "",
+          mode: "decision",
+        }),
+      )
+    : "";
+  const reviewerMd = revCmd ? buildReviewerTemplateMd(revCmd) : null;
+
+  const sig = computeCollabSyncSig(r, execAg, revAg, !on && isWindows());
+  if (!force && !on && shared(COLLAB_TPL_SIG_KEY) === sig && shared(COLLAB_TPL_SYNCED_KEY)) {
+    return { ok: true, cached: true, roles: r, execCmd, revCmd, reviewerEnabled: Boolean(reviewerMd), templates: [] };
+  }
 
   await writeExternalFiles(
     [
@@ -447,9 +877,16 @@ export async function syncHcTemplates({ roles = null, installedAgents = null, on
         content: executorMd,
       },
       {
+        pathRelAppData: "herdr-core\\templates\\reviewer.md",
+        pathRelHome: ".config/herdr-core/templates/reviewer.md",
+        content: reviewerMd,
+        managedMarker: "Herdr Plus",
+      },
+      // Clean up deprecated Explorer template if previously managed by Herdr Plus
+      {
         pathRelAppData: "herdr-core\\templates\\explorer.md",
         pathRelHome: ".config/herdr-core/templates/explorer.md",
-        content: explorerMd,
+        content: null,
         managedMarker: "Herdr Plus",
       },
     ],
@@ -465,11 +902,12 @@ export async function syncHcTemplates({ roles = null, installedAgents = null, on
       }
     } catch {}
     setShared(COLLAB_TPL_SYNCED_KEY, Date.now());
+    setShared(COLLAB_TPL_SIG_KEY, sig);
   }
-  return { ok: true, roles: r, execCmd, explorerEnabled: Boolean(explorerMd), templates };
+  return { ok: true, roles: r, execCmd, revCmd, reviewerEnabled: Boolean(reviewerMd), templates };
 }
 
-export async function syncCliCollabSkills({ roles = null, installedAgents = null, on = null } = {}) {
+export async function syncCliCollabSkills({ roles = null, installedAgents = null, on = null, force = false } = {}) {
   let installed = Array.isArray(installedAgents) ? installedAgents.filter((a) => a.installed !== false) : [];
   if (!installed.length) {
     try {
@@ -478,12 +916,35 @@ export async function syncCliCollabSkills({ roles = null, installedAgents = null
   }
   const r = roles ?? getCollabRoles(installed);
   const execAg = findInstalledAgent(installed, r.executor) ?? installed[0] ?? { key: r.executor || "codex", run: null };
-  const explAg = r.explorer ? findInstalledAgent(installed, r.explorer) : null;
+  const revAg = r.reviewer ? findInstalledAgent(installed, r.reviewer) : null;
+  const win = !on && isWindows();
+  const sig = computeCollabSyncSig(r, execAg, revAg, win);
+  if (
+    !force &&
+    !on &&
+    shared(COLLAB_SKILL_SIG_KEY) === sig &&
+    Number(shared(COLLAB_SKILL_VER_KEY) ?? 0) >= COLLAB_SKILL_VERSION
+  ) {
+    return {
+      ok: true,
+      cached: true,
+      paths: [
+        toNativePath(joinPath(home(), ".claude/skills/herdr-collab/SKILL.md")),
+        toNativePath(joinPath(home(), ".agents/skills/herdr-collab/SKILL.md")),
+      ],
+    };
+  }
 
   const skillMd = buildHerdrCollabSkillMd({
     executorAgent: execAg,
-    explorerAgent: explAg,
-    windows: !on && isWindows(),
+    reviewerAgent: revAg,
+    executorModel: r.models?.executor || "",
+    reviewerModel: r.models?.reviewer || "",
+    executorEffort: r.efforts?.executor || "",
+    reviewerEffort: r.efforts?.reviewer || "",
+    executorMode: r.modes?.executor || "review",
+    reviewerEnabled: r.reviewerEnabled !== false,
+    windows: win,
   });
   await writeExternalFiles(
     [
@@ -501,6 +962,7 @@ export async function syncCliCollabSkills({ roles = null, installedAgents = null
   if (!on) {
     setShared(COLLAB_SKILL_SYNCED_KEY, Date.now());
     setShared(COLLAB_SKILL_VER_KEY, COLLAB_SKILL_VERSION);
+    setShared(COLLAB_SKILL_SIG_KEY, sig);
   }
   return {
     ok: true,
@@ -544,9 +1006,15 @@ export async function checkCliCollabSkills({ on = null } = {}) {
 export function buildPlannerBootstrapTask({
   userTask = "",
   executorAgent = null,
-  explorerAgent = null,
+  reviewerAgent = null,
   executorName = "Executor",
-  explorerName = null,
+  reviewerName = null,
+  executorModel = "",
+  reviewerModel = "",
+  executorEffort = "",
+  reviewerEffort = "",
+  executorMode = "review",
+  reviewerEnabled = true,
   folder = "",
   machine = null,
 } = {}) {
@@ -557,27 +1025,35 @@ export function buildPlannerBootstrapTask({
   const execLaunch = buildDirectRoleLaunchHint(
     executorAgent ?? { key: executorName, run: null },
     "executor",
-    { cwdHint, windows: win },
+    { model: executorModel, effort: executorEffort, mode: executorMode, cwdHint, windows: win },
   );
-  const explLaunch = explorerName
-    ? buildDirectRoleLaunchHint(explorerAgent ?? { key: explorerName, run: null }, "explorer", {
+  const revLaunch = reviewerEnabled && reviewerName
+    ? buildDirectRoleLaunchHint(reviewerAgent ?? { key: reviewerName, run: null }, "reviewer", {
+        model: reviewerModel,
+        effort: reviewerEffort,
+        mode: "decision",
         cwdHint,
         windows: win,
       })
     : null;
 
+  const execDesc = executorModel ? `${executorName} (${executorModel})` : executorName;
+  const revDesc = reviewerName ? (reviewerModel ? `${reviewerName} (${reviewerModel})` : reviewerName) : "";
+
   const lines = [
     "[Herdr Multi-CLI Planner Mode]",
     `You are acting as the **Planner** in Herdr terminal ${termVar}.`,
-    `- Executor CLI: ${executorName} (auto-executes workspace edits & checks; pauses for your review on escalations/approvals).`,
-    ...(explorerName ? [`- Explorer CLI: ${explorerName} (read-only codebase inspection).`] : []),
+    `- Executor CLI: ${execDesc} (auto-executes workspace edits & verification).`,
+    ...(reviewerEnabled && revDesc
+      ? [`- Reviewer CLI: ${revDesc} (enabled by default — handles instant daemon-backed approval review + optional read-only diff/code review).`]
+      : []),
     "- Spawn background workers (uses plus-daemon spawn to match Herdr's live light/dark terminal theme):",
     `  \`${execLaunch}\``,
-    ...(explLaunch ? [`  (Explorer: \`${explLaunch}\`)`] : []),
+    ...(revLaunch ? [`  (Reviewer sub-agent for read-only diff review: \`${revLaunch}\`)`] : []),
     "- Reliability & Auto-Review Rules:",
     "  1. Keep every spawn task and `hc send` message **short & single-line (< 350 chars, zero newlines)**. For detailed/multi-file specs, write a scratch markdown file first and pass a 1-line pointer (`\"Read and execute <spec-path>. Stay strictly within the listed files, run <verify-cmd>, do not spawn sub-agents, and output a concise summary.\"`).",
     "  2. Do NOT tell sandboxed workers (e.g. Codex) to run `hc send` on completion — let them output a concise final summary and end their turn. Wait in a loop with **`hc wait --children any --timeout 300`** (NOT `--children all`) until all workers finish.",
-    "  3. **Instant Out-of-Band Approval Review (Zero Planner Interruption)**: Sub-agents spawned with `--no-notify --label auto_review=planner` never inject `<hc>` notes into your input; Herdr Plus runs an out-of-band reviewer (`plus-daemon review`) immediately whenever a child blocks. If `hc wait --children any` still wakes you directly on a `blocked` child, inspect with `hc read --lines 40 <child>`: approve safe in-scope actions immediately via `hc keys <child> enter` (or matching option + enter), reject out-of-scope actions with `hc keys <child> esc` + `hc send`, and escalate only truly destructive actions to the human.",
+    "  3. **Daemon-Managed Out-of-Band Reviewer (Zero Planner Interruption)**: Sub-agents spawned with `--no-notify --label auto_review=reviewer` never inject `<hc>` notes into your input; `plus-daemon` continuously watches `events.subscribe`, resolves safe prompts via deterministic fast-path (<20ms) and complex prompts via a warm Reviewer worker (zero session bloat, bounded context). If `hc wait --children any` wakes you on an escalated `blocked` child, inspect with `hc read --lines 40 <child>` and ask the human user if truly destructive.",
     "  4. Inspect finished results with `hc read --lines 80 <name>`. For follow-ups use `hc send --json <name> \"<short 1-line msg>\"`: if `started` is `false`, submit with `hc keys <name> enter`. Clean up accepted workers with `" + cleanupCmd + "`.",
     ...(win
       ? [
@@ -625,7 +1101,26 @@ export async function launchPlannerTab({
   }
 
   const execAg = findInstalledAgent(installed, roles.executor) ?? plannerAg;
-  const explAg = roles.explorer ? findInstalledAgent(installed, roles.explorer) : null;
+  const revAg = roles.reviewer ? findInstalledAgent(installed, roles.reviewer) : null;
+
+  if (!targetMachine) {
+    ensureDaemonRunning()
+      .then((ok) => {
+        if (ok) {
+          syncReviewerConfig({
+            enabled: roles.reviewerEnabled,
+            cli: normalizeCliKey(roles.reviewer),
+            model: roles.models?.reviewer || "",
+            effort: roles.efforts?.reviewer || "",
+            fast_path: roles.fastPath,
+          }).catch(() => {});
+          if (roles.reviewerEnabled) {
+            prewarmReviewer(targetFolder).catch(() => {});
+          }
+        }
+      })
+      .catch(() => {});
+  }
 
   try {
     await syncHcTemplates({ roles, installedAgents: installed, on: targetMachine });
@@ -644,22 +1139,35 @@ export async function launchPlannerTab({
   const task = buildPlannerBootstrapTask({
     userTask,
     executorAgent: execAg,
-    explorerAgent: explAg,
+    reviewerAgent: revAg,
     executorName: execAg?.name || roles.executor,
-    explorerName: explAg ? explAg.name || roles.explorer : null,
+    reviewerName: revAg ? revAg.name || roles.reviewer : null,
+    executorModel: roles.models?.executor || "",
+    reviewerModel: roles.models?.reviewer || "",
+    executorEffort: roles.efforts?.executor || "",
+    reviewerEffort: roles.efforts?.reviewer || "",
+    executorMode: roles.modes?.executor || "review",
+    reviewerEnabled: roles.reviewerEnabled,
     folder: targetFolder,
     machine: targetMachine,
   });
-  const { argv } = buildInteractiveLaunch(plannerAg, { role: "planner", task });
+  const { argv } = buildInteractiveLaunch(plannerAg, {
+    role: "planner",
+    model: roles.models?.planner || "",
+    effort: roles.efforts?.planner || "",
+    mode: roles.modes?.planner || "review",
+    task,
+  });
 
+  const modelSuffix = roles.models?.planner ? ` · ${formatModelShortLabel(plannerAg.key, roles.models.planner)}` : "";
   run("tab.new", {
-    name: `${tr("规划", "Planner")} · ${plannerAg.name || roles.planner}`,
+    name: `${tr("规划", "Planner")} · ${plannerAg.name || roles.planner}${modelSuffix}`,
     ...(targetSpace ? { space: targetSpace.id } : {}),
     ...(targetFolder ? { folder: targetFolder } : {}),
     argv,
   });
 
-  return { ok: true, planner: plannerAg, executor: execAg, explorer: explAg };
+  return { ok: true, planner: plannerAg, executor: execAg, reviewer: revAg };
 }
 
 export function sanitizeHcName(raw, prefix = "exec") {
@@ -728,24 +1236,30 @@ export async function spawnSubagentWorker({
   }
 
   const roles = getCollabRoles(installed);
-  if (role === "explorer" && !roles.explorer) {
-    return { ok: false, error: tr("浏览者角色当前未启用，请先在角色条中为其选择 CLI", "Explorer role is currently disabled. Select a CLI for it first.") };
+  if (role === "reviewer" && !roles.reviewerEnabled) {
+    return { ok: false, error: tr("审核者角色当前已关闭，请先在角色栏开启审核者", "Reviewer role is currently disabled. Enable Reviewer first.") };
   }
 
-  const workerKey = role === "explorer" ? roles.explorer : roles.executor;
+  const workerKey = role === "reviewer" ? roles.reviewer : roles.executor;
+  const workerModel = role === "reviewer" ? (roles.models?.reviewer || "") : (roles.models?.executor || "");
+  const workerEffort = role === "reviewer" ? (roles.efforts?.reviewer || "") : (roles.efforts?.executor || "");
+  const workerMode = role === "reviewer" ? "decision" : (roles.modes?.executor || "review");
   const workerAg = findInstalledAgent(installed, workerKey) ?? installed[0] ?? { key: workerKey || "codex", run: null };
 
-  // Keep hc templates synced for Unix/macOS & `hc templates` visibility
+  if (!machine && roles.reviewerEnabled) {
+    prewarmReviewer(folder).catch(() => {});
+  }
+
   try {
     await syncHcTemplates({ roles, installedAgents: installed, on: machine });
   } catch {}
 
-  const workerName = sanitizeHcName(name, role === "explorer" ? "expl" : "exec");
+  const workerName = sanitizeHcName(name, role === "reviewer" ? "rev" : "exec");
   const win = !machine && isWindows();
   const shellHint = win ? " Use PowerShell 7 (pwsh) or Herdr terminals, never legacy powershell.exe 5.1." : "";
   const roleGuard =
-    role === "explorer"
-      ? `Read-only exploration: do not edit files or spawn sub-agents.${shellHint} Output concise findings with file paths and line numbers, then end your turn.`
+    role === "reviewer"
+      ? `Read-only review: inspect diffs, code, and test results without editing files or spawning sub-agents.${shellHint} Output concise findings with file paths and line numbers, then end your turn.`
       : `Stay within scope, do not spawn sub-agents, verify your changes.${shellHint} Output a concise final summary before ending your turn.`;
 
   let launchTask = "";
@@ -762,7 +1276,6 @@ export async function spawnSubagentWorker({
     launchTask = `${cleanTask} ${roleGuard}`;
   }
 
-  // Keep live display.json synced so spawned sub-agents match Herdr's current light/dark theme from millisecond 0
   const disp = syncActiveDisplayTheme(theme());
   const fgColor = disp?.fg || normalizeHexColor(theme()?.foreground);
   const bgColor = disp?.bg || normalizeHexColor(theme()?.background);
@@ -770,66 +1283,104 @@ export async function spawnSubagentWorker({
 
   const baseArgs = ["run", "--bg", "--json", "--name", workerName, "--label", `role=${role}`];
   if (parent) {
-    baseArgs.push("--no-notify", "--label", "auto_review=planner");
+    baseArgs.push("--no-notify", "--label", "auto_review=reviewer");
   }
   if (folder) baseArgs.push("--cwd", folder);
   if (machine) baseArgs.push("--on", machine);
   if (parent) baseArgs.push("--parent", parent);
   else baseArgs.push("--no-parent");
 
-  const { argv: directArgv } = buildInteractiveLaunch(workerAg, { role, task: launchTask, singleLine: true });
+  const { argv: directArgv } = buildInteractiveLaunch(workerAg, {
+    role,
+    model: workerModel,
+    effort: workerEffort,
+    mode: workerMode,
+    task: launchTask,
+    singleLine: true,
+  });
 
-  const runViaPlusDaemon = async () => {
-    const exe = daemonExePath();
-    const spawnArgs = ["spawn", "--bg", "--name", workerName, "--label", `role=${role}`];
-    if (parent) {
-      spawnArgs.push("--no-notify", "--label", "auto_review=planner");
-    }
-    if (folder) spawnArgs.push("--cwd", folder);
-    if (machine) spawnArgs.push("--on", machine);
-    if (parent) spawnArgs.push("--parent", parent);
-    else spawnArgs.push("--no-parent");
-    if (fgColor) spawnArgs.push("--fg-color", fgColor);
-    if (bgColor) spawnArgs.push("--bg-color", bgColor);
-    if (cursorColor) spawnArgs.push("--cursor-color", cursorColor);
-    spawnArgs.push("--", ...directArgv);
+  const spawnLabels = { role };
+  if (parent) {
+    spawnLabels.auto_review = "reviewer";
+  }
+
+  let parsed = null;
+  let r = null;
+
+  if (!machine) {
     try {
-      return await exec(exe, spawnArgs, { timeout: 20000 });
-    } catch (e) {
-      return { code: -1, stdout: "", stderr: String(e?.message ?? e) };
-    }
-  };
+      const httpRes = await postDaemonSpawn({
+        name: workerName,
+        cwd: folder || "",
+        parent: parent || "",
+        no_parent: !parent,
+        no_notify: Boolean(parent),
+        fg: fgColor || "",
+        bg: bgColor || "",
+        cursor: cursorColor || "",
+        labels: spawnLabels,
+        argv: directArgv,
+      });
+      if (httpRes?.ok && httpRes.terminal) {
+        parsed = httpRes;
+      }
+    } catch {}
+  }
 
-  const runDirectHc = async () => hc([...baseArgs, "--", ...directArgv]);
+  if (!parsed) {
+    const runViaPlusDaemon = async () => {
+      const exe = daemonExePath();
+      const spawnArgs = ["spawn", "--bg", "--name", workerName, "--label", `role=${role}`];
+      if (parent) {
+        spawnArgs.push("--no-notify", "--label", "auto_review=reviewer");
+      }
+      if (folder) spawnArgs.push("--cwd", folder);
+      if (machine) spawnArgs.push("--on", machine);
+      if (parent) spawnArgs.push("--parent", parent);
+      else spawnArgs.push("--no-parent");
+      if (fgColor) spawnArgs.push("--fg-color", fgColor);
+      if (bgColor) spawnArgs.push("--bg-color", bgColor);
+      if (cursorColor) spawnArgs.push("--cursor-color", cursorColor);
+      spawnArgs.push("--", ...directArgv);
+      try {
+        return await exec(exe, spawnArgs, { timeout: 20000 });
+      } catch (e) {
+        return { code: -1, stdout: "", stderr: String(e?.message ?? e) };
+      }
+    };
 
-  // Prefer `plus-daemon spawn` so herdr-core receives Herdr's active light/dark `display` palette at startup
-  let r = await runViaPlusDaemon();
-  if (r.code !== 0) {
-    if (win) {
-      // On Windows, herdr-core v0.1.x template runner invokes `sh -c` which fails when sh is not on daemon PATH.
-      // Direct `-- <cli-argv>` uses native Windows CreateProcess/PATHEXT resolution and preserves agent status tracking.
-      r = await runDirectHc();
-    } else {
-      r = await hc([...baseArgs, role, launchTask]);
-      if (r.code !== 0 && /cannot start "sh"/i.test(`${r.stderr || ""} ${r.stdout || ""}`)) {
+    const runDirectHc = async () => hc([...baseArgs, "--", ...directArgv]);
+
+    r = await runViaPlusDaemon();
+    if (r.code !== 0) {
+      if (win) {
         r = await runDirectHc();
+      } else {
+        r = await hc([...baseArgs, role, launchTask]);
+        if (r.code !== 0 && /cannot start "sh"/i.test(`${r.stderr || ""} ${r.stdout || ""}`)) {
+          r = await runDirectHc();
+        }
       }
     }
+
+    if (r.code !== 0) {
+      return { ok: false, error: parseHcError(r) };
+    }
+    try {
+      parsed = JSON.parse(r.stdout);
+    } catch {}
   }
 
-  if (r.code !== 0) {
-    return { ok: false, error: parseHcError(r) };
-  }
-  let parsed = null;
-  try {
-    parsed = JSON.parse(r.stdout);
-  } catch {}
   const termObj = parsed?.terminal ?? parsed ?? null;
   const addr = parsed?.address ?? termObj?.address ?? null;
   if (addr && termObj?.first_message?.started === false) {
     try {
-      await hc(["keys", addr, "enter"]);
-    } catch {}
+      await daemonHcKeys(addr, ["enter"]);
+    } catch {
+      try {
+        await hc(["keys", addr, "enter"]);
+      } catch {}
+    }
   }
   return { ok: true, name: workerName, address: addr, terminal: termObj };
 }
@@ -865,89 +1416,91 @@ function recordReviewHistory(entry) {
 }
 
 /**
- * Performs an immediate out-of-band Planner CLI review (`plus-daemon review`) for a blocked sub-agent.
- * Unlike typing into a busy Planner's TUI via `hc send` (which gets trapped in the Planner's wait queue),
- * this invokes the Planner's configured CLI in fast non-interactive read-only mode in parallel, immediately
- * approving/rejecting the blocked sub-agent via `hc keys` without interrupting or queueing behind the Planner.
+ * Performs an immediate out-of-band Reviewer evaluation for a blocked sub-agent.
+ * Prefers the running `plus-daemon` HTTP `/api/review` (warm persistent worker + fast-path + persistent hc connect),
+ * falling back to `plus-daemon review` subprocess if the daemon is not running yet.
  */
-export async function reviewBlockedSubagentInstant(child, { force = false, cooldownMs = 90000 } = {}) {
+export async function reviewBlockedSubagentInstant(child, { force = false, cooldownMs = 60000 } = {}) {
   const addr = child?.address;
   const parent = child?.parent ?? null;
   if (!addr) {
     return { ok: false, skipped: true, reason: "missing-terminal" };
   }
 
-  const allTerms = terminals();
-  const allAgents = agents();
-  const parentTerm = parent ? allTerms.find((t) => t.address === parent) : null;
-  const parentLive = Boolean(parentTerm && parentTerm.state === "live");
-  const parentStatus = parentLive
-    ? (allAgents.find((a) => a.address === parent)?.status ?? parentTerm.status ?? null)
-    : null;
-
-  let excerpt = "";
-  try {
-    const r = await hc(["read", "--lines", "25", addr]);
-    if (r.code === 0) {
-      excerpt = compactBlockedExcerpt(r.stdout, 140);
-    }
-  } catch {}
-
-  const sig = `${addr}::${excerpt}`;
-  const now = Date.now();
-  const prevMap = { ...(shared(COLLAB_BLOCKED_NOTIFIED_KEY) ?? {}) };
-  const prevEntry = prevMap[addr];
-  if (!force && prevEntry && prevEntry.sig === sig && now - Number(prevEntry.at ?? 0) < cooldownMs) {
-    return { ok: false, skipped: true, reason: "cooldown" };
-  }
-
   const labelName = child.name || child.template || addr;
   const roles = getCollabRoles();
-  const plannerCli = normalizeCliKey(parentTerm?.program?.key || roles.planner || "antigravity");
-
-  // Mark as reviewing so concurrent ticks don't re-trigger on the same prompt
-  prevMap[addr] = { sig, at: now, parent, decision: "reviewing" };
-  setShared(COLLAB_BLOCKED_NOTIFIED_KEY, prevMap);
-
-  const exe = daemonExePath();
-  const args = ["review", "--terminal", addr, "--timeout", "45"];
-  if (parentLive && parent) args.push("--parent", parent);
-  if (plannerCli) args.push("--planner-cli", plannerCli);
-  if (force) args.push("--force");
+  const reviewerCli = normalizeCliKey(roles.reviewer || "antigravity");
+  const reviewerModel = roles.models?.reviewer || "";
+  const reviewerEffort = roles.efforts?.reviewer || "";
 
   let daemonRes = null;
   let daemonMissing = false;
+
   try {
-    const r = await exec(exe, args, { timeout: 65000 });
-    const raw = (r.stdout || r.stderr || "").trim();
-    if (raw) {
-      try {
-        daemonRes = JSON.parse(raw);
-      } catch {}
+    daemonRes = await postDaemonReview({
+      terminal: addr,
+      parent: parent || "",
+      reviewer_cli: reviewerCli,
+      model: reviewerModel,
+      effort: reviewerEffort,
+      no_fast_path: !roles.fastPath,
+      force: Boolean(force),
+      timeout_sec: 45,
+    });
+  } catch {
+    // Daemon not reachable via HTTP; wake it up in background for subsequent reviews and run one-shot CLI fallback
+    ensureDaemonRunning().catch(() => {});
+
+    let excerpt = "";
+    try {
+      const r = await hc(["read", "--lines", "25", addr]);
+      if (r.code === 0) excerpt = compactBlockedExcerpt(r.stdout, 140);
+    } catch {}
+    const sig = `${addr}::${excerpt}`;
+    const now = Date.now();
+    const prevMap = { ...(shared(COLLAB_BLOCKED_NOTIFIED_KEY) ?? {}) };
+    const prevEntry = prevMap[addr];
+    if (!force && prevEntry && prevEntry.sig === sig && now - Number(prevEntry.at ?? 0) < cooldownMs) {
+      return { ok: false, skipped: true, reason: "cooldown" };
     }
-    if (!daemonRes && r.code !== 0) {
-      if (/enoent|not found|cannot find|cannot start/i.test(raw)) {
+    prevMap[addr] = { sig, at: now, parent, decision: "reviewing" };
+    setShared(COLLAB_BLOCKED_NOTIFIED_KEY, prevMap);
+
+    const exe = daemonExePath();
+    const args = ["review", "--terminal", addr, "--timeout", "45"];
+    if (parent) args.push("--parent", parent);
+    if (reviewerCli) args.push("--reviewer-cli", reviewerCli);
+    if (reviewerModel) args.push("--model", reviewerModel);
+    if (reviewerEffort) args.push("--effort", reviewerEffort);
+    if (!roles.fastPath) args.push("--no-fast-path");
+    if (force) args.push("--force");
+
+    try {
+      const r = await exec(exe, args, { timeout: 65000 });
+      const raw = (r.stdout || r.stderr || "").trim();
+      if (raw) {
+        try {
+          daemonRes = JSON.parse(raw);
+        } catch {}
+      }
+      if (!daemonRes && r.code !== 0) {
+        if (/enoent|not found|cannot find|cannot start/i.test(raw)) {
+          daemonMissing = true;
+        } else {
+          daemonRes = { ok: false, decision: "escalate", applied: false, reason: raw || `plus-daemon exited ${r.code}` };
+        }
+      }
+    } catch (e) {
+      const msg = String(e?.message ?? e);
+      if (/enoent|not found|cannot find|cannot start/i.test(msg)) {
         daemonMissing = true;
       } else {
-        daemonRes = { ok: false, decision: "escalate", applied: false, reason: raw || `plus-daemon exited ${r.code}` };
+        daemonRes = { ok: false, decision: "escalate", applied: false, reason: msg };
       }
-    }
-  } catch (e) {
-    const msg = String(e?.message ?? e);
-    if (/enoent|not found|cannot find|cannot start/i.test(msg)) {
-      daemonMissing = true;
-    } else {
-      daemonRes = { ok: false, decision: "escalate", applied: false, reason: msg };
     }
   }
 
-  // Never inject review messages directly into the main Planner's TUI via `hc send`.
-  // Auto-review is strictly out-of-band (`plus-daemon review`); if plus-daemon is missing,
-  // escalate cleanly via toast notification for human confirmation.
   if (daemonMissing) {
-    const updated = { ...(shared(COLLAB_BLOCKED_NOTIFIED_KEY) ?? {}) };
-    updated[addr] = { sig, at: Date.now(), parent, decision: "escalate" };
-    setShared(COLLAB_BLOCKED_NOTIFIED_KEY, updated);
     return {
       ok: true,
       decision: "escalate",
@@ -955,24 +1508,22 @@ export async function reviewBlockedSubagentInstant(child, { force = false, coold
       addr,
       parent,
       labelName,
-      excerpt,
-      reason: tr("未检测到 plus-daemon，请人工确认（不会向主规划者注入消息）", "plus-daemon unavailable; manual confirmation needed (no message sent to Planner)"),
+      reason: tr("未检测到 plus-daemon，请人工确认", "plus-daemon unavailable; manual confirmation needed"),
     };
   }
 
   const finalDecision = daemonRes?.decision || "escalate";
   const updated = { ...(shared(COLLAB_BLOCKED_NOTIFIED_KEY) ?? {}) };
   if (finalDecision === "approve" && daemonRes?.applied && daemonRes?.after_status && daemonRes.after_status !== "blocked") {
-    // Unblocked cleanly: clear entry so any subsequent future prompt can be reviewed immediately
     delete updated[addr];
   } else {
     updated[addr] = {
-      sig,
+      sig: daemonRes?.screen_hash || addr,
       at: Date.now(),
       parent,
       decision: finalDecision,
       reason: daemonRes?.reason || "",
-      reviewerCli: daemonRes?.reviewer_cli || plannerCli,
+      reviewerCli: daemonRes?.reviewer_cli || reviewerCli,
     };
   }
   setShared(COLLAB_BLOCKED_NOTIFIED_KEY, updated);
@@ -983,7 +1534,9 @@ export async function reviewBlockedSubagentInstant(child, { force = false, coold
       terminal: addr,
       name: labelName,
       parent,
-      reviewerCli: daemonRes?.reviewer_cli || plannerCli,
+      reviewerCli: daemonRes?.reviewer_cli || reviewerCli,
+      reviewerModel: daemonRes?.reviewer_model || reviewerModel,
+      fastPath: Boolean(daemonRes?.fast_path),
       decision: finalDecision,
       applied: Boolean(daemonRes?.applied),
       keys: daemonRes?.keys ?? [],
@@ -997,15 +1550,16 @@ export async function reviewBlockedSubagentInstant(child, { force = false, coold
     ok: Boolean(daemonRes?.ok),
     decision: finalDecision,
     applied: Boolean(daemonRes?.applied),
+    fastPath: Boolean(daemonRes?.fast_path),
     keys: daemonRes?.keys ?? [],
     reason: daemonRes?.reason || "",
     guidance: daemonRes?.guidance || "",
-    reviewerCli: daemonRes?.reviewer_cli || plannerCli,
+    reviewerCli: daemonRes?.reviewer_cli || reviewerCli,
+    reviewerModel: daemonRes?.reviewer_model || reviewerModel,
     afterStatus: daemonRes?.after_status || "",
     addr,
     parent,
     labelName,
-    excerpt,
   };
 }
 
@@ -1034,6 +1588,19 @@ export async function sendMessageToTerminal(target, rawText) {
     .trim();
   if (!target || !clean) return { ok: false, error: "empty" };
 
+  try {
+    const httpRes = await daemonHcSend(target, clean);
+    if (httpRes?.ok) {
+      if (httpRes.started === false) {
+        try {
+          await daemonHcKeys(target, ["enter"]);
+          return { ok: true, started: false, recovered: true, status: httpRes.status ?? null };
+        } catch {}
+      }
+      return { ok: true, started: httpRes.started ?? true, recovered: false, status: httpRes.status ?? null };
+    }
+  } catch {}
+
   const r = await hc(["send", "--json", target, clean]);
   if (r.code !== 0) {
     return { ok: false, error: parseHcError(r) };
@@ -1044,8 +1611,6 @@ export async function sendMessageToTerminal(target, rawText) {
   } catch {}
 
   if (parsed && parsed.started === false) {
-    // TUI composers (e.g. Codex bracketed paste folding) occasionally leave the pasted text as an unsubmitted draft.
-    // Nudge once with Enter so the turn starts cleanly.
     try {
       await hc(["keys", target, "enter"]);
       return { ok: true, started: false, recovered: true, status: parsed.status ?? null };

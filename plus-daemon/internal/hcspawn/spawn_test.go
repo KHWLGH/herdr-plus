@@ -97,7 +97,7 @@ func TestParseArgsAndBuildRunParams(t *testing.T) {
 
 	// Explicit --notify opts back into herdr-core parent notes
 	notifyOpts, err := ParseArgs([]string{
-		"--bg", "--notify", "--label", "role=executor", "--label", "auto_review=planner", "--", "codex", "hi",
+		"--bg", "--notify", "--label", "role=executor", "--label", "auto_review=reviewer", "--", "codex", "hi",
 	})
 	if err != nil {
 		t.Fatalf("ParseArgs(--notify) error: %v", err)
@@ -105,5 +105,17 @@ func TestParseArgsAndBuildRunParams(t *testing.T) {
 	notifyParams := BuildRunParams(notifyOpts, disp)
 	if _, hasNoNotify := notifyParams["no_notify"]; hasNoNotify {
 		t.Fatalf("expected --notify to omit no_notify, got %#v", notifyParams["no_notify"])
+	}
+
+	// Reviewer role also defaults to no_notify=true
+	revOpts, err := ParseArgs([]string{
+		"--bg", "--label", "role=reviewer", "--label", "auto_review=reviewer", "--", "agy", "--mode", "plan", "Review diff",
+	})
+	if err != nil {
+		t.Fatalf("ParseArgs(reviewer) error: %v", err)
+	}
+	revParams := BuildRunParams(revOpts, disp)
+	if noNotify, _ := revParams["no_notify"].(bool); !noNotify {
+		t.Fatalf("expected no_notify=true by default for reviewer sub-agent, got %#v", revParams["no_notify"])
 	}
 }

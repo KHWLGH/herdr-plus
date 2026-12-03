@@ -1,7 +1,8 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { keys, props, closeOverlay, theme, checking } from "herdr";
-import { isEn, tr } from "./shared/i18n.js";
+import { keys, props, closeOverlay, theme, checking, window } from "herdr";
+import { tr } from "./shared/i18n.js";
+import { formatShortcutLabel } from "./shared/utils.js";
 
 const GROUPS = [
   [{ zh: "工作区", en: "Workspaces" }, /^space\.|plus-space-new/],
@@ -34,12 +35,16 @@ const EXACT_LABELS = {
   "pane.swap:down": ["与下方分屏交换位置", "Swap pane down"],
   "pane.close": ["关闭当前分屏", "Close pane"],
   "pane.zoom": ["最大化 / 还原当前分屏", "Zoom / unzoom pane"],
+  "pane.resize": ["调整分屏大小", "Resize pane"],
   "agent.next": ["切换到下一个智能体", "Next agent"],
   "agent.prev": ["切换到上一个智能体", "Previous agent"],
+  "agent.select": ["选择智能体", "Select agent"],
   "terminal.copy": ["复制选中文本", "Copy selection"],
   "terminal.paste": ["粘贴剪贴板文本", "Paste clipboard text"],
   "terminal.paste_image": ["粘贴剪贴板图片", "Paste clipboard image"],
   "terminal.search": ["搜索终端内容", "Search terminal"],
+  "terminal.select_all": ["全选终端内容", "Select all in terminal"],
+  "terminal.send_key": ["向终端发送按键", "Send key to terminal"],
   "mod.open:plus-space-new": ["打开 / 新建工作区", "Open / New workspace"],
   "mod.open:plus-sessions": ["打开多智能体对话管理中心", "Agent conversations hub"],
   "mod.open:plus-subagents": ["打开子智能体与 CLI 协同中心", "Sub-agents & CLI collab hub"],
@@ -51,19 +56,23 @@ const EXACT_LABELS = {
   "mod.open:plus-palette": ["打开命令面板", "Open command palette"],
   "mod.open:plus-help": ["查看快捷键列表", "Keyboard shortcuts"],
   "mod.open:plus-settings": ["打开设置", "Open settings"],
+  "mod.clone": ["复制扩展模块", "Duplicate mod"],
   "app.help": ["查看快捷键列表", "Keyboard shortcuts"],
   "app.palette": ["打开命令面板", "Open command palette"],
   "app.settings": ["打开设置", "Open settings"],
   "app.zoom_in": ["放大界面", "Zoom in"],
   "app.zoom_out": ["缩小界面", "Zoom out"],
   "app.zoom_reset": ["重置界面缩放", "Reset zoom"],
+  "app.restart": ["重启 Herdr 客户端（保持终端运行）", "Restart Herdr (keep terminals running)"],
   "layout.toggle:sidebar": ["折叠 / 展开侧边栏", "Toggle sidebar"],
+  "plus.toggle-sidebar": ["折叠 / 隐藏左侧栏", "Toggle left sidebar (rail / hide)"],
   "layout.switch": ["切换界面布局", "Switch layout"],
+  "layout.clone": ["复制布局", "Duplicate layout"],
 };
 
 function label(action) {
   if (!action) return "";
-  if (EXACT_LABELS[action]) return isEn() ? EXACT_LABELS[action][1] : EXACT_LABELS[action][0];
+  if (Object.hasOwn(EXACT_LABELS, action)) return tr(...EXACT_LABELS[action]);
   if (action.includes("plus-diff")) return tr("打开 Git 视图", "Open Git view");
   if (action.startsWith("space.select:")) {
     const n = action.split(":")[1];
@@ -76,9 +85,22 @@ function label(action) {
   if (action.startsWith("send:")) {
     return tr("发送控制序列 ", "Send sequence ") + JSON.stringify(action.slice(5));
   }
-  const [name, arg] = action.split(":");
-  const words = name.replace(/[._]/g, " ");
+  const [name, ...args] = action.split(":");
+  const arg = args.join(":");
+  const words = Object.hasOwn(EXACT_LABELS, name) ? tr(...EXACT_LABELS[name]) : name.replace(/[._]/g, " ");
   return arg ? `${words} ${arg}` : words;
+}
+
+function actionWithArgument(action) {
+  if (!action.startsWith("{")) return action;
+  try {
+    const { command, args } = JSON.parse(action);
+    if (typeof command !== "string") return action;
+    const arg = args?.name ?? args?.direction ?? args?.key ?? args?.index;
+    return typeof arg === "string" || typeof arg === "number" ? `${command}:${arg}` : command;
+  } catch {
+    return action;
+  }
 }
 
 export default class PlusHelp extends View {
@@ -97,14 +119,15 @@ export default class PlusHelp extends View {
 
   render() {
     const t = theme();
+    const mac = window()?.platform === "macos";
     const f = this.filter.toLowerCase();
-    const all = keys().filter((k) => {
-      if (!f) return true;
-      return k.keys.toLowerCase().includes(f) || k.action.toLowerCase().includes(f) || label(k.action).toLowerCase().includes(f);
-    });
+    const all = keys()
+      .map((k) => ({ ...k, shortcut: formatShortcutLabel(k.keys, mac), command: actionWithArgument(k.action) }))
+      .filter((k) => !f || k.keys.toLowerCase().includes(f) || k.shortcut.toLowerCase().includes(f) ||
+        k.action.toLowerCase().includes(f) || label(k.command).toLowerCase().includes(f));
     const seen = new Set();
     const groups = GROUPS.map(([nameObj, re]) => {
-      const rows = all.filter((k) => !seen.has(k) && re.test(k.action) && (seen.add(k) || true));
+      const rows = all.filter((k) => !seen.has(k) && re.test(k.command) && (seen.add(k) || true));
       return [tr(nameObj.zh, nameObj.en), rows];
     }).filter(([, rows]) => rows.length > 0);
     return v_flex()
@@ -175,7 +198,7 @@ export default class PlusHelp extends View {
                           .w(190)
                           .text_color(t.accent)
                           .child(
-                            k.keys +
+                            k.shortcut +
                               (k.section === "terminal"
                                 ? tr("  (终端)", "  (terminal)")
                                 : k.section?.startsWith("layout:")
@@ -183,7 +206,7 @@ export default class PlusHelp extends View {
                                   : ""),
                           ),
                       )
-                      .child(div().text_color(t.foreground).child(label(k.action))),
+                      .child(div().text_color(t.foreground).child(label(k.command))),
                   ),
                 ),
             ),

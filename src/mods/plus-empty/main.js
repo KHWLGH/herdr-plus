@@ -1,5 +1,5 @@
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, Popup } from "gpui-base";
 import {
   spaces,
   panes,
@@ -27,9 +27,17 @@ import {
   findInstalledAgent,
   getCollabRoles,
   launchPlannerTab,
+  loadCliModels,
+  normalizeCliKey,
   setCollabRoles,
+  setReviewerEnabled,
   syncHcTemplates,
 } from "./shared/cli-collab.js";
+import {
+  createPopupToggleGuard,
+  renderRoleConfigPopover,
+  renderRoleTriggerCard,
+} from "./shared/collab-picker.js";
 
 const I = (name) => `mods/plus-empty/assets/${name}.svg`;
 const KNOWN_CACHE_KEY = "new-menu.agents";
@@ -80,7 +88,9 @@ export default class PlusEmpty extends View {
     this.recentSessions = [];
     this.sessionsLoadedKey = "";
     this.pickingRole = null;
+    this.popupGuard = createPopupToggleGuard();
     this.launching = false;
+    this.modelsLoading = false;
     this.inputFocused = false;
     this.lang = getLang();
     this.rebuildingInput = false;
@@ -90,6 +100,7 @@ export default class PlusEmpty extends View {
     if (checking()) return;
 
     this.ensureAgentsLoaded(machine, cx);
+    this.refreshModels(false, cx);
     const space = this.resolveSpace();
     const folder = this.resolveFolder(space);
     if (folder) this.ensureRecentSessions(folder, machine, cx);
@@ -242,13 +253,32 @@ export default class PlusEmpty extends View {
     }
   }
 
+  refreshModels(forceRefresh = false, cx) {
+    if (this.modelsLoading) return;
+    this.modelsLoading = true;
+    cx.spawn(async (cx) => {
+      try {
+        await loadCliModels({ refresh: forceRefresh });
+      } catch {
+      } finally {
+        this.modelsLoading = false;
+        cx.notify();
+      }
+    });
+  }
+
   pickRoleCli(role, cliKey, cx) {
     const space = this.resolveSpace();
     const machine = space?.machine ?? null;
-    setCollabRoles({ [role]: cliKey });
-    this.pickingRole = null;
+    const prev = getCollabRoles(this.agents);
+    const cliChanged = normalizeCliKey(prev[role]) !== normalizeCliKey(cliKey);
+    setCollabRoles({
+      [role]: cliKey,
+      ...(role === "reviewer" ? { reviewerEnabled: true } : {}),
+      ...(cliChanged ? { models: { [role]: "" } } : {}),
+    });
     cx.notify();
-    if (role === "executor" || role === "explorer") {
+    if (role === "executor" || role === "reviewer") {
       cx.spawn(async (cx) => {
         try {
           await syncHcTemplates({ installedAgents: this.agents, on: machine });
@@ -262,6 +292,64 @@ export default class PlusEmpty extends View {
         cx.notify();
       });
     }
+  }
+
+  pickRoleModel(role, modelId, cx) {
+    const space = this.resolveSpace();
+    const machine = space?.machine ?? null;
+    setCollabRoles({ models: { [role]: modelId || "" } });
+    cx.notify();
+    if (role === "executor" || role === "reviewer") {
+      cx.spawn(async (cx) => {
+        try {
+          await syncHcTemplates({ installedAgents: this.agents, on: machine });
+        } catch {}
+        cx.notify();
+      });
+    }
+  }
+
+  pickRoleEffort(role, effort, cx) {
+    const space = this.resolveSpace();
+    const machine = space?.machine ?? null;
+    setCollabRoles({ efforts: { [role]: effort || "" } });
+    cx.notify();
+    if (role === "executor" || role === "reviewer") {
+      cx.spawn(async (cx) => {
+        try {
+          await syncHcTemplates({ installedAgents: this.agents, on: machine });
+        } catch {}
+        cx.notify();
+      });
+    }
+  }
+
+  pickRoleMode(role, mode, cx) {
+    const space = this.resolveSpace();
+    const machine = space?.machine ?? null;
+    setCollabRoles({ modes: { [role]: mode || "review" } });
+    cx.notify();
+    if (role === "executor") {
+      cx.spawn(async (cx) => {
+        try {
+          await syncHcTemplates({ installedAgents: this.agents, on: machine });
+        } catch {}
+        cx.notify();
+      });
+    }
+  }
+
+  toggleReviewerRole(enabled, cx) {
+    const space = this.resolveSpace();
+    const machine = space?.machine ?? null;
+    setReviewerEnabled(enabled);
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await syncHcTemplates({ installedAgents: this.agents, on: machine });
+      } catch {}
+      cx.notify();
+    });
   }
 
   resumeRecent(s) {
@@ -281,105 +369,65 @@ export default class PlusEmpty extends View {
   }
 
   renderCollabFooter(t, roles) {
-    const roleBtn = (role, label, selectedKey, allowOff = false) => {
-      const ag = selectedKey ? findInstalledAgent(this.agents, selectedKey) : null;
+    const roleDropdown = (role, label, selectedKey, disabled = false) => {
       const open = this.pickingRole === role;
-      const name = ag ? ag.name : allowOff && !selectedKey ? tr("关闭", "Off") : selectedKey || "—";
-      return h_flex()
-        .id(`pe-role-${role}`)
-        .h(25)
-        .px(7)
-        .gap(5)
-        .flex_none()
-        .items_center()
-        .rounded(6)
-        .bg(open ? t.selected : "#00000000")
-        .cursor_pointer()
-        .hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => {
+      const trigger = renderRoleTriggerCard({
+        t,
+        id: `pe-role-${role}`,
+        role,
+        roleLabel: label,
+        cliKey: selectedKey,
+        modelId: roles.models?.[role] || "",
+        effort: roles.efforts?.[role] ?? (role === "reviewer" ? "low" : ""),
+        mode: role === "reviewer" ? "decision" : roles.modes?.[role] || "review",
+        disabled,
+        open,
+        installedAgents: this.agents,
+        compact: false,
+        assetFn: I,
+        onClick: (_e, cx) => {
+          if (!open && this.popupGuard.shouldIgnoreReopen(role)) return;
           this.pickingRole = open ? null : role;
           cx.notify();
-        })
-        .child(div().text_size(11).text_color(t.dim).whitespace_nowrap().child(label))
-        .when(Boolean(ag), (el) => el.child(cliIcon(ag, 12, t.foreground)))
-        .child(
-          div()
-            .text_size(11.8)
-            .font_medium()
-            .whitespace_nowrap()
-            .text_color(ag ? t.foreground : t.dim)
-            .child(name),
-        )
-        .child(svg(I(open ? "chevron-down" : "chevron-right")).size(10).flex_none().text_color(t.dim));
+        },
+      });
+      return Popup.new(`pe-pop-${role}`, trigger).when(open, (el) =>
+        el.content(
+          renderRoleConfigPopover({
+            t,
+            idPrefix: "pe",
+            role,
+            roles,
+            installedAgents: this.agents,
+            modelsLoading: this.modelsLoading,
+            assetFn: I,
+            onPickCli: (r, k, cx) => this.pickRoleCli(r, k, cx),
+            onPickModel: (r, m, cx) => this.pickRoleModel(r, m, cx),
+            onPickEffort: (r, ef, cx) => this.pickRoleEffort(r, ef, cx),
+            onPickMode: (r, md, cx) => this.pickRoleMode(r, md, cx),
+            onToggleReviewer: (en, cx) => this.toggleReviewerRole(en, cx),
+            onRefreshModels: (force, cx) => this.refreshModels(force, cx),
+            onClose: (cx) => {
+              this.popupGuard.markClosed(role);
+              this.pickingRole = null;
+              cx.notify();
+            },
+          }),
+        ),
+      );
     };
 
-    return v_flex()
+    return h_flex()
       .w_full()
       .min_w(0)
       .gap(6)
-      .child(
-        h_flex()
-          .w_full()
-          .min_w(0)
-          .gap(4)
-          .flex_wrap()
-          .items_center()
-          .child(roleBtn("planner", tr("规划", "Plan"), roles.planner, false))
-          .child(div().text_size(11).text_color(t.dim).child("→"))
-          .child(roleBtn("executor", tr("执行", "Exec"), roles.executor, false))
-          .child(div().mx(2).h(12).w(1).bg(t.border))
-          .child(roleBtn("explorer", tr("浏览", "Expl"), roles.explorer, true)),
-      )
-      .when(Boolean(this.pickingRole), (box) =>
-        box.child(
-          h_flex()
-            .w_full()
-            .gap(5)
-            .flex_wrap()
-            .pt(4)
-            .border_t(1)
-            .border_color(t.border)
-            .when(this.pickingRole === "explorer", (el) => {
-              const isOff = !roles.explorer;
-              return el.child(
-                h_flex()
-                  .id("pe-pick-off")
-                  .h(24)
-                  .px(8)
-                  .items_center()
-                  .rounded(5)
-                  .bg(isOff ? t.selected : "#00000000")
-                  .text_size(11.5)
-                  .text_color(isOff ? t.foreground : t.muted)
-                  .cursor_pointer()
-                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                  .on_click((_e, cx) => this.pickRoleCli("explorer", null, cx))
-                  .child(tr("关闭浏览者", "Disable Explorer")),
-              );
-            })
-            .children(
-              this.agents.map((a) => {
-                const cur = roles[this.pickingRole];
-                const active = Boolean(cur && findInstalledAgent([a], cur));
-                return h_flex()
-                  .id(`pe-pick-${this.pickingRole}-${a.key}`)
-                  .h(24)
-                  .px(8)
-                  .gap(5)
-                  .items_center()
-                  .rounded(5)
-                  .bg(active ? t.selected : "#00000000")
-                  .text_size(11.5)
-                  .text_color(active ? t.foreground : t.muted)
-                  .cursor_pointer()
-                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                  .on_click((_e, cx) => this.pickRoleCli(this.pickingRole, a.key, cx))
-                  .child(cliIcon(a, 12, active ? t.accent : t.muted))
-                  .child(div().whitespace_nowrap().child(a.name));
-              }),
-            ),
-        ),
-      );
+      .flex_wrap()
+      .items_center()
+      .child(roleDropdown("planner", tr("规划", "Plan"), roles.planner, false))
+      .child(div().text_size(11).text_color(t.dim).child("→"))
+      .child(roleDropdown("executor", tr("执行", "Exec"), roles.executor, false))
+      .child(div().mx(2).h(12).w(1).bg(t.border))
+      .child(roleDropdown("reviewer", tr("审核", "Rev"), roles.reviewer, !roles.reviewerEnabled));
   }
 
   render(cx) {
@@ -443,6 +491,12 @@ export default class PlusEmpty extends View {
       .text_color(t.foreground)
       .text_size(13)
       .on_key_down((e, cx) => {
+        if (e.key === "escape" && this.pickingRole) {
+          this.pickingRole = null;
+          cx.stop_propagation();
+          cx.notify();
+          return;
+        }
         if (this.inputFocused) return;
         if (e.modifiers.control || e.modifiers.platform || e.modifiers.alt) return;
         if (/^[1-9]$/.test(e.key)) {
@@ -595,7 +649,6 @@ export default class PlusEmpty extends View {
                   .border_1()
                   .border_color(this.inputFocused ? t.accent : t.border)
                   .bg(t.surface)
-                  .overflow_hidden()
                   // Top bar inside card: Native segmented mode switcher
                   .child(
                     h_flex()
@@ -718,6 +771,7 @@ export default class PlusEmpty extends View {
                       .min_w(0)
                       .px(12)
                       .py(8)
+                      .rounded_b(11)
                       .border_t(1)
                       .border_color(t.border)
                       .bg(t.chrome)

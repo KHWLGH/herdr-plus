@@ -2,6 +2,7 @@ import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input, Popup } from "gpui-base";
 import {
   hc,
+  exec,
   run,
   theme,
   themes,
@@ -9,6 +10,8 @@ import {
   updates,
   telemetry,
   settings,
+  layout,
+  layoutOptions,
   layouts,
   shared,
   appHome,
@@ -22,19 +25,30 @@ import {
   window,
   checking,
 } from "herdr";
+import * as herdrMod from "herdr";
 import { getLang, isEn, setLang, tr } from "./shared/i18n.js";
 import { backoffMultiplier, isWindowVisible } from "./shared/perf-guard.js";
 import { withAlpha } from "./shared/utils.js";
+import { getReviewerStatus, resetReviewerWorker } from "./shared/herd-client.js";
 import {
   checkCliCollabSkills,
   findInstalledAgent,
   formatCommandLine,
+  formatEffortShort,
   getCollabRoles,
+  getEffortOptionsForCli,
+  getModelOptionsForCli,
+  getRunModeOptionsForRole,
+  loadCliModels,
+  normalizeCliKey,
+  normalizeRunMode,
   resolveCliCommand,
   setCollabRoles,
+  setReviewerEnabled,
   syncCliCollabSkills,
   syncHcTemplates,
 } from "./shared/cli-collab.js";
+import { createPopupToggleGuard, renderSelectDropdown } from "./shared/collab-picker.js";
 
 const I = (name) => `mods/plus-settings/assets/${name}.svg`;
 
@@ -42,7 +56,7 @@ const SECTIONS = [
   { id: "look", zh: "外观与语言", en: "Look & Language", icon: "palette" },
   { id: "collab", zh: "多 Agent 协作", en: "Multi-Agent", icon: "layers" },
   ...(window()?.platform === "macos" ? [{ id: "keyboard", zh: "键盘 (Option)", en: "Keyboard (Option)", icon: "keyboard" }] : []),
-  { id: "machines", zh: "远程主机", en: "Machines", icon: "server" },
+  { id: "machines", zh: "远程主机与环境", en: "Machines", icon: "server" },
   { id: "alerts", zh: "通知与提示音", en: "Alerts & Sounds", icon: "bell" },
   { id: "updates", zh: "软件更新", en: "Updates", icon: "refresh" },
   { id: "privacy", zh: "隐私与数据", en: "Privacy", icon: "shield" },
@@ -53,6 +67,34 @@ const LOOKS = {
   main: { zh: "Herdr 原版", en: "Herdr" },
   terminals: { zh: "极简终端", en: "Terminals" },
   win98: { zh: "Herdr 98", en: "Herdr 98" },
+};
+
+const LAYOUT_OPTION_LABELS = {
+  pane_gaps: {
+    label: ["分屏间距", "Pane gaps"],
+    desc: ["分屏窗格之间的留白间距。", "Space between split panes."],
+    choices: { off: ["关闭", "Off"], 4: ["4", "4"], 8: ["8", "8"], 12: ["12", "12"] },
+  },
+  sidebar_button: {
+    label: ["侧栏按钮行为", "Sidebar button"],
+    desc: ["点击左上角侧栏按钮时的行为。", "What clicking the sidebar button does."],
+    choices: { rail: ["折叠为窄条", "Fold to rail"], hide: ["隐藏", "Hide"] },
+  },
+  space_marks: {
+    label: ["工作区标记", "Space marks"],
+    desc: ["工作区在侧边栏中的标识方式。", "How spaces are marked in the sidebar."],
+    choices: { color: ["色点", "Color"], letter: ["首字母", "Letter"] },
+  },
+  helpers: {
+    label: ["子智能体助手", "Helpers"],
+    desc: ["智能体列表中子助手的默认展开方式，会保留你的手动折叠状态。", "How an agent's helpers start in the agents list. Your own folds are kept."],
+    choices: { show: ["展开", "Show"], folded: ["折叠", "Folded"] },
+  },
+  status_bar: {
+    label: ["底部状态栏", "Status bar"],
+    desc: ["显示底部状态栏，或隐藏以获得简洁边缘。", "Show the bottom status bar or hide it for a clean Sheet edge."],
+    choices: { show: ["显示", "Show"], hide: ["隐藏", "Hide"] },
+  },
 };
 
 const THEME_LABELS = {
@@ -115,8 +157,9 @@ export default class PlusSettings extends View {
     });
     this.person = {};
     this.raw = null;
-    this.previews = {};
+    this.previews = Object.create(null);
     this.previewsOf = "";
+    this.layoutTitles = Object.create(null);
     this.showData = false;
     this.asked = null;
     this.updateChecking = false;
@@ -128,9 +171,14 @@ export default class PlusSettings extends View {
     this.machineResults = {};
     this.machineEdit = null;
     this.machineNotice = null;
+    this.wslDistros = [];
+    this.wslListError = null;
     this.installedClis = (shared("new-menu.agents")?.[""] ?? []).filter((a) => a.installed);
     this.collabSkills = { claude: false, agents: false };
     this.collabBusy = false;
+    this.modelsLoading = false;
+    this.reviewerStatus = null;
+    this.collabGuard = createPopupToggleGuard();
     this.handle = cx.focus_handle();
     this.handle.focus();
     if (checking()) return;
@@ -154,9 +202,9 @@ export default class PlusSettings extends View {
       if (this.section !== "machines" || !isWindowVisible() || this.machineLoading) return;
       if (Date.now() - this.lastMachineLoadAt < 3000 * backoffMultiplier()) return;
       cx.spawn(async (cx) => {
-        const previous = JSON.stringify(this.machineList);
+        const previous = this.machineSnapshot();
         await this.loadMachines();
-        if (JSON.stringify(this.machineList) !== previous) cx.notify();
+        if (this.machineSnapshot() !== previous) cx.notify();
       });
     });
   }
@@ -178,17 +226,22 @@ export default class PlusSettings extends View {
   }
 
   loadPreviews(names, cx) {
-    this.previewsOf = names.join("\n");
+    const key = names.join("\n");
+    this.previewsOf = key;
     if (checking()) return;
     cx.spawn(async (cx) => {
-      const found = {};
+      const previews = Object.create(null);
+      const titles = Object.create(null);
       for (const name of names) {
         try {
-          const preview = JSON.parse((await readTextFile(`${appHome()}/layouts/${name}.json`)) ?? "{}").preview;
-          if (typeof preview === "string" && preview) found[name] = preview;
+          const { title, preview } = JSON.parse((await readTextFile(`${appHome()}/layouts/${name}.json`)) ?? "{}");
+          if (typeof preview === "string" && preview) previews[name] = preview;
+          if (typeof title === "string" && title.trim()) titles[name] = title.trim();
         } catch {}
       }
-      this.previews = found;
+      if (this.previewsOf !== key) return;
+      this.previews = previews;
+      this.layoutTitles = titles;
       cx.notify();
     });
   }
@@ -246,125 +299,528 @@ export default class PlusSettings extends View {
     try {
       this.collabSkills = await checkCliCollabSkills();
     } catch {}
+    try {
+      await loadCliModels({ refresh: false });
+    } catch {}
+    try {
+      this.reviewerStatus = await getReviewerStatus();
+    } catch {}
+  }
+
+  refreshCollabModels(forceRefresh, cx) {
+    if (this.modelsLoading) return;
+    this.modelsLoading = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await loadCliModels({ refresh: forceRefresh });
+      } catch {
+      } finally {
+        this.modelsLoading = false;
+        cx.notify();
+      }
+    });
   }
 
   collab(t, cx) {
     const roles = getCollabRoles(this.installedClis);
-    const cliChip = (role, cliObj, active, labelOverride = null, cliKeyOverride = undefined) => {
-      const targetKey = cliKeyOverride !== undefined ? cliKeyOverride : cliObj?.key;
-      const text = labelOverride ?? cliObj?.name ?? String(targetKey ?? "");
-      return h_flex()
-        .id(`st-col-${role}-${targetKey ?? "off"}`)
-        .h(28)
-        .px(10)
-        .gap(6)
-        .items_center()
-        .rounded(7)
-        .border_1()
-        .border_color(active ? t.accent : t.border)
-        .bg(active ? withAlpha(t.accent, "22") : t.raised)
-        .text_size(12.2)
-        .text_color(active ? t.foreground : t.muted)
-        .cursor_pointer()
-        .hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .on_click((_e, cx) => {
-          setCollabRoles({ [role]: targetKey });
-          cx.notify();
-          if (role === "executor" || role === "explorer") {
-            cx.spawn(async (cx) => {
-              try {
-                await syncHcTemplates({ installedAgents: this.installedClis });
-              } catch {}
-              cx.notify();
-            });
-          }
-        })
-        .when(Boolean(cliObj?.icon), (el) =>
-          el.child(cliObj.tint ? svg(cliObj.icon).size(13).text_color(active ? t.accent : t.muted) : image(cliObj.icon).size(13)),
-        )
-        .child(text);
+
+    const syncTemplatesAsync = (role, cx) => {
+      if (role !== "executor" && role !== "reviewer") return;
+      cx.spawn(async (cx) => {
+        try {
+          await syncHcTemplates({ installedAgents: this.installedClis });
+        } catch {}
+        cx.notify();
+      });
     };
 
-    const roleGroup = (role, title, about, allowOff = false) => {
-      const cur = roles[role];
-      const selectedAg = cur ? findInstalledAgent(this.installedClis, cur) : null;
-      const previewCmd = selectedAg ? formatCommandLine(resolveCliCommand(selectedAg, role)) : null;
-      return v_flex()
-        .py(12)
-        .gap(8)
-        .border_b(1)
-        .border_color(t.border)
-        .child(div().text_size(14).text_color(t.foreground).child(title))
-        .child(div().text_size(12.5).line_height("18px").text_color(t.dim).child(about))
+    const labeledControl = (label, ctrl) =>
+      v_flex()
+        .gap(4)
+        .min_w(0)
+        .child(div().text_size(11).font_medium().text_color(t.dim).child(label))
+        .child(ctrl);
+
+    const dropdownButton = (id, open, text, { icon = null, tint = true, danger = false, minW = 140, maxW = 210, tooltip = null, onClick }) =>
+      h_flex()
+        .id(id)
+        .h(30)
+        .min_w(minW)
+        .max_w(maxW)
+        .px(9)
+        .gap(6)
+        .items_center()
+        .justify_between()
+        .rounded(7)
+        .border_1()
+        .border_color(open ? t.accent : danger ? withAlpha(t.blocked, "66") : t.border)
+        .bg(t.raised)
+        .cursor_pointer()
+        .when(Boolean(tooltip), (el) => el.tooltip(tooltip))
+        .hover((s) => s.bg(t.hover))
+        .on_click(onClick)
         .child(
           h_flex()
+            .flex_1()
+            .min_w(0)
             .gap(6)
-            .flex_wrap()
-            .when(allowOff, (el) => el.child(cliChip(role, null, !cur, tr("关闭（不启用）", "Off (Disabled)"), null)))
-            .children(
-              this.installedClis.map((a) => {
-                const active = Boolean(cur && findInstalledAgent([a], cur));
-                return cliChip(role, a, active);
-              }),
+            .items_center()
+            .when(Boolean(icon), (el) =>
+              el.child(tint ? svg(icon).size(13).flex_none().text_color(t.foreground) : image(icon).size(13).flex_none()),
+            )
+            .child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .truncate()
+                .text_size(12.2)
+                .text_color(danger ? t.blocked : t.foreground)
+                .child(text),
             ),
+        )
+        .child(svg(I("chevron-down")).size(11.5).flex_none().text_color(open ? t.accent : t.muted));
+
+    const roleGroup = (role, title, about, isReviewer = false) => {
+      const cur = roles[role];
+      const curModel = roles.models?.[role] || "";
+      const curEffort = roles.efforts?.[role] ?? (isReviewer ? "low" : "");
+      const curMode = isReviewer ? "decision" : roles.modes?.[role] || "review";
+
+      const selectedAg = cur ? findInstalledAgent(this.installedClis, cur) : null;
+      const modelCatalog = cur ? getModelOptionsForCli(cur) : { models: [], defaultModel: "" };
+      const effortOpts = getEffortOptionsForCli(cur, curModel);
+      const modeOpts = getRunModeOptionsForRole(role, cur);
+      const previewCmd = selectedAg
+        ? formatCommandLine(resolveCliCommand(selectedAg, role, curModel, { effort: curEffort, mode: curMode }))
+        : null;
+
+      // 1. CLI Dropdown
+      const cliPickKey = `col-${role}-cli`;
+      const cliOpen = this.picking === cliPickKey;
+      const cliItems = this.installedClis.map((a) => ({
+        id: a.key,
+        label: a.name,
+        icon: a.icon,
+        tint: a.tint,
+      }));
+      const cliDropdown = renderSelectDropdown({
+        t,
+        id: `st-dd-${cliPickKey}`,
+        open: cliOpen,
+        width: 210,
+        maxHeight: 220,
+        items: cliItems,
+        selectedId: selectedAg?.key || cur,
+        assetFn: I,
+        onSelect: (targetKey, cx) => {
+          const cliChanged = normalizeCliKey(roles[role]) !== normalizeCliKey(targetKey);
+          setCollabRoles({
+            [role]: targetKey,
+            ...(isReviewer ? { reviewerEnabled: true } : {}),
+            ...(cliChanged ? { models: { [role]: "" } } : {}),
+          });
+          this.picking = null;
+          this.handle.focus();
+          cx.notify();
+          syncTemplatesAsync(role, cx);
+        },
+        onClose: (cx) => {
+          if (this.picking !== cliPickKey) return;
+          this.collabGuard.markClosed(cliPickKey);
+          this.picking = null;
+          this.handle.focus();
+          cx.notify();
+        },
+        trigger: dropdownButton(`st-btn-${cliPickKey}`, cliOpen, selectedAg?.name || cur || "—", {
+          icon: selectedAg?.icon,
+          tint: selectedAg?.tint,
+          minW: 132,
+          maxW: 165,
+          onClick: (_e, cx) => {
+            if (!cliOpen && this.collabGuard.shouldIgnoreReopen(cliPickKey)) return;
+            this.picking = cliOpen ? null : cliPickKey;
+            this.handle.focus();
+            cx.notify();
+          },
+        }),
+      });
+
+      // 2. Model Dropdown
+      const modPickKey = `col-${role}-model`;
+      const modOpen = this.picking === modPickKey;
+      const selectedModelObj = curModel ? modelCatalog.models.find((m) => m.id === curModel) : null;
+      const modDisplay = curModel
+        ? selectedModelObj?.label || curModel
+        : modelCatalog.defaultModel
+          ? tr(`默认 (${modelCatalog.defaultModel})`, `Default (${modelCatalog.defaultModel})`)
+          : tr("跟随 CLI 默认", "CLI Default");
+      const modItems = [
+        {
+          id: "",
+          label: tr("跟随 CLI 默认", "CLI Default"),
+          desc: modelCatalog.defaultModel ? tr(`当前默认: ${modelCatalog.defaultModel}`, `Default: ${modelCatalog.defaultModel}`) : "",
+        },
+        ...modelCatalog.models.map((m) => ({
+          id: m.id,
+          label: m.label || m.id,
+          fast: Boolean(m.fast),
+          desc: m.description || (m.id !== m.label ? m.id : ""),
+          tooltip: m.description ? `${m.id} — ${m.description}` : m.id,
+        })),
+      ];
+      const modHeader = h_flex()
+        .w_full()
+        .px(4)
+        .py(2)
+        .items_center()
+        .justify_between()
+        .child(div().text_size(11).font_medium().text_color(t.dim).child(tr("选择模型", "Select Model")))
+        .child(
+          h_flex()
+            .id(`st-mod-refresh-${role}`)
+            .h(22)
+            .px(7)
+            .gap(4)
+            .items_center()
+            .rounded(5)
+            .border_1()
+            .border_color(t.border)
+            .bg(t.raised)
+            .text_size(11)
+            .text_color(t.muted)
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .on_click((_e, cx) => this.refreshCollabModels(true, cx))
+            .child(this.modelsLoading ? svg(I("spinner")).size(10.5).spin(900) : svg(I("refresh")).size(10.5))
+            .child(tr("刷新列表", "Refresh")),
+        );
+      const modelDropdown = renderSelectDropdown({
+        t,
+        id: `st-dd-${modPickKey}`,
+        open: modOpen,
+        width: 290,
+        maxHeight: 220,
+        header: modHeader,
+        items: modItems,
+        selectedId: curModel,
+        assetFn: I,
+        onSelect: (modelId, cx) => {
+          setCollabRoles({ models: { [role]: modelId || "" } });
+          this.picking = null;
+          this.handle.focus();
+          cx.notify();
+          syncTemplatesAsync(role, cx);
+        },
+        onClose: (cx) => {
+          if (this.picking !== modPickKey) return;
+          this.collabGuard.markClosed(modPickKey);
+          this.picking = null;
+          this.handle.focus();
+          cx.notify();
+        },
+        trigger: dropdownButton(`st-btn-${modPickKey}`, modOpen, modDisplay, {
+          minW: 170,
+          maxW: 235,
+          tooltip: curModel || modDisplay,
+          onClick: (_e, cx) => {
+            if (!modOpen && this.collabGuard.shouldIgnoreReopen(modPickKey)) return;
+            this.picking = modOpen ? null : modPickKey;
+            this.handle.focus();
+            cx.notify();
+          },
+        }),
+      });
+
+      // 3. Thinking Effort Dropdown
+      const effPickKey = `col-${role}-effort`;
+      const effOpen = this.picking === effPickKey;
+      const effDisplay = curEffort ? formatEffortShort(curEffort) : tr("跟随 CLI 默认", "CLI Default");
+      const effortControl = effortOpts.length
+        ? renderSelectDropdown({
+            t,
+            id: `st-dd-${effPickKey}`,
+            open: effOpen,
+            width: 190,
+            maxHeight: 220,
+            items: [
+              { id: "", label: tr("跟随 CLI 默认", "CLI Default") },
+              ...effortOpts.map((o) => ({ id: o.id, label: `${o.label} (${o.id})` })),
+            ],
+            selectedId: curEffort,
+            assetFn: I,
+            onSelect: (effId, cx) => {
+              setCollabRoles({ efforts: { [role]: effId || "" } });
+              this.picking = null;
+              this.handle.focus();
+              cx.notify();
+              syncTemplatesAsync(role, cx);
+            },
+            onClose: (cx) => {
+              if (this.picking !== effPickKey) return;
+              this.collabGuard.markClosed(effPickKey);
+              this.picking = null;
+              this.handle.focus();
+              cx.notify();
+            },
+            trigger: dropdownButton(`st-btn-${effPickKey}`, effOpen, effDisplay, {
+              minW: 116,
+              maxW: 148,
+              onClick: (_e, cx) => {
+                if (!effOpen && this.collabGuard.shouldIgnoreReopen(effPickKey)) return;
+                this.picking = effOpen ? null : effPickKey;
+                this.handle.focus();
+                cx.notify();
+              },
+            }),
+          })
+        : h_flex()
+            .h(30)
+            .px(10)
+            .items_center()
+            .rounded(7)
+            .border_1()
+            .border_color(t.border)
+            .bg(t.background)
+            .text_size(12)
+            .text_color(t.dim)
+            .child(tr("不支持设置", "N/A"));
+
+      // 4. Run Mode Dropdown (or locked Decision-Only pill for Reviewer)
+      const modePickKey = `col-${role}-mode`;
+      const modeOpen = this.picking === modePickKey;
+      let modeControl = null;
+      if (isReviewer) {
+        const revOpt = modeOpts[0];
+        modeControl = h_flex()
+          .h(30)
+          .px(10)
+          .gap(6)
+          .items_center()
+          .rounded(7)
+          .border_1()
+          .border_color(withAlpha(t.ansi2, "55"))
+          .bg(withAlpha(t.ansi2, "14"))
+          .text_size(12)
+          .text_color(t.ansi2)
+          .tooltip(tr(revOpt.descZh, revOpt.descEn))
+          .child(svg(I("shield")).size(12).flex_none().text_color(t.ansi2))
+          .child(div().whitespace_nowrap().child(tr(revOpt.zh, revOpt.en)));
+      } else if (modeOpts.length > 0) {
+        const curModeObj = modeOpts.find((o) => o.id === curMode) ?? modeOpts[0];
+        modeControl = renderSelectDropdown({
+          t,
+          id: `st-dd-${modePickKey}`,
+          open: modeOpen,
+          width: 280,
+          maxHeight: 200,
+          items: modeOpts.map((o) => ({
+            id: o.id,
+            label: tr(o.zh, o.en),
+            desc: tr(o.descZh, o.descEn),
+            danger: Boolean(o.danger),
+          })),
+          selectedId: curMode,
+          assetFn: I,
+          onSelect: (modeId, cx) => {
+            setCollabRoles({ modes: { [role]: normalizeRunMode(role, modeId) } });
+            this.picking = null;
+            this.handle.focus();
+            cx.notify();
+            syncTemplatesAsync(role, cx);
+          },
+          onClose: (cx) => {
+            if (this.picking !== modePickKey) return;
+            this.collabGuard.markClosed(modePickKey);
+            this.picking = null;
+            this.handle.focus();
+            cx.notify();
+          },
+          trigger: dropdownButton(`st-btn-${modePickKey}`, modeOpen, tr(curModeObj.zh, curModeObj.en), {
+            danger: Boolean(curModeObj.danger),
+            minW: 150,
+            maxW: 200,
+            tooltip: tr(curModeObj.descZh, curModeObj.descEn),
+            onClick: (_e, cx) => {
+              if (!modeOpen && this.collabGuard.shouldIgnoreReopen(modePickKey)) return;
+              this.picking = modeOpen ? null : modePickKey;
+              this.handle.focus();
+              cx.notify();
+            },
+          }),
+        });
+      }
+
+      return v_flex()
+        .px(16)
+        .py(13)
+        .gap(10)
+        .child(
+          h_flex()
+            .gap(8)
+            .items_center()
+            .child(
+              v_flex()
+                .flex_1()
+                .min_w(0)
+                .gap(2)
+                .child(div().text_size(13.5).font_medium().text_color(t.foreground).child(title))
+                .child(div().text_size(12).line_height("17px").text_color(t.muted).child(about)),
+            )
+            .when(isReviewer, (el) =>
+              el.child(
+                this.toggle(t, "st-col-rev-enabled", roles.reviewerEnabled, (_e, cx) => {
+                  setReviewerEnabled(!roles.reviewerEnabled);
+                  cx.notify();
+                  syncTemplatesAsync("reviewer", cx);
+                }),
+              ),
+            ),
+        )
+        .child(
+          h_flex()
+            .w_full()
+            .gap(10)
+            .flex_wrap()
+            .items_end()
+            .child(labeledControl(tr("CLI 工具", "CLI Tool"), cliDropdown))
+            .child(labeledControl(tr("模型", "Model"), modelDropdown))
+            .child(labeledControl(tr("思考强度", "Thinking Effort"), effortControl))
+            .when(Boolean(modeControl), (el) => el.child(labeledControl(tr("运行模式", "Run Mode"), modeControl))),
         )
         .when(Boolean(previewCmd), (el) =>
           el.child(
             div()
-              .text_size(11.5)
+              .w_full()
+              .px(8)
+              .py(5)
+              .rounded(6)
+              .bg(t.background)
+              .border_1()
+              .border_color(t.border)
+              .truncate()
+              .text_size(11)
               .text_color(t.dim)
-              .child(tr(`适配命令：${previewCmd}（复用该 CLI 内部模型设置）`, `CLI command: ${previewCmd} (uses CLI's own model config)`)),
+              .tooltip(previewCmd)
+              .child(previewCmd),
           ),
         );
     };
 
     const skillsOn = this.collabSkills.claude || this.collabSkills.agents;
+    const roleRows = [
+      roleGroup(
+        "planner",
+        tr("规划者 CLI (Planner)", "Planner CLI"),
+        tr("负责分析需求、拆解方案并通过 hc 将具体任务派发给执行者。", "Leads planning and delegates scoped tasks to Executor via hc."),
+        false,
+      ),
+      roleGroup(
+        "executor",
+        tr("执行者 CLI (Executor)", "Executor CLI"),
+        tr("自动同步到 herdr-core 模板 `executor.md`，供规划者随时通过 `hc run --bg executor` 调用。", "Synced to herdr-core template `executor.md` for `hc run --bg executor`."),
+        false,
+      ),
+      roleGroup(
+        "reviewer",
+        tr("审核者 CLI (Reviewer · 默认开启)", "Reviewer CLI (Default ON)"),
+        tr("常驻零冷启动审核：免审核且仅限只读决策，自动处理子智能体 blocked 审批门禁。", "Warm persistent Reviewer: no-approval decision-only mode, auto-gates blocked sub-agent prompts."),
+        true,
+      ),
+    ];
 
-    return v_flex()
-      .w_full()
-      .child(this.heading(t, tr("CLI 角色绑定（不写死模型）", "CLI Role Binding (No Hardcoded Models)")))
-      .child(
-        roleGroup(
-          "planner",
-          tr("规划者 CLI (Planner)", "Planner CLI"),
-          tr("负责分析需求、拆解方案并通过 hc 将具体任务派发给执行者。", "Leads planning and delegates scoped tasks to Executor via hc."),
-          false,
+    const worker = this.reviewerStatus?.worker;
+    const workerSummary = worker?.running
+      ? tr(
+          `常驻运行中 (${worker.cli}${worker.model ? ` · ${worker.model}` : ""}${worker.effort ? ` · ${formatEffortShort(worker.effort)}` : ""}) · 已审 ${worker.turns}/16 轮 · ${worker.tokens} tokens`,
+          `Warm running (${worker.cli}${worker.model ? ` · ${worker.model}` : ""}${worker.effort ? ` · ${worker.effort}` : ""}) · ${worker.turns}/16 turns · ${worker.tokens} tokens`,
+        )
+      : tr(
+          "待机中（协作启动时自动预热，达 16 轮或空闲 10 分钟自动轮换并清理临时会话）",
+          "Standby (auto-prewarms when collab starts; auto-rotates & cleans ephemeral session at 16 turns or 10m idle)",
+        );
+
+    const reviewerEngineRows = [
+      this.row(
+        t,
+        tr("确定性快路径（安全操作秒批）", "Deterministic Fast-Path"),
+        tr("在调用模型前先以规则引擎 <20ms 处理工作区信任、只读/测试白名单及高危命令升级。", "Handles workspace trust, safe read/test commands, and dangerous blacklists in <20ms before invoking the Reviewer LLM."),
+        this.toggle(t, "st-rev-fastpath", roles.fastPath, (_e, cx) => {
+          setCollabRoles({ fastPath: !roles.fastPath });
+          cx.notify();
+        }),
+      ),
+      this.row(
+        t,
+        tr("常驻审核者上下文与临时会话", "Warm Reviewer Context & Ephemeral Session"),
+        workerSummary,
+        this.button(t, "st-rev-reset", tr("重置上下文", "Reset Context"), (_e, cx) => {
+          cx.spawn(async (cx) => {
+            const st = await resetReviewerWorker();
+            if (st) this.reviewerStatus = st;
+            notify({ title: tr("已重置审核者上下文并清理临时会话", "Reviewer context reset & ephemeral session cleaned"), level: "success", timeout: 2200 });
+            cx.notify();
+          });
+        }),
+      ),
+    ];
+
+    const syncRows = [
+      this.row(
+        t,
+        tr("同步 hc 协作模板", "Sync hc Role Templates"),
+        tr("将当前 CLI 与模型绑定写入 herdr-core templates 目录（executor.md / reviewer.md，并清理旧 explorer.md）。", "Write current CLI & model bindings into herdr-core templates (`executor.md` / `reviewer.md`)."),
+        this.button(t, "st-sync-tpl", this.collabBusy ? tr("同步中…", "Syncing…") : tr("立即同步", "Sync Now"), (_e, cx) => {
+          if (this.collabBusy) return;
+          this.collabBusy = true;
+          cx.notify();
+          cx.spawn(async (cx) => {
+            try {
+              const res = await syncHcTemplates({ installedAgents: this.installedClis, force: true });
+              notify({
+                title: tr("已同步 hc 角色模板", "Synced hc templates"),
+                body: `executor → ${res.execCmd}`,
+                level: "success",
+                timeout: 2400,
+              });
+            } catch (e) {
+              notify({ title: tr("同步失败", "Sync failed"), body: String(e?.message ?? e), level: "error" });
+            } finally {
+              this.collabBusy = false;
+              cx.notify();
+            }
+          });
+        }),
+      ),
+      this.row(
+        t,
+        tr("同步 CLI 原生协作 Skill", "Sync Native CLI Collab Skill"),
+        tr(
+          skillsOn
+            ? "已安装至 ~/.claude/skills 与 ~/.agents/skills，普通终端启动的 CLI 也可直接按 hc 协议派活。"
+            : "写入 ~/.claude/skills/herdr-collab 与 ~/.agents/skills/herdr-collab，让各 CLI 原生认识 hc 规划-执行-审核协议。",
+          skillsOn
+            ? "Installed in ~/.claude/skills & ~/.agents/skills so normal CLI sessions know the hc protocol."
+            : "Installs herdr-collab skill into ~/.claude/skills & ~/.agents/skills for all CLIs.",
         ),
-      )
-      .child(
-        roleGroup(
-          "executor",
-          tr("执行者 CLI (Executor)", "Executor CLI"),
-          tr("自动同步到 herdr-core 模板 `executor.md`，供规划者随时通过 `hc run --bg executor` 调用。", "Synced to herdr-core template `executor.md` for `hc run --bg executor`."),
-          false,
-        ),
-      )
-      .child(
-        roleGroup(
-          "explorer",
-          tr("浏览者 CLI (Explorer · 可选)", "Explorer CLI (Optional)"),
-          tr("默认关闭以保持双角色极简；开启后自动生成只读模板 `explorer.md`。", "Disabled by default for minimal 2-role flow; enables read-only `explorer.md` when set."),
-          true,
-        ),
-      )
-      .child(this.heading(t, tr("模板与 CLI 原生 Skill 同步", "Templates & Native CLI Skills")))
-      .child(
-        this.row(
+        this.button(
           t,
-          tr("同步 hc 协作模板", "Sync hc Role Templates"),
-          tr("将当前 CLI 绑定写入 herdr-core templates 目录（executor.md / 可选 explorer.md）。", "Write current CLI bindings into herdr-core templates directory."),
-          this.button(t, "st-sync-tpl", this.collabBusy ? tr("同步中…", "Syncing…") : tr("立即同步", "Sync Now"), (_e, cx) => {
+          "st-sync-skill",
+          skillsOn ? tr("重新同步 Skill", "Resync Skill") : tr("安装协作 Skill", "Install Skill"),
+          (_e, cx) => {
             if (this.collabBusy) return;
             this.collabBusy = true;
             cx.notify();
             cx.spawn(async (cx) => {
               try {
-                const res = await syncHcTemplates({ installedAgents: this.installedClis });
+                await syncCliCollabSkills({ installedAgents: this.installedClis, force: true });
+                await syncHcTemplates({ installedAgents: this.installedClis, force: true });
+                this.collabSkills = await checkCliCollabSkills();
                 notify({
-                  title: tr("已同步 hc 角色模板", "Synced hc templates"),
-                  body: `executor → ${res.execCmd}`,
+                  title: tr("CLI 协作 Skill 同步完成", "CLI Collab Skills synced"),
+                  body: "~/.claude/skills & ~/.agents/skills",
                   level: "success",
-                  timeout: 2400,
+                  timeout: 2600,
                 });
               } catch (e) {
                 notify({ title: tr("同步失败", "Sync failed"), body: String(e?.message ?? e), level: "error" });
@@ -373,78 +829,64 @@ export default class PlusSettings extends View {
                 cx.notify();
               }
             });
-          }),
+          },
         ),
-      )
-      .child(
-        this.row(
-          t,
-          tr("同步 CLI 原生协作 Skill", "Sync Native CLI Collab Skill"),
-          tr(
-            skillsOn
-              ? "已安装至 ~/.claude/skills 与 ~/.agents/skills，普通终端启动的 CLI 也可直接按 hc 协议派活。"
-              : "写入 ~/.claude/skills/herdr-collab 与 ~/.agents/skills/herdr-collab，让各 CLI 原生认识 hc 规划-执行协议。",
-            skillsOn
-              ? "Installed in ~/.claude/skills & ~/.agents/skills so normal CLI sessions know the hc protocol."
-              : "Installs herdr-collab skill into ~/.claude/skills & ~/.agents/skills for all CLIs.",
-          ),
-          this.button(
-            t,
-            "st-sync-skill",
-            skillsOn ? tr("重新同步 Skill", "Resync Skill") : tr("安装协作 Skill", "Install Skill"),
-            (_e, cx) => {
-              if (this.collabBusy) return;
-              this.collabBusy = true;
-              cx.notify();
-              cx.spawn(async (cx) => {
-                try {
-                  await syncCliCollabSkills({ installedAgents: this.installedClis });
-                  await syncHcTemplates({ installedAgents: this.installedClis });
-                  this.collabSkills = await checkCliCollabSkills();
-                  notify({
-                    title: tr("CLI 协作 Skill 同步完成", "CLI Collab Skills synced"),
-                    body: "~/.claude/skills & ~/.agents/skills",
-                    level: "success",
-                    timeout: 2600,
-                  });
-                } catch (e) {
-                  notify({ title: tr("同步失败", "Sync failed"), body: String(e?.message ?? e), level: "error" });
-                } finally {
-                  this.collabBusy = false;
-                  cx.notify();
-                }
-              });
-            },
-          ),
-        ),
-      );
+      ),
+    ];
+    return v_flex().w_full().gap(26)
+      .child(this.group(t, tr("CLI 角色与模型绑定（动态读取各 CLI）", "CLI Role & Model Binding"), roleRows))
+      .child(this.group(t, tr("审核者引擎与上下文控制", "Reviewer Engine & Context Control"), reviewerEngineRows))
+      .child(this.group(t, tr("模板与 CLI 原生 Skill 同步", "Templates & Native CLI Skills"), syncRows));
   }
 
   close() {
     closeOverlay(props().overlay);
   }
 
-  heading(t, text) {
-    return div().pt(6).pb(8).text_size(12).font_semibold().text_color(t.dim).child(text);
+  heading(t, text, count) {
+    return h_flex().items_center().gap(6).px(2).pb(8).text_size(13).font_semibold().text_color(t.foreground)
+      .child(text)
+      .when(count !== undefined, (el) => el.child(div().text_color(t.muted).font_medium().child(String(count))));
+  }
+
+  caption(t, text) {
+    return div().px(2).pt(8).text_size(12).line_height("17px").text_color(t.muted).child(text);
+  }
+
+  rows(t, rows) {
+    return v_flex().w_full().children(rows.map((row, i) => i ? row.border_t(1).border_color(t.border) : row));
+  }
+
+  card(t, rows) {
+    return this.rows(t, rows).rounded(11).border_1().border_color(t.border).bg(t.surface);
+  }
+
+  group(t, title, rows, caption) {
+    return v_flex().w_full()
+      .child(this.heading(t, title))
+      .child(this.card(t, rows))
+      .when(Boolean(caption), (el) => el.child(this.caption(t, caption)));
   }
 
   row(t, title, about, control) {
     return h_flex()
       .w_full()
-      .gap(16)
+      .min_h(52)
+      .px(16)
       .py(12)
+      .gap(12)
       .items_center()
-      .border_b(1)
-      .border_color(t.border)
+      .flex_wrap()
       .child(
         v_flex()
-          .flex_1()
+          .flex_grow(1)
+          .flex_basis(130)
           .min_w(0)
           .gap(3)
-          .child(div().text_size(14).text_color(t.foreground).child(title))
-          .when(Boolean(about), (el) => el.child(div().text_size(12.5).line_height("18px").text_color(t.dim).child(about))),
+          .child(div().text_size(13.5).text_color(t.foreground).child(title))
+          .when(Boolean(about), (el) => el.child(div().text_size(12).line_height("17px").text_color(t.muted).child(about))),
       )
-      .child(div().flex_none().child(control));
+      .child(div().flex_none().max_w_full().child(control));
   }
 
   button(t, id, label, onClick) {
@@ -464,6 +906,11 @@ export default class PlusSettings extends View {
       .hover((s) => s.bg(t.hover))
       .on_click(onClick)
       .child(label);
+  }
+
+  primaryButton(t, id, label, onClick) {
+    return div().id(id).px(12).py(5).rounded(7).cursor_pointer().bg(t.accent).text_color(t.accent_foreground)
+      .text_size(13).font_semibold().hover((s) => s.opacity(0.9)).on_click(onClick).child(label);
   }
 
   stepper(t, id, value, onMinus, onPlus) {
@@ -549,23 +996,20 @@ export default class PlusSettings extends View {
     const lines = (n, c) => col().gap(4).p(5).children([...Array(n)].map((_, i) => line(i % 2 ? 22 : 32, c)));
     const frame = (el) => el.size_full().rounded(6).overflow_hidden().border_1().border_color(t.border).bg(t.surface);
     if (name === "main") {
-      return frame(row())
-        .child(col().w(42).border_r(1).border_color(t.border).child(lines(4)))
+      return frame(row()).bg(t.chrome)
+        .child(col().w(36).child(lines(4)))
         .child(
-          col()
-            .flex_1()
+          col().flex_1().min_w(0).pr(5).pb(6)
             .child(
-              row()
-                .h(11)
-                .gap(2)
-                .p(2)
-                .border_b(1)
-                .border_color(t.border)
-                .child(div().w(20).rounded(2).bg(t.accent))
-                .child(div().w(16).rounded(2).bg(t.raised))
-                .child(div().w(16).rounded(2).bg(t.raised)),
+              row().h(14).items_end().gap(4).pl(8)
+                .child(div().w(24).h(10).rounded_t(3).bg(t.background))
+                .child(line(14).self_center()),
             )
-            .child(row().flex_1().p(4).gap(3).child(term()).child(term())),
+            .child(
+              row().flex_1().rounded(3).overflow_hidden().bg(t.background)
+                .child(col().flex_1().border_r(1).border_color(t.border).child(lines(2)))
+                .child(col().flex_1().child(lines(2))),
+            ),
         );
     }
     if (name === "terminals") {
@@ -587,101 +1031,170 @@ export default class PlusSettings extends View {
     return frame(col()).child(row().h(11).border_b(1).border_color(t.border)).child(row().flex_1().p(4).child(term()));
   }
 
+  pickerTile(t, selected) {
+    return v_flex().gap(4).p(3).rounded(8).border_2()
+      .border_color(selected ? t.accent : "#00000000")
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover));
+  }
+
+  layoutTitle(name) {
+    const loc = Object.hasOwn(LOOKS, name) ? LOOKS[name] : null;
+    return this.layoutTitles[name] ?? (loc ? tr(loc.zh, loc.en) : name);
+  }
+
+  layoutThumbnail(t, name, height) {
+    const preview = this.previews[name];
+    return div().w_full().h(height).overflow_hidden().child(
+      preview ? image(preview).w_full().h(height).rounded(6).border_1().border_color(t.border) : this.preview(t, name),
+    );
+  }
+
   layoutPicker(t, cx) {
     const current = shared("layout") ?? "main";
     const shipped = Object.keys(LOOKS);
-    const rank = (n) => (shipped.includes(n) ? shipped.indexOf(n) : shipped.length);
+    const rank = (name) => shipped.includes(name) ? shipped.indexOf(name) : shipped.length;
     const names = [...layouts()].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
-    if (names.join("\n") !== this.previewsOf) this.loadPreviews(names, cx);
-    return h_flex()
-      .w_full()
-      .flex_wrap()
-      .gap(8)
-      .children(
-        names.map((name) => {
-          const on = name === current;
-          const loc = LOOKS[name];
-          const label = loc ? tr(loc.zh, loc.en) : name;
-          return v_flex()
-            .id(`st-l-${name}`)
-            .w(124)
-            .gap(6)
-            .p(6)
-            .rounded(10)
-            .border_2()
-            .border_color(on ? t.accent : "#00000000")
-            .bg(on ? t.raised : "#00000000")
-            .cursor_pointer()
-            .hover((s) => s.bg(t.raised))
-            .on_click((_e, cx) => {
-              run("layout.switch", { name });
-              cx.notify();
-            })
-            .child(
-              div()
-                .h(62)
-                .w_full()
-                .overflow_hidden()
-                .child(
-                  this.previews[name]
-                    ? image(this.previews[name]).w_full().h(62).rounded(6).border_1().border_color(t.border)
-                    : this.preview(t, name),
-                ),
-            )
-            .child(
-              h_flex()
-                .gap(5)
-                .items_center()
-                .child(div().text_size(12.5).text_color(on ? t.foreground : t.muted).child(label))
-                .when(on, (el) => el.child(svg(I("check")).size(12).text_color(t.accent))),
-            );
-        }),
-      );
+    const details = names.includes(current) ? names : [...names, current];
+    if (details.join("\n") !== this.previewsOf) this.loadPreviews(details, cx);
+
+    const others = names.filter((name) => name !== current);
+    const shown = layout();
+    const title = shown?.title?.trim() || this.layoutTitle(current);
+    const inUse = tr("使用中", "In use");
+    const options = this.layoutOptionRows(t, current, shown, title);
+    const active = h_flex().w_full().px(16).py(14).gap(16).items_center().flex_wrap()
+      .child(
+        this.pickerTile(t, true)
+          .id(`st-l-${current}`)
+          .w(162)
+          .max_w_full()
+          .role("button")
+          .accessibility_label(tr(`${title}，使用中`, `${title}, in use`))
+          .tooltip(title)
+          .child(this.layoutThumbnail(t, current, 86)),
+      )
+      .child(v_flex().flex_grow(1).flex_basis(125).min_w(0).gap(5)
+        .child(h_flex().items_center().flex_wrap().gap(8)
+          .child(div().text_size(15).font_semibold().text_color(t.foreground).child(title))
+          .child(div().px(7).py(2).rounded(6).bg(t.hover).text_size(11).font_medium().text_color(t.accent).child(inUse)))
+        .when(!options, (el) => el.child(div().text_size(12).text_color(t.muted).child(tr("此布局没有可配置选项。", "This layout has no options.")))));
+    return v_flex().w_full().gap(26)
+      .child(this.group(t, tr("布局", "Layout"), options ? [active, options] : [active]))
+      .when(others.length > 0, (el) => el.child(v_flex().w_full()
+        .child(this.heading(t, tr("其他布局", "Other layouts"), others.length))
+        .child(h_flex().w_full().flex_wrap().gap(6)
+          .children(others.map((name) => {
+            const label = this.layoutTitle(name);
+            return this.pickerTile(t, false)
+              .id(`st-l-${name}`)
+              .w(98)
+              .max_w_full()
+              .role("button")
+              .accessibility_label(label)
+              .tooltip(label)
+              .on_click((_e, cx) => { run("layout.switch", { name }); cx.notify(); })
+              .child(this.layoutThumbnail(t, name, 50))
+              .child(div().w_full().truncate().text_size(12).text_color(t.muted).child(label));
+          })))));
+  }
+
+  layoutOptionRows(t, name, shown, title) {
+    const entries = Object.entries(shown?.options ?? {}).filter(([, option]) => option.kind === "switch" || option.kind === "choice");
+    if (!entries.length) return null;
+
+    const active = layoutOptions();
+    const unavailable = typeof herdrMod.unavailableLayoutOptions === "function" ? herdrMod.unavailableLayoutOptions() : {};
+    const change = (key, edit, cx) => this.change((p) => {
+      const ensureMap = (value, path) => {
+        if (value !== undefined && (!value || typeof value !== "object" || Array.isArray(value))) {
+          throw new Error(tr(`${path} 必须是对象`, `${path} must be an object`));
+        }
+      };
+      const all = p.layouts;
+      ensureMap(all, "layouts");
+      const previous = all && Object.hasOwn(all, name) ? all[name] : undefined;
+      ensureMap(previous, `layouts.${name}`);
+      const saved = previous && Object.hasOwn(previous, key) ? previous[key] : undefined;
+      p.layouts = { ...all, [name]: { ...previous, [key]: edit(saved) } };
+    }, cx);
+
+    const rows = entries.map(([key, option]) => {
+      const id = `st-opt-${key}`;
+      const loc = Object.hasOwn(LAYOUT_OPTION_LABELS, key) ? LAYOUT_OPTION_LABELS[key] : null;
+      const label = loc ? tr(...loc.label) : option.label;
+      const value = Object.hasOwn(active, key) ? active[key] : option.default;
+      const availability = Object.hasOwn(unavailable, key) ? unavailable[key] : null;
+      const blocked = availability?.blocked ?? {};
+      const missing = [...new Set(Object.values(blocked).flat())].join(", ");
+      const baseDesc = loc?.desc ? tr(...loc.desc) : option.description;
+      const description = [baseDesc, missing && tr(`需要模块：${missing}。`, `Requires mod: ${missing}.`)].filter(Boolean).join(" ");
+      const isSwitch = option.kind === "switch";
+      if (isSwitch && !availability) {
+        return this.row(t, label, description, this.toggle(t, id, value, (_e, cx) =>
+          change(key, (saved) => !(typeof saved === "boolean" ? saved : option.default), cx)));
+      }
+
+      const choices = isSwitch
+        ? [{ value: "off", label: tr("关闭", "Off") }, { value: "on", label: tr("开启", "On") }]
+        : option.choices.map(({ value, label }) => ({
+            value,
+            label: loc && Object.hasOwn(loc.choices, value) ? tr(...loc.choices[value]) : label,
+          }));
+      const choose = (next, cx) => change(key, () => isSwitch ? next === "on" : next, cx);
+      return this.row(t, label, description, this.segmentedPicker(t, id, choices, availability ? availability.active : value, choose, blocked));
+    });
+
+    return v_flex().w_full()
+      .child(
+        h_flex()
+          .px(16)
+          .pt(10)
+          .gap(8)
+          .flex_wrap()
+          .items_center()
+          .child(div().text_size(12).font_medium().text_color(t.muted).child(tr(`${title} 选项`, `${title} options`)))
+          .child(div().text_size(12).text_color(t.muted).child(tr("仅对当前布局生效。", "Only affects this layout."))),
+      )
+      .child(this.rows(t, rows));
+  }
+
+  segmentedPicker(t, id, choices, selected, choose, blocked = {}, maxW = 256) {
+    const picker = h_flex().flex_wrap().p(2).gap(2).rounded(8).border_1().border_color(t.border).bg(t.background);
+    if (maxW !== null) picker.max_w(maxW);
+    return picker.children(choices.map(({ value, label }, index) => {
+      const on = selected === value;
+      const enabled = !Object.hasOwn(blocked, value);
+      return div().id(`${id}-${index}`).max_w(240).truncate().tooltip(label).px(12).py(4).rounded(6).text_size(13)
+        .when(on, (el) => el.bg(t.raised).text_color(t.foreground).border_1().border_color(t.border))
+        .when(!on, (el) => el.text_color(enabled ? t.muted : t.dim))
+        .when(enabled, (el) => el.cursor_pointer()
+          .when(!on, (el) => el.hover((s) => s.text_color(t.foreground)))
+          .on_click((_e, cx) => choose(value, cx)))
+        .child(label);
+    }));
   }
 
   appearancePicker(t) {
     const now = this.person.appearance ?? null;
     const appearances = [
-      [null, tr("跟随系统", "System")],
-      ["light", tr("浅色", "Light")],
-      ["dark", tr("深色", "Dark")],
+      { value: null, label: tr("跟随系统", "System") },
+      { value: "light", label: tr("浅色", "Light") },
+      { value: "dark", label: tr("深色", "Dark") },
     ];
-    return h_flex()
-      .p(2)
-      .gap(2)
-      .rounded(8)
-      .border_1()
-      .border_color(t.border)
-      .bg(t.background)
-      .children(
-        appearances.map(([value, label], idx) =>
-          div()
-            .id(`st-ap-${idx}`)
-            .px(12)
-            .py(4)
-            .rounded(6)
-            .text_size(13)
-            .cursor_pointer()
-            .when(now === value, (el) => el.bg(t.raised).text_color(t.foreground).border_1().border_color(t.border))
-            .when(now !== value, (el) => el.text_color(t.muted).hover((s) => s.text_color(t.foreground)))
-            .on_click((_e, cx) =>
-              this.change((p) => {
-                if (value === null) delete p.appearance;
-                else p.appearance = value;
-              }, cx),
-            )
-            .child(label),
-        ),
-      );
+    return this.segmentedPicker(t, "st-ap", appearances, now, (value, cx) => this.change((p) => {
+      if (value === null) delete p.appearance;
+      else p.appearance = value;
+    }, cx), {}, null);
   }
 
   themePicker(t, light) {
     const s = settings();
     const current = light ? s.theme_light : s.theme_dark;
     return h_flex()
-      .w_full()
+      .max_w_full()
       .flex_wrap()
-      .gap(8)
+      .gap(6)
       .children(
         themes()
           .filter((x) => Boolean(x.light) === light && (x.name === shared("layout") || !layouts().includes(x.name)))
@@ -689,42 +1202,34 @@ export default class PlusSettings extends View {
             const on = name === current;
             const loc = THEME_LABELS[name];
             const label = loc ? tr(loc.zh, loc.en) : name.replace(/-/g, " ");
-            const dot = (color) => div().w(8).h(8).rounded(4).bg(color);
-            return v_flex()
+            const dot = (color) => div().w(6).h(6).rounded(3).bg(color);
+            return this.pickerTile(t, on)
               .id(`st-t-${name}`)
-              .w(124)
-              .gap(6)
-              .p(6)
-              .rounded(10)
-              .border_2()
-              .border_color(on ? t.accent : "#00000000")
-              .cursor_pointer()
-              .hover((s) => s.bg(t.raised))
+              .w(90)
+              .role("button")
+              .accessibility_label(label)
+              .aria_selected(on)
+              .tooltip(label)
               .on_click((_e, cx) => {
                 run("app.theme", { name });
                 cx.notify();
               })
               .child(
                 v_flex()
-                  .h(46)
+                  .h(30)
                   .w_full()
-                  .p(7)
-                  .gap(6)
+                  .p(5)
+                  .gap(3)
+                  .justify_end()
                   .rounded(6)
                   .border_1()
                   .border_color(t.border)
                   .bg(c.background)
-                  .child(div().h(4).w(44).rounded(2).bg(c.terminal_foreground))
+                  .child(div().h(3).w(36).rounded(2).bg(c.terminal_foreground))
                   .child(h_flex().gap(4).child(dot(c.accent)).child(dot(c.ansi1)).child(dot(c.ansi2)).child(dot(c.ansi3)).child(dot(c.ansi5))),
               )
               .child(
-                h_flex()
-                  .w_full()
-                  .min_w(0)
-                  .gap(5)
-                  .items_center()
-                  .child(div().min_w(0).truncate().tooltip(label).text_size(12.5).text_color(on ? t.foreground : t.muted).child(label))
-                  .when(on, (el) => el.child(svg(I("check")).size(12).flex_none().text_color(t.accent))),
+                div().w_full().truncate().text_center().text_size(11).text_color(on ? t.foreground : t.muted).child(label),
               );
           }),
       );
@@ -734,7 +1239,8 @@ export default class PlusSettings extends View {
     const open = this.picking === which;
     const trigger = div()
       .id(`st-f-${which}`)
-      .w(220)
+      .w(200)
+      .max_w_full()
       .px(12)
       .py(6)
       .rounded(7)
@@ -823,135 +1329,67 @@ export default class PlusSettings extends View {
       "Overridden by the current layout; your setting applies to other layouts.",
     );
     const fontRow = (which, sizeKey, title, family, def, sizeNow) =>
-      v_flex()
-        .w_full()
-        .child(
-          this.row(
-            t,
-            title,
-            own(which, family, def) ? ownHint : null,
-            h_flex()
-              .gap(8)
-              .items_center()
-              .child(this.fontButton(t, which, family, def))
-              .when(Boolean(sizeKey), (el) =>
-                el.child(
-                  this.stepper(
-                    t,
-                    `st-${sizeKey}`,
-                    `${Math.round(sizeNow)}`,
-                    (_e, cx) => size(sizeKey, sizeNow, -1, cx),
-                    (_e, cx) => size(sizeKey, sizeNow, 1, cx),
-                  ),
-                ),
-              ),
-          ),
-        );
-    const ligOn = Boolean(p.font_ligatures);
-    return v_flex()
-      .w_full()
-      .child(this.heading(t, tr("界面语言 / Language", "Language / 界面语言")))
-      .child(
-        this.row(
-          t,
-          tr("显示语言", "Display Language"),
-          tr("即时切换 Herdr Plus 所有面板、菜单与命令面板语言，无需重启。", "Switch language across all Herdr Plus panels, menus, and command palette instantly."),
-          this.languagePicker(t),
-        ),
-      )
-      .child(div().h(18))
-      .child(this.heading(t, tr("界面布局", "Layout")))
+      this.row(t, title, own(which, family, def) ? ownHint : null,
+        h_flex().max_w_full().gap(8).items_center().flex_wrap()
+          .child(this.fontButton(t, which, family, def))
+          .when(Boolean(sizeKey), (el) => el.child(this.stepper(
+            t, `st-${sizeKey}`, `${Math.round(sizeNow)}`,
+            (_e, cx) => size(sizeKey, sizeNow, -1, cx),
+            (_e, cx) => size(sizeKey, sizeNow, 1, cx),
+          ))));
+    const weightRow = (key, title, def) => {
+      const value = s[key] ?? p[key] ?? def;
+      return this.row(t, title, own(key, value, def) ? ownHint : null, this.stepper(
+        t, `st-${key}`, String(value),
+        (_e, cx) => step(key, value, -100, 100, 900, cx),
+        (_e, cx) => step(key, value, 100, 100, 900, cx),
+      ));
+    };
+    const terminalToggle = (key, title, about, def) => {
+      const value = p[key] ?? s[key] ?? def;
+      return this.row(t, title, about, this.toggle(t, `st-${key}`, value, (_e, cx) =>
+        this.change((q) => { q[key] = !(q[key] ?? value); }, cx)));
+    };
+    const typography = [
+      this.row(t, tr("全局缩放", "Zoom"), tr("同时缩放终端、侧栏面板与界面文字。", "Scales terminals, panels, and interface text."),
+        h_flex().max_w_full().gap(8).items_center().flex_wrap()
+          .child(this.stepper(t, "st-zoom", `${Math.round(s.zoom * 100)}%`, () => run("app.zoom_out"), () => run("app.zoom_in")))
+          .child(this.button(t, "st-zoom-reset", tr("重置", "Reset"), () => run("app.zoom_reset")))),
+      fontRow("font", "font_size", tr("终端字体", "Terminal font"), s.font_family, DEFAULT_FONT, s.font_size),
+      weightRow("font_weight", tr("终端常规字重", "Terminal font weight"), 500),
+      weightRow("font_weight_bold", tr("终端粗体字重", "Terminal bold weight"), 700),
+      ...[
+        ["terminal_line_height", tr("终端行高", "Terminal line height"), 0.8, 2, 0.1],
+        ["terminal_cell_width", tr("终端字符宽度", "Terminal cell width"), 0.8, 2, 0.05],
+        ["terminal_scroll_speed", tr("终端滚动速度", "Terminal scroll speed"), 0.1, 5, 0.1],
+      ].map(([key, title, min, max, increment]) => {
+        const value = s[key] ?? p[key] ?? 1;
+        const by = (delta) => (_e, cx) => this.change((q) => {
+          const snapped = Math.round(((q[key] ?? value) + delta) / increment) * increment;
+          q[key] = Math.max(min, Math.min(max, Math.round(snapped * 100) / 100));
+        }, cx);
+        return this.row(t, title, own(key, value, 1) ? ownHint : null,
+          this.stepper(t, `st-${key}`, `${Math.round(value * 100)}%`, by(-increment), by(increment)));
+      }),
+      terminalToggle("font_ligatures", tr("终端字体连字", "Font ligatures"),
+        tr("启用编程字体连字（如 ->、===）。", "Enable programming ligatures such as -> and ===."), false),
+      terminalToggle("terminal_rtl", tr("从右到左文本支持", "RTL text support"),
+        tr("从右到左显示希伯来语与阿拉伯语文本。", "Render Hebrew and Arabic text from right to left."), false),
+      terminalToggle("pane_scrollbars", tr("终端滚动条", "Terminal scrollbars"), null, true),
+      terminalToggle("copy_on_select", tr("选中即复制", "Copy on select"), null, true),
+      fontRow("ui_font", null, tr("界面字体", "Interface font"), s.ui_font_family, DEFAULT_UI_FONT),
+    ];
+    return v_flex().w_full().gap(26)
       .child(this.layoutPicker(t, cx))
-      .child(div().h(18))
-      .child(this.heading(t, tr("主题配色", "Theme")))
-      .child(
-        this.row(
-          t,
-          tr("外观模式", "Appearance"),
-          tr("选择浅色、深色或跟随系统当前外观。", "Choose light, dark, or match your system appearance."),
-          this.appearancePicker(t),
-        ),
-      )
-      .child(
-        div()
-          .pt(12)
-          .pb(8)
-          .text_size(12.5)
-          .text_color(t.dim)
-          .child(
-            tr(
-              "针对当前正在使用的布局生效：每个布局独立保存各自的浅色与深色主题。",
-              "Applies to the active layout: each layout remembers its own light and dark themes.",
-            ),
-          ),
-      )
-      .child(div().pb(6).text_size(12.5).font_medium().text_color(t.muted).child(tr("深色主题", "Dark Themes")))
-      .child(this.themePicker(t, false))
-      .child(div().pt(10).pb(6).text_size(12.5).font_medium().text_color(t.muted).child(tr("浅色主题", "Light Themes")))
-      .child(this.themePicker(t, true))
-      .child(div().h(18))
-      .child(this.heading(t, tr("缩放与字体", "Zoom & Fonts")))
-      .child(
-        this.row(
-          t,
-          tr("全局缩放", "Interface Zoom"),
-          tr("同时缩放终端、侧栏面板与界面文字。", "Scales terminals, panels, and UI typography together."),
-          h_flex()
-            .gap(8)
-            .items_center()
-            .child(this.stepper(t, "st-zoom", `${Math.round(s.zoom * 100)}%`, () => run("app.zoom_out"), () => run("app.zoom_in")))
-            .child(this.button(t, "st-zoom-reset", tr("重置", "Reset"), () => run("app.zoom_reset"))),
-        ),
-      )
-      .child(fontRow("font", "font_size", tr("终端字体", "Terminal Font"), s.font_family, DEFAULT_FONT, s.font_size))
-      .child(
-        this.row(
-          t,
-          tr("终端字体连字", "Font Ligatures"),
-          tr("启用编程字体连字特性（如 ->、=== 连写）。", "Enable programming ligatures such as -> and ===."),
-          this.toggle(t, "st-ligatures", ligOn, (_e, cx) =>
-            this.change((q) => {
-              q.font_ligatures = !ligOn;
-            }, cx),
-          ),
-        ),
-      )
-      .child(
-        this.row(
-          t,
-          tr("终端字重", "Terminal Font Weight"),
-          own("font_weight", s.font_weight, 500)
-            ? ownHint
-            : tr(
-                `粗体字重为 ${s.font_weight_bold ?? 700}（可在 settings.json 配置 font_weight_bold）。`,
-                `Bold weight is ${s.font_weight_bold ?? 700} (set font_weight_bold in settings.json).`,
-              ),
-          this.stepper(
-            t,
-            "st-font_weight",
-            `${s.font_weight}`,
-            (_e, cx) => step("font_weight", s.font_weight, -100, 100, 900, cx),
-            (_e, cx) => step("font_weight", s.font_weight, 100, 100, 900, cx),
-          ),
-        ),
-      )
-      .children(
-        [
-          ["terminal_line_height", tr("终端行高", "Line Height"), 0.8, 2, 0.1],
-          ["terminal_cell_width", tr("终端字符宽度", "Cell Width"), 0.8, 2, 0.05],
-          ["terminal_scroll_speed", tr("终端滚动速度", "Scroll Speed"), 0.1, 5, 0.1],
-        ].map(([key, title, min, max, st]) => {
-          const by = (d) => (_e, cx) =>
-            this.change((q) => (q[key] = Math.max(min, Math.min(max, Math.round(Math.round(((q[key] ?? s[key]) + d) / st) * st * 100) / 100))), cx);
-          return this.row(
-            t,
-            title,
-            own(key, s[key], 1) ? ownHint : null,
-            this.stepper(t, `st-${key}`, `${Math.round(s[key] * 100)}%`, by(-st), by(st)),
-          );
-        }),
-      )
-      .child(fontRow("ui_font", null, tr("界面字体", "UI Font"), s.ui_font_family, DEFAULT_UI_FONT));
+      .child(this.group(t, tr("主题配色", "Theme"), [
+        this.row(t, tr("外观模式", "Appearance"), tr("浅色、深色，或跟随系统当前外观。", "Light or dark, or as your system is now."), this.appearancePicker(t)),
+        this.row(t, tr("深色主题", "Dark themes"), null, this.themePicker(t, false)),
+        this.row(t, tr("浅色主题", "Light themes"), null, this.themePicker(t, true)),
+      ], tr("每个布局独立保存各自的浅色与深色主题。", "Each layout remembers its own light and dark themes.")))
+      .child(this.group(t, tr("界面语言", "Language"), [
+        this.row(t, tr("显示语言", "Display language"), null, this.languagePicker(t)),
+      ]))
+      .child(this.group(t, tr("缩放与字体", "Size and fonts"), typography));
   }
 
   keyboard(t) {
@@ -962,48 +1400,56 @@ export default class PlusSettings extends View {
       ["left", tr("左 Option 作为 Alt", "Left Option as Alt")],
       ["right", tr("右 Option 作为 Alt", "Right Option as Alt")],
     ];
-    return v_flex()
-      .w_full()
-      .child(this.heading(t, tr("Option 键行为", "Option Key Behavior")))
-      .child(
-        div()
-          .pb(12)
-          .text_size(13)
-          .text_color(t.dim)
-          .child(
-            tr(
-              "选择将 Option 键用作终端快捷键 (Alt)，或用于输入重音及特殊字符。",
-              "Choose whether Option acts as terminal Alt or types accented/special characters.",
-            ),
-          ),
-      )
-      .children(
-        choices.map(([value, label]) => {
-          const on = (this.person.option_as_alt ?? "auto") === value;
-          return h_flex()
-            .id(`st-option-${value}`)
-            .gap(10)
-            .px(12)
-            .py(10)
-            .rounded(7)
-            .items_center()
-            .cursor_pointer()
-            .hover((s) => s.bg(t.hover))
-            .on_click((_e, cx) =>
-              this.change((p) => {
-                p.option_as_alt = value;
-              }, cx),
-            )
-            .child(div().text_color(on ? t.accent : t.muted).child(on ? "◉" : "○"))
-            .child(div().text_size(14).text_color(t.foreground).child(label));
-        }),
-      );
+    const rows = choices.map(([value, label], i) => {
+      const on = (this.person.option_as_alt ?? "auto") === value;
+      return h_flex().id(`st-option-${value}`).min_h(52).gap(10).px(16).py(12).items_center()
+        .when(i === 0, (el) => el.rounded_t(10))
+        .when(i === choices.length - 1, (el) => el.rounded_b(10))
+        .cursor_pointer().hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => this.change((p) => { p.option_as_alt = value; }, cx))
+        .child(div().text_color(on ? t.accent : t.muted).child(on ? "◉" : "○"))
+        .child(div().text_size(13.5).text_color(t.foreground).child(label));
+    });
+    return this.group(t, tr("Option 键行为", "Option Key Behavior"), rows,
+      tr("使用 Option 键触发终端快捷键或输入重音及特殊字符。", "Use Option for terminal shortcuts or to type accented and special characters."));
+  }
+
+  machineSnapshot() {
+    return JSON.stringify([this.machineList, this.machineError, this.wslDistros, this.wslListError]);
   }
 
   async loadMachines() {
     if (this.machineLoading) return;
     this.machineLoading = true;
     this.lastMachineLoadAt = Date.now();
+    try {
+      await Promise.all([this.loadWslDistros(), this.loadRemoteMachines()]);
+    } finally {
+      this.machineLoading = false;
+    }
+  }
+
+  async loadWslDistros() {
+    if (window()?.platform !== "windows") return;
+    try {
+      const result = await exec("wsl.exe", ["--list", "--quiet"]);
+      const clean = (text) => text.replace(/\0/g, "").trim();
+      if (result.code !== 0) throw new Error(clean(result.stderr) || clean(result.stdout) || `wsl.exe (${result.code})`);
+      const seen = new Set(["docker-desktop", "docker-desktop-data"]);
+      this.wslDistros = clean(result.stdout).split(/\r?\n/).map((line) => line.trim()).filter((name) => {
+        const key = name.toLowerCase();
+        if (!key || seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+      this.wslListError = null;
+    } catch (e) {
+      const message = String(e?.message ?? e);
+      this.wslListError = tr(`无法列出 WSL 发行版：${message}`, `Could not list WSL distributions: ${message}`);
+    }
+  }
+
+  async loadRemoteMachines() {
     try {
       const r = await hc(["machine", "ls", "--json"]);
       if (r.code !== 0) throw new Error(r.stderr || r.stdout || tr("无法读取远程主机列表。", "Failed to load machines."));
@@ -1013,8 +1459,6 @@ export default class PlusSettings extends View {
       this.machineError = null;
     } catch (e) {
       this.machineError = String(e);
-    } finally {
-      this.machineLoading = false;
     }
   }
 
@@ -1087,7 +1531,7 @@ export default class PlusSettings extends View {
     const state = machineStateLabel(m.state);
     const color = ["connected", "online"].includes(m.state) ? t.ansi2 : ["connecting", "reconnecting"].includes(m.state) ? t.working : t.blocked;
     const result = this.machineResults[m.name];
-    const controls = h_flex().gap(6).items_center();
+    const controls = h_flex().gap(6).items_center().flex_wrap().max_w_full();
     if (busy) {
       controls
         .child(svg(I("spinner")).size(12).text_color(t.working).spin(900))
@@ -1127,25 +1571,27 @@ export default class PlusSettings extends View {
     }
     const row = v_flex()
       .w_full()
+      .px(16)
       .py(12)
       .gap(8)
-      .border_b(1)
-      .border_color(t.border)
       .child(
         h_flex()
           .gap(10)
           .items_center()
+          .flex_wrap()
           .child(div().w(7).h(7).flex_none().rounded(4).bg(color))
           .child(
             v_flex()
-              .flex_1()
+              .flex_grow(1)
+              .flex_basis(130)
               .min_w(0)
               .gap(3)
-              .child(div().text_size(14).text_color(t.foreground).child(m.name))
+              .child(div().text_size(13.5).text_color(t.foreground).child(m.name))
               .child(
                 div()
-                  .text_size(12.5)
-                  .text_color(t.dim)
+                  .text_size(12)
+                  .line_height("17px")
+                  .text_color(t.muted)
                   .child(`${m.target ?? ""} · ${state} · ${m.version ? `hc ${m.version}` : tr("hc 版本未知", "hc unknown")}`),
               ),
           )
@@ -1264,40 +1710,98 @@ export default class PlusSettings extends View {
     return row;
   }
 
+  selectWsl(value, cx) {
+    this.picking = null;
+    this.handle.focus();
+    if ((this.person.wsl ?? null) !== value) {
+      this.change((p) => {
+        if (value === null) delete p.wsl;
+        else p.wsl = value;
+      }, cx);
+    }
+    cx.notify();
+  }
+
+  wslButton(t) {
+    const open = this.picking === "wsl";
+    const label = this.person.wsl ? `${this.person.wsl} (WSL)` : "Windows";
+    const trigger = h_flex().id("st-wsl-button").min_w(140).px(12).py(5).gap(8)
+      .items_center().justify_between().rounded(7).border_1().border_color(open ? t.accent : t.border)
+      .bg(t.raised).cursor_pointer().hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => {
+        this.picking = open ? null : "wsl";
+        this.handle.focus();
+        cx.notify();
+      })
+      .child(div().text_size(13).text_color(t.foreground).child(label))
+      .child(svg(I("chevron-down")).size(12).text_color(t.muted));
+    return Popup.new("st-wsl-popover", trigger).when(open, (el) => el.content(this.wslList(t)));
+  }
+
+  wslList(t) {
+    const selected = this.person.wsl ?? null;
+    const distros = [...this.wslDistros];
+    if (typeof selected === "string" && selected) {
+      const index = distros.findIndex((name) => name.toLowerCase() === selected.toLowerCase());
+      if (index === -1) distros.unshift(selected);
+      else distros[index] = selected;
+    }
+    const choices = [[null, "Windows"], ...distros.map((name) => [name, `${name} (WSL)`])];
+    return v_flex().id("st-wsl-list").min_w(140).mt(4).p(4).rounded(8).border_1().border_color(t.border).bg(t.popover).shadow_md()
+      .on_mouse_down_out((_e, cx) => {
+        if (this.picking !== "wsl") return;
+        this.picking = null;
+        this.handle.focus();
+        cx.notify();
+      })
+      .children(choices.map(([value, label], index) => {
+        const on = selected === value;
+        return h_flex().id(`st-wsl-option-${index}`).px(10).py(6).gap(12).items_center().justify_between().rounded(6)
+          .cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.selectWsl(value, cx))
+          .child(div().text_size(13).text_color(on ? t.foreground : t.muted).child(label))
+          .when(on, (el) => el.child(svg(I("check")).size(12).text_color(t.accent)));
+      }));
+  }
+
   machines(t) {
     const version = updates().core.version;
-    return v_flex()
-      .w_full()
-      .child(this.heading(t, tr("多机互联与远程主机", "Multi-Machine & Remote Hosts")))
-      .child(
-        div()
-          .pb(10)
-          .text_size(12.5)
-          .line_height("18px")
-          .text_color(t.dim)
-          .child(
-            tr(
-              "支持 One-Herd 一码入群去中心化无感互联（免公网 VPS / 免虚拟网卡驱动）及传统 SSH 服务器直连。",
-              "Connect peers seamlessly via One-Herd userspace P2P mesh (zero VPS / zero TUN driver) or standard SSH.",
-            ),
-          ),
-      )
-      .child(
+    const activeWsl = settings()?.wsl ?? null;
+    const selectedWsl = this.person.wsl ?? null;
+    const hasWsl = window()?.platform === "windows" && (this.wslDistros.length > 0 || Boolean(selectedWsl) || Boolean(activeWsl));
+    const pendingRestart = hasWsl && selectedWsl !== activeWsl;
+    const target = selectedWsl ?? "Windows";
+    const localAbout = [
+      activeWsl && `WSL (${activeWsl})`,
+      (version || !hasWsl) && tr("已连接", "Connected"),
+      version ? `hc ${version}` : tr("hc 版本未知", "hc version unknown"),
+      pendingRestart && tr(`重启以切换至 ${target}`, `Restart to switch to ${target}`),
+    ].filter(Boolean).join(" · ");
+    const statusDot = div().w(7).h(7).rounded(4).bg(t.ansi2);
+    const localControl = hasWsl
+      ? h_flex().max_w_full().gap(8).items_center().flex_wrap()
+          .child(this.wslButton(t))
+          .when(pendingRestart, (el) => el.child(this.primaryButton(t, "st-wsl-restart", tr("重启生效", "Restart"), () => run("app.restart"))))
+          .when(Boolean(version), (el) => el.child(statusDot))
+      : statusDot;
+    const rows = [
+      this.row(t, tr("本机", "This computer"), localAbout, localControl).id("st-local-machine"),
+      ...(hasWsl && this.wslListError ? [this.row(t, "WSL", this.wslListError, div())] : []),
+      ...(this.machineList ?? []).map((m) => this.machineRow(t, m, version)),
+    ];
+    const mesh = this.card(t, [
         h_flex()
           .w_full()
           .min_w(0)
-          .mb(10)
-          .p(12)
+          .px(16)
+          .py(12)
           .gap(12)
           .items_center()
-          .rounded(9)
-          .border_1()
-          .border_color(t.border)
-          .bg(t.raised)
+          .flex_wrap()
           .child(svg(I("network")).size(16).flex_none().text_color(t.accent))
           .child(
             v_flex()
-              .flex_1()
+              .flex_grow(1)
+              .flex_basis(130)
               .min_w(0)
               .gap(3)
               .child(
@@ -1326,20 +1830,11 @@ export default class PlusSettings extends View {
               run("mod.open", { name: "plus-machine-add" });
             }),
           ),
-      )
-      .child(
-        this.row(
-          t,
-          tr("本机", "Local Machine"),
-          `${tr("已连接", "Connected")} · ${version ? `hc ${version}` : tr("hc 版本未知", "hc unknown")}`,
-          div().w(7).h(7).rounded(4).bg(t.ansi2),
-        ),
-      )
-      .children((this.machineList ?? []).map((m) => this.machineRow(t, m, version)))
+    ]);
+    const footer = v_flex().w_full().px(16).py(12).gap(8)
       .when(this.machineList === null && !this.machineError, (el) =>
         el.child(
           h_flex()
-            .py(14)
             .gap(8)
             .items_center()
             .child(svg(I("spinner")).size(12).text_color(t.working).spin(900))
@@ -1347,13 +1842,12 @@ export default class PlusSettings extends View {
         ),
       )
       .when(this.machineList?.length === 0, (el) =>
-        el.child(div().py(14).text_size(12.5).text_color(t.dim).child(tr("暂未添加其他远程主机。", "No remote machines added yet."))),
+        el.child(div().text_size(12.5).text_color(t.muted).child(tr("暂未添加其他远程主机。", "No remote machines added yet."))),
       )
-      .when(Boolean(this.machineError), (el) => el.child(div().py(10).text_size(12.5).text_color(t.blocked).child(this.machineError)))
-      .when(Boolean(this.machineNotice), (el) => el.child(div().py(10).text_size(12.5).text_color(t.ansi2).child(this.machineNotice)))
+      .when(Boolean(this.machineError), (el) => el.child(div().text_size(12.5).text_color(t.blocked).child(this.machineError)))
+      .when(Boolean(this.machineNotice), (el) => el.child(div().text_size(12.5).text_color(t.ansi2).child(this.machineNotice)))
       .child(
         h_flex()
-          .pt(16)
           .child(
             this.button(t, "st-m-add", tr("添加远程主机", "Add Machine"), () => {
               closeOverlay(props()?.overlay);
@@ -1361,41 +1855,25 @@ export default class PlusSettings extends View {
             }),
           ),
       );
+    return v_flex().w_full().gap(26)
+      .child(mesh)
+      .child(this.group(t, tr("远程主机与环境", "Machines"), [...rows, footer],
+        tr("通过 SSH 连接远程主机，断开连接后终端仍会运行。", "SSH connects to remote machines. Their terminals keep running when you disconnect.")));
   }
 
   alerts(t) {
     const sounds = this.person.sounds ?? {};
     const on = sounds.enabled !== false;
     const file = (f) => (f ? f.split(/[\\/]/).pop() : tr("Herdr 默认音效", "Herdr default sound"));
-    return v_flex()
-      .w_full()
-      .child(this.heading(t, tr("提示音", "Sounds")))
-      .child(
-        this.row(
-          t,
-          tr("播放提示音", "Play alert sounds"),
-          tr(
-            "当智能体需要你确认或在后台完成任务时播放音效（角落通知始终显示）。",
-            "Play audio cues when an agent needs input or finishes in the background (toasts stay on).",
-          ),
-          this.toggle(t, "st-sounds", on, (_e, cx) => this.change((p) => (p.sounds = { ...(p.sounds ?? {}), enabled: !on }), cx)),
-        ),
-      )
-      .child(this.row(t, tr("智能体待确认时", "When an agent needs input"), file(sounds.blocked), this.button(t, "st-play-blocked", tr("试听", "Play"), () => playSound("blocked"))))
-      .child(this.row(t, tr("智能体完成任务时", "When an agent finishes"), file(sounds.done), this.button(t, "st-play-done", tr("试听", "Play"), () => playSound("done"))))
-      .child(
-        div()
-          .pt(12)
-          .text_size(12.5)
-          .line_height("18px")
-          .text_color(t.dim)
-          .child(
-            tr(
-              "想使用自定义提示音？在 settings.json 中将 sounds.done 和 sounds.blocked 指向你的 MP3 文件即可。",
-              "Want custom sounds? Point sounds.done and sounds.blocked in settings.json to your own MP3 files.",
-            ),
-          ),
-      );
+    return this.group(t, tr("提示音", "Sounds"), [
+      this.row(t, tr("播放提示音", "Play alert sounds"),
+        tr("当智能体需要你确认或在后台完成任务时播放音效（角落通知始终显示）。",
+          "Play audio cues when an agent needs input or finishes in the background (toasts stay on)."),
+        this.toggle(t, "st-sounds", on, (_e, cx) => this.change((p) => (p.sounds = { ...(p.sounds ?? {}), enabled: !on }), cx))),
+      this.row(t, tr("智能体待确认时", "When an agent needs input"), file(sounds.blocked), this.button(t, "st-play-blocked", tr("试听", "Play"), () => playSound("blocked"))),
+      this.row(t, tr("智能体完成任务时", "When an agent finishes"), file(sounds.done), this.button(t, "st-play-done", tr("试听", "Play"), () => playSound("done"))),
+    ], tr("在 settings.json 中将 sounds.done 和 sounds.blocked 指向 MP3 文件，即可自定义提示音。",
+      "To use custom sounds, point sounds.done and sounds.blocked in settings.json to your own MP3 files."));
   }
 
   updates(t) {
@@ -1424,20 +1902,7 @@ export default class PlusSettings extends View {
                 run("app.check_updates");
                 cx.notify();
               });
-    const primary = (id, label, f) =>
-      div()
-        .id(id)
-        .px(12)
-        .py(5)
-        .rounded(7)
-        .cursor_pointer()
-        .bg(t.accent)
-        .text_color(t.accent_foreground)
-        .text_size(13)
-        .font_semibold()
-        .hover((s) => s.opacity(0.9))
-        .on_click(f)
-        .child(label);
+    const primary = (id, label, f) => this.primaryButton(t, id, label, f);
     const app = !u.app.updates
       ? [tr("源码构建版本：请通过 Git 拉取更新。", "Built from source — pull updates via Git."), null]
       : u.app.ready
@@ -1467,49 +1932,27 @@ export default class PlusSettings extends View {
             : u.checks
               ? [result, check("st-check-core")]
               : [tr("未检查：源码构建版本不自动检查更新。", "Not checked: source builds do not auto-check updates."), null];
-    return v_flex()
-      .w_full()
-      .child(this.heading(t, tr("Herdr 客户端", "Herdr App")))
-      .child(
-        this.row(
-          t,
-          `Herdr ${u.app.version}`,
-          app[0],
-          h_flex()
-            .gap(8)
-            .flex_none()
-            .child(
-              this.button(t, "st-whats-new", tr("更新日志", "What's New"), () => {
-                closeOverlay(props()?.overlay);
-                run("app.whats_new");
-              }),
-            )
-            .when(Boolean(app[1]), (el) => el.child(app[1])),
-        ),
-      )
-      .child(div().h(18))
-      .child(this.heading(t, tr("herdr-core 后台核心", "herdr-core Daemon")))
-      .child(this.row(t, `herdr-core ${c.version ?? ""}`, core[0], core[1] ?? div()))
-      .child(
-        div()
-          .pt(12)
-          .text_size(12.5)
-          .line_height("18px")
-          .text_color(t.dim)
-          .child(
-            tr(
-              "Herdr 每小时自动检测客户端与核心更新；herdr-core 负责托管终端进程，更新过程不会中断正在运行的终端。",
-              "Herdr checks for app and core updates hourly; herdr-core hosts terminal processes so updates keep terminals alive.",
-            ),
-          ),
-      );
+    const appRow = this.row(t, `Herdr ${u.app.version}`, app[0],
+      h_flex().max_w_full().gap(8).flex_wrap()
+        .child(this.button(t, "st-whats-new", tr("更新日志", "What's New"), () => {
+          closeOverlay(props()?.overlay);
+          run("app.whats_new");
+        }))
+        .when(Boolean(app[1]), (el) => el.child(app[1])));
+    return v_flex().w_full().gap(26)
+      .child(this.group(t, tr("Herdr 客户端", "Herdr App"), [appRow]))
+      .child(this.group(t, tr("herdr-core 后台核心", "herdr-core Daemon"), [
+        this.row(t, `herdr-core ${c.version ?? ""}`, core[0], core[1] ?? div()),
+      ], tr("Herdr 每小时检测客户端与核心更新。herdr-core 托管终端进程，更新期间终端会继续运行。",
+        "Herdr checks for app and core updates hourly. herdr-core keeps terminal processes running during updates.")));
   }
 
   report(t, id, title, about, report) {
     const lines = JSON.stringify(report, null, 2).split("\n");
     return v_flex()
       .w_full()
-      .pt(14)
+      .px(16)
+      .py(12)
       .gap(4)
       .child(div().text_size(13.5).text_color(t.foreground).child(title))
       .when(Boolean(about), (el) => el.child(div().text_size(12.5).text_color(t.dim).child(about)))
@@ -1519,6 +1962,7 @@ export default class PlusSettings extends View {
           .mt(4)
           .w_full()
           .p(10)
+          .overflow_x_scrollbar()
           .rounded(8)
           .border_1()
           .border_color(t.border)
@@ -1532,10 +1976,7 @@ export default class PlusSettings extends View {
     const on = s ? s.setting : this.person.telemetry !== false;
     const at = (secs) => new Date(secs * 1000).toLocaleString();
     const why = s?.off_because ? tr(`已通过环境变量关闭：${s.off_because}。`, `Disabled by environment variable: ${s.off_because}.`) : null;
-    const body = v_flex()
-      .w_full()
-      .child(this.heading(t, tr("匿名使用统计", "Anonymous Telemetry")))
-      .child(
+    const rows = [
         this.row(
           t,
           tr("分享匿名使用统计", "Share anonymous usage data"),
@@ -1551,8 +1992,6 @@ export default class PlusSettings extends View {
             }, cx),
           ),
         ),
-      )
-      .child(
         this.row(
           t,
           tr("发送的数据内容", "Inspect payload"),
@@ -1564,79 +2003,43 @@ export default class PlusSettings extends View {
             cx.notify();
           }),
         ),
-      );
-    if (!this.showData) return body;
-    if (!s?.enabled) {
-      return body.child(
-        div()
-          .pt(14)
-          .text_size(13)
-          .text_color(t.dim)
-          .child(tr("已关闭匿名统计，当前未收集或发送任何数据。", "Telemetry is off; nothing is collected or sent.")),
-      );
+    ];
+    let caption;
+    if (this.showData && s?.enabled) {
+      for (const [i, report] of s.queued.entries()) {
+        rows.push(this.report(t, `st-tq-${i}`, tr(`待发送：${report.day}`, `Queued: ${report.day}`),
+          tr("稍后将按原样发出。", "Will be sent as shown."), report));
+      }
+      if (s.draft) rows.push(this.report(t, "st-td", tr("今日草稿", "Today's draft"),
+        tr("当天 (UTC) 结束前会持续更新，日终发出。", "Updates through the end of the UTC day."), s.draft));
+      if (s.last_sent) rows.push(this.report(t, "st-tl", tr(`上次发送：${s.last_sent.report.day}`, `Last sent: ${s.last_sent.report.day}`),
+        tr(`发送于 ${at(s.last_sent.at)}。`, `Sent at ${at(s.last_sent.at)}.`), s.last_sent.report));
+    } else if (this.showData) {
+      caption = tr("已关闭匿名统计，当前未收集或发送任何数据。", "Telemetry is off. Nothing is collected or sent.");
     }
-    return body
-      .children(
-        s.queued.map((r, i) =>
-          this.report(t, `st-tq-${i}`, tr(`待发送：${r.day}`, `Queued: ${r.day}`), tr("稍后将按原样发出。", "Will be sent as shown."), r),
-        ),
-      )
-      .when(Boolean(s.draft), (el) =>
-        el.child(
-          this.report(
-            t,
-            "st-td",
-            tr("今日草稿", "Today's draft"),
-            tr("当天 (UTC) 结束前会持续更新，日终发出。", "Updates through the end of the UTC day."),
-            s.draft,
-          ),
-        ),
-      )
-      .when(Boolean(s.last_sent), (el) =>
-        el.child(
-          this.report(
-            t,
-            "st-tl",
-            tr(`上次发送：${s.last_sent.report.day}`, `Last sent: ${s.last_sent.report.day}`),
-            tr(`发送于 ${at(s.last_sent.at)}。`, `Sent at ${at(s.last_sent.at)}.`),
-            s.last_sent.report,
-          ),
-        ),
-      );
+    return this.group(t, tr("匿名使用统计", "Anonymous Telemetry"), rows, caption);
   }
 
   render(cx) {
     const t = theme();
     const u = updates();
     const waiting = Boolean(u.app.ready || (u.core.ready && !u.core.managed));
+    const viewport = globalThis.window.viewport_size();
+    const zoom = settings().zoom ?? 1;
+    const compact = viewport.width / zoom < 700;
     const nav = v_flex()
-      .flex_none()
-      .w(204)
+      .min_h_full()
       .p(10)
       .gap(2)
-      .border_r(1)
-      .border_color(t.border)
       .child(
-        h_flex()
+        div()
           .px(10)
           .pt(6)
           .pb(12)
-          .items_center()
-          .justify_between()
-          .child(div().text_size(16).font_semibold().text_color(t.foreground).child(tr("设置", "Settings")))
-          .child(
-            div()
-              .id("st-esc")
-              .px(5)
-              .py(2)
-              .rounded(5)
-              .text_size(11)
-              .text_color(t.dim)
-              .cursor_pointer()
-              .hover((s) => s.bg(t.hover).text_color(t.foreground))
-              .on_click(() => this.close())
-              .child("Esc"),
-          ),
+          .text_size(16)
+          .font_semibold()
+          .text_color(t.foreground)
+          .child(tr("设置", "Settings")),
       )
       .children(
         SECTIONS.map((s) => {
@@ -1650,7 +2053,7 @@ export default class PlusSettings extends View {
             .rounded(7)
             .cursor_pointer()
             .bg(on ? t.raised : "#00000000")
-            .hover((st) => st.bg(t.raised))
+            .hover((st) => st.bg(t.hover))
             .on_click((_e, cx) => {
               this.section = s.id;
               this.picking = null;
@@ -1670,7 +2073,7 @@ export default class PlusSettings extends View {
               cx.notify();
             })
             .child(svg(I(s.icon)).size(15).flex_none().text_color(on ? t.accent : t.dim))
-            .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(on ? t.foreground : t.muted).child(tr(s.zh, s.en)))
+            .child(div().flex_1().min_w(0).text_size(compact ? 12.5 : 13.5).text_color(on ? t.foreground : t.muted).child(tr(s.zh, s.en)))
             .when(s.id === "updates" && waiting, (el) => el.child(div().w(7).h(7).rounded(4).bg(t.accent)));
         }),
       );
@@ -1686,47 +2089,33 @@ export default class PlusSettings extends View {
         }),
       )
       .w_full()
-      .h(620)
+      .h(Math.max(1, Math.min(620, viewport.height * 0.85 / zoom - 2)))
       .min_h(0)
-      .bg(t.popover)
       .items_start()
       .on_key_down((e, cx) => {
-        const k = e.key;
-        if (this.machineEdit) {
-          if (k === "escape") this.machineEdit = null;
-          else return;
-          this.handle.focus();
-          cx.stop_propagation();
-          cx.notify();
-          return;
-        }
-        if (k === "escape") {
-          if (this.picking) this.picking = null;
-          else return this.close();
-          this.handle.focus();
-        } else return;
+        if (e.key !== "escape") return;
+        if (this.picking) this.picking = null;
+        else if (this.machineEdit) this.machineEdit = null;
+        else return this.close();
+        this.handle.focus();
         cx.stop_propagation();
         cx.notify();
       })
       .child(
-        nav
-          .h_full()
-          .child(div().flex_1())
+        div().id("st-nav").flex_none().w(compact ? 148 : 190).h_full().min_h(0)
+          .border_r(1).border_color(t.border).overflow_y_scrollbar()
           .child(
-            v_flex()
-              .gap(6)
-              .child(
-                this.button(t, "st-help", tr("快捷键列表", "Shortcuts"), () => {
+            nav.child(div().flex_1()).child(
+              v_flex().gap(6)
+                .child(this.button(t, "st-help", tr("快捷键列表", "Shortcuts"), () => {
                   closeOverlay(props()?.overlay);
                   run("mod.open", { name: "plus-help" });
-                }),
-              )
-              .child(
-                this.button(t, "st-feedback", tr("发送反馈", "Send Feedback"), () => {
+                }))
+                .child(this.button(t, "st-feedback", tr("提交反馈", "Send feedback"), () => {
                   closeOverlay(props()?.overlay);
                   run("app.feedback");
-                }),
-              ),
+                })),
+            ),
           ),
       )
       .child(
@@ -1744,8 +2133,8 @@ export default class PlusSettings extends View {
                 div()
                   .w_full()
                   .min_w(0)
-                  .px(28)
-                  .py(22)
+                  .px(compact ? 14 : 28)
+                  .py(compact ? 16 : 22)
                   .child(
                     this.section === "look"
                       ? this.look(t, cx)

@@ -4,6 +4,7 @@ import { panes, props, run, theme, layout, spaces } from "herdr";
 import {
   closePaneKeepSpace,
   effectiveSpaceFolder,
+  isWslMode,
   NEW_TAB_ICON,
   openInExplorer,
   programThemeInk,
@@ -169,12 +170,34 @@ export default class PlusPane extends View {
         ),
       )
       .when(st === "done", (el) => el.child(div().size(7).flex_none().rounded(4).bg(t.done)))
+      .when(Boolean(p.terminal) && p.scroll?.from_bottom > 0, (el) =>
+        el.child(
+          h_flex()
+            .id(`ph-scroll-bottom-${pane}`)
+            .flex_none()
+            .h(18)
+            .px(7)
+            .items_center()
+            .rounded_full()
+            .bg(t.raised)
+            .text_color(t.muted)
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .tooltip(tr("跳回终端底部", "Jump to bottom"))
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              run("terminal.scroll", { to: "bottom", terminal: p.terminal });
+            })
+            .child("↓"),
+        ),
+      )
       .when(this.hovered && isEmptyPane && (ownerSpace?.tabs?.length ?? 0) > 1, (el) =>
         el.child(this.btn(t, `ph-x-${pane}`, "close", tr("关闭标签页", "Close tab"), () => closePaneKeepSpace(pane))),
       )
       .when(this.hovered && !isEmptyPane, (el) =>
         el
-          .when(Boolean(cwd) && !machine, (x) =>
+          .when(Boolean(cwd) && !machine && !isWslMode(), (x) =>
             x.child(this.btn(t, `ph-exp-${pane}`, "folder-open", tr("在资源管理器打开目录", "Open folder in Explorer"), () => openInExplorer(cwd, machine))),
           )
           .child(this.btn(t, `ph-r-${pane}`, "split-right", tr("向右分屏", "Split right"), () => run("pane.split", { direction: "right", pane })))

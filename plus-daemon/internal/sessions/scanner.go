@@ -824,7 +824,34 @@ func unescapePbtxtString(s string) string {
 	return out.String()
 }
 
+func loadHiddenReviewerSessionIDs(homeDir string) map[string]bool {
+	out := make(map[string]bool)
+	stateDir := strings.TrimSpace(os.Getenv("HERDR_PLUS_DAEMON_HOME"))
+	if stateDir == "" && homeDir != "" {
+		stateDir = filepath.Join(homeDir, ".herdr", "plus-daemon")
+	}
+	if stateDir == "" {
+		return out
+	}
+	raw, err := os.ReadFile(filepath.Join(stateDir, "reviewer_sessions.json"))
+	if err != nil {
+		return out
+	}
+	var doc struct {
+		IDs map[string]int64 `json:"ids"`
+	}
+	if json.Unmarshal(raw, &doc) == nil {
+		for id := range doc.IDs {
+			if id != "" {
+				out[id] = true
+			}
+		}
+	}
+	return out
+}
+
 func scanAntigravitySessions(homeDir string) []SessionSummary {
+	hiddenReviewerIDs := loadHiddenReviewerSessionIDs(homeDir)
 	roots := []string{
 		filepath.Join(homeDir, ".gemini", "antigravity-cli"),
 		filepath.Join(homeDir, ".gemini", "antigravity"),
@@ -888,7 +915,7 @@ func scanAntigravitySessions(homeDir string) []SessionSummary {
 				continue
 			}
 			id := e.Name()
-			if seen[id] {
+			if seen[id] || hiddenReviewerIDs[id] {
 				continue
 			}
 			transcriptPath := filepath.Join(brainDir, id, ".system_generated", "logs", "transcript.jsonl")
@@ -990,6 +1017,11 @@ func scanAntigravitySessions(homeDir string) []SessionSummary {
 
 		if firstUser == "" && h.display != "" {
 			firstUser = cleanPromptText(h.display)
+		}
+		if strings.Contains(firstUser, "[herdr-reviewer]") ||
+			strings.Contains(sum.Title, "[herdr-reviewer]") ||
+			strings.Contains(h.display, "[herdr-reviewer]") {
+			continue
 		}
 		sum.Preview = firstUser
 		if sum.Title == "" {
