@@ -1,6 +1,6 @@
 import * as fs from "fs/promises";
 import { appHome, exec, readTextFile } from "herdr";
-import { isWindows, joinPath, toNativePath, toSlash } from "./utils.js";
+import { execPwsh, isWindows, joinPath, toNativePath, toSlash } from "./utils.js";
 import { tr } from "./i18n.js";
 
 const CACHE_VER = "v3";
@@ -249,8 +249,7 @@ async function copyLocalFileBinary(srcPath, dstPath) {
     }
     const sEsc = srcWin.replace(/'/g, "''");
     const dEsc = dstWin.replace(/'/g, "''");
-    const pr = await exec(
-      "powershell",
+    const pr = await execPwsh(
       ["-NoProfile", "-NonInteractive", "-Command", `[IO.File]::Copy('${sEsc}', '${dEsc}', $true)`],
       { timeout: 20000 },
     );
@@ -283,7 +282,7 @@ async function writeBase64Binary(cleanB64, dstPath) {
         const bEsc = b64Win.replace(/'/g, "''");
         const dEsc = dstWin.replace(/'/g, "''");
         const ps = `[IO.File]::WriteAllBytes('${dEsc}', [Convert]::FromBase64String([IO.File]::ReadAllText('${bEsc}')))`;
-        const pr = await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", ps], { timeout: 25000 });
+        const pr = await execPwsh(["-NoProfile", "-NonInteractive", "-Command", ps], { timeout: 25000 });
         if (pr.code !== 0) throw new Error(pr.stderr || tr("解码图片失败", "Failed to decode image"));
       }
     } else {
@@ -396,7 +395,7 @@ async function downloadRemoteUrl(url, cacheDir, hash, guessedExt) {
     const dstWin = toNativePath(tmpPath).replace(/'/g, "''");
     const urlEsc = url.replace(/'/g, "''");
     const ps = `$ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -TimeoutSec 25 -Uri '${urlEsc}' -OutFile '${dstWin}'`;
-    const pr = await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", ps], { timeout: 32000 }).catch((e) => ({
+    const pr = await execPwsh(["-NoProfile", "-NonInteractive", "-Command", ps], { timeout: 32000 }).catch((e) => ({
       code: 1,
       stderr: String(e?.message ?? e),
     }));

@@ -389,7 +389,7 @@ export default class PlusSettings extends View {
               cx.notify();
               cx.spawn(async (cx) => {
                 try {
-                  await syncCliCollabSkills();
+                  await syncCliCollabSkills({ installedAgents: this.installedClis });
                   await syncHcTemplates({ installedAgents: this.installedClis });
                   this.collabSkills = await checkCliCollabSkills();
                   notify({

@@ -21,6 +21,32 @@ export function isWindows() {
   return /^[A-Za-z]:[\\/]/.test(home() || "");
 }
 
+const pwshStateByMachine = new Map();
+
+/**
+ * Runs PowerShell 7+ (`pwsh`) by default on Windows (matching Herdr's native shell),
+ * only falling back to legacy `powershell` when `pwsh` is genuinely absent on the target host.
+ */
+export async function execPwsh(args, opts = {}) {
+  const key = opts?.on ?? "";
+  const preferLegacy = pwshStateByMachine.get(key) === false;
+  if (!preferLegacy) {
+    try {
+      const r = await exec("pwsh", args, opts);
+      pwshStateByMachine.set(key, true);
+      return r;
+    } catch (e) {
+      const msg = String(e?.message ?? e);
+      if (/not found|cannot start|enoent|program not found/i.test(msg)) {
+        pwshStateByMachine.set(key, false);
+      } else {
+        throw e;
+      }
+    }
+  }
+  return exec("powershell", args, opts);
+}
+
 export function withAlpha(hex, alphaHex = "66") {
   if (!hex || typeof hex !== "string") return "#888888" + alphaHex;
   const clean = hex.trim();
@@ -438,9 +464,23 @@ export async function openExternalTerminal(folder, on = null) {
     } catch {}
     try {
       const escaped = target.replace(/'/g, "''");
+      const r = await exec("cmd", [
+        "/c",
+        "start",
+        "",
+        "pwsh.exe",
+        "-NoExit",
+        "-Command",
+        `Set-Location -LiteralPath '${escaped}'`,
+      ]);
+      if (r.code === 0) return;
+    } catch {}
+    try {
+      const escaped = target.replace(/'/g, "''");
       await exec("cmd", [
         "/c",
         "start",
+        "",
         "powershell.exe",
         "-NoExit",
         "-Command",
@@ -645,6 +685,55 @@ export function dockSubagentsToSidebar(spaceId = null) {
     const subTab = (targetSpace.tabs ?? []).find((t) => ps.some((p) => p.tab === t.id && p.mod === "plus-subagents"));
     if (subTab) closeTabKeepSpace(subTab.id, { skipConfirm: true });
   }
+}
+
+export function openSubagentPeek(terminalAddr) {
+  if (!terminalAddr) return null;
+  const darkTerm = Boolean(shared("plus.peek.darkTerminal"));
+  const termBlock = {
+    id: "plus-peek-term",
+    type: "block",
+    background: "background",
+    radius: 8,
+    border: { width: 1, color: "border" },
+    terminal_padding: [16, 12],
+    ...(darkTerm ? { theme: "graphite" } : {}),
+    content: { terminal: terminalAddr },
+  };
+  return openOverlay({
+    kind: "window",
+    key: "plus-peek",
+    width: 0.72,
+    height: 0.68,
+    layout: {
+      id: "plus-peek-root",
+      type: "column",
+      background: "canvas",
+      resizable: false,
+      children: [
+        {
+          id: "plus-peek-hdr",
+          type: "block",
+          size: { px: 42 },
+          content: { mod: "plus-peek", props: { terminal: terminalAddr, part: "header" } },
+        },
+        {
+          id: "plus-peek-body",
+          type: "column",
+          padding: 8,
+          background: "canvas",
+          resizable: false,
+          children: [termBlock],
+        },
+        {
+          id: "plus-peek-ftr",
+          type: "block",
+          size: { px: 34 },
+          content: { mod: "plus-peek", props: { terminal: terminalAddr, part: "footer" } },
+        },
+      ],
+    },
+  });
 }
 
 export function openViewerTabOrPane({ root, file, on = null, line = null, split = false, forceNewTab = false }) {

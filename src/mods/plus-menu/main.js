@@ -12,6 +12,7 @@ import {
   openExternalTerminal,
   openInAntigravity,
   openInExplorer,
+  openSubagentPeek,
   openViewerTabOrPane,
   sendToActiveAgent,
   setSpaceFolderOverride,
@@ -234,8 +235,7 @@ function buildItems(p, git) {
               {
                 label: tr("透视查看终端 (Peek)", "Peek Terminal"),
                 icon: "eye",
-                cmd: "terminal.peek",
-                args: { terminal: addr },
+                fn: () => openSubagentPeek(addr),
               },
             ]
           : []),

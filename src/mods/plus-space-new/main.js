@@ -20,6 +20,7 @@ import {
   baseName,
   dirName,
   effectiveSpaceFolder,
+  execPwsh,
   isWindows,
   joinPath,
   setSpaceFolderOverride,
@@ -118,7 +119,7 @@ export default class PlusSpaceNew extends View {
             "};",
             "@($res) | ConvertTo-Json -Compress",
           ].join(" ");
-          const r = await exec("powershell", ["-NoProfile", "-Command", psScript]);
+          const r = await execPwsh(["-NoProfile", "-Command", psScript]);
           if (r.code === 0 && r.stdout.trim()) {
             const parsed = JSON.parse(r.stdout.trim());
             scanned = Array.isArray(parsed) ? parsed : [parsed];

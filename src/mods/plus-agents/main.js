@@ -1,7 +1,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, checking } from "herdr";
-import { findLayoutNode, withAlpha } from "./shared/utils.js";
+import { findLayoutNode, openSubagentPeek, withAlpha } from "./shared/utils.js";
 import { tr } from "./shared/i18n.js";
 
 const narrow = () => (findLayoutNode(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
@@ -152,7 +152,7 @@ export default class PlusAgents extends View {
       );
   }
 
-  peek(addr) { run("terminal.peek", { terminal: addr }); }
+  peek(addr) { openSubagentPeek(addr); }
 
   tree(all, addr, lead = []) {
     const kids = all.filter((k) => k.parent === addr && k.state === "live");

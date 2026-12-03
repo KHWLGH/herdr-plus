@@ -5,6 +5,7 @@ import {
   baseName,
   bumpGitState,
   effectiveSpaceFolder,
+  execPwsh,
   findLayoutNode,
   isWindows,
   joinPath,
@@ -105,8 +106,7 @@ const COLOR_PRIO = { ansi1: 4, blocked: 3, ansi4: 2, ansi2: 1 };
 
 async function directory(path, on) {
   const windowsPowershellDir = async () => {
-    const r = await exec(
-      "powershell",
+    const r = await execPwsh(
       [
         "-NoProfile",
         "-Command",

@@ -1,7 +1,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar } from "gpui-base";
 import { run, props, closeOverlay, theme, spaces, panes, terminals, exec, home, appHome, readTextFile, checking } from "herdr";
-import { effectiveSpaceFolder } from "./shared/utils.js";
+import { effectiveSpaceFolder, execPwsh } from "./shared/utils.js";
 import { tr } from "./shared/i18n.js";
 
 function place(s, all = panes()) {
@@ -168,7 +168,7 @@ export default class PlusWorktree extends View {
           let result;
           try { result = await exec("sh", ["-c", 'printf %s "$HOME"'], { on: this.on }); } catch {}
           if (!result || result.code !== 0 || !result.stdout.trim()) {
-            result = await exec("powershell.exe", ["-NoProfile", "-Command", "[Console]::Write($HOME)"], { on: this.on });
+            result = await execPwsh(["-NoProfile", "-Command", "[Console]::Write($HOME)"], { on: this.on });
           }
           if (result.code !== 0 || !result.stdout.trim()) throw new Error(tr("无法获取远程主机的用户目录。", "Could not resolve home directory on remote machine."));
           this.userHome = result.stdout.trim().replace(/\\/g, "/");

@@ -1,5 +1,5 @@
 import { exec, hc, home, knownAgents, notify, panes, run, setShared, shared, spaces } from "herdr";
-import { effectiveSpaceFolder, isWindows, joinPath, toNativePath } from "./utils.js";
+import { effectiveSpaceFolder, execPwsh, isWindows, joinPath, toNativePath } from "./utils.js";
 import { tr } from "./i18n.js";
 
 export const COLLAB_ROLES_KEY = "plus.collab.roles";
@@ -125,11 +125,21 @@ export function resolveCliCommand(agentObj, role = "executor") {
  * Avoids `herdr-app`'s bare positional `task` append which breaks CLIs like `agy` (requires `-i`)
  * and `opencode` (requires `--prompt`).
  */
-export function buildInteractiveLaunch(agentObj, { role = "executor", task = "" } = {}) {
+export function buildInteractiveLaunch(agentObj, { role = "executor", task = "", singleLine = false } = {}) {
   const baseArgv = resolveCliCommand(agentObj, role);
-  const cleanTask = String(task ?? "").trim();
+  let cleanTask = String(task ?? "").trim();
   if (!cleanTask) return { argv: baseArgv };
   const key = normalizeCliKey(agentObj?.key || baseArgv[0] || "");
+  // Windows npm CLI wrappers (.cmd/.bat, e.g. codex.cmd / claude.cmd) reject arguments containing line breaks.
+  const needsSingleLine = singleLine || (isWindows() && key !== "antigravity");
+  if (needsSingleLine) {
+    cleanTask = cleanTask
+      .replace(/\r\n/g, "\n")
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .join(" | ");
+  }
   if (key === "antigravity") {
     return { argv: [...baseArgv, "-i", cleanTask] };
   }
@@ -208,7 +218,8 @@ export function buildExecutorTemplateMd(commandLine) {
     "You are the **Executor** sub-agent running inside a managed `herdr-core` (`hc`) terminal.",
     "- Focus strictly on the concrete coding, fixing, or verification task assigned by your parent Planner.",
     "- Stay within the requested files and scope. Do NOT spawn nested sub-agents unless explicitly instructed.",
-    "- Keep your session interactive and concise. When finished or blocked, report back to your parent terminal using the `hc send <parent_id> \"<summary>\"` instruction from the `<hc>` envelope (list changed files, test results, or exact blockers), then wait idle for follow-up turns.",
+    "- On Windows, use PowerShell 7 (`pwsh`) or Herdr `hc` terminals — never invoke legacy Windows PowerShell 5.1 (`powershell.exe`).",
+    "- When finished or blocked, output a concise final summary (changed files, verification results, or exact blockers) directly in your response and end your turn. Do NOT attempt to invoke `hc` inside a sandboxed shell; the parent Planner automatically detects turn completion via `hc wait` and reads your response via `hc read`.",
     "",
   ].join("\n");
 }
@@ -223,12 +234,37 @@ export function buildExplorerTemplateMd(commandLine) {
     "You are the **Explorer** read-only sub-agent running inside a managed `herdr-core` (`hc`) terminal.",
     "- Inspect files, trace symbols, and run strictly read-only commands to answer your parent Planner's question.",
     "- NEVER edit, write, or delete project files, and do NOT spawn nested sub-agents.",
-    "- Report concise, high-signal findings (exact file paths, line numbers, symbols) back to your parent via `hc send <parent_id> \"<findings>\"`.",
+    "- On Windows, use PowerShell 7 (`pwsh`) or Herdr `hc` terminals — never invoke legacy Windows PowerShell 5.1 (`powershell.exe`).",
+    "- Output concise, high-signal findings (exact file paths, line numbers, symbols) directly in your response and end your turn. Do NOT invoke `hc` inside a sandboxed shell; your parent Planner automatically detects completion via `hc wait` and reads your output via `hc read`.",
     "",
   ].join("\n");
 }
 
-export function buildHerdrCollabSkillMd() {
+function buildDirectRoleLaunchHint(agentObj, role = "executor", { cwdHint = "", windows = false } = {}) {
+  const baseArgv = resolveCliCommand(agentObj, role);
+  const key = normalizeCliKey(agentObj?.key || baseArgv[0] || "");
+  const taskFlag = key === "antigravity" ? " -i" : key === "opencode" ? " --prompt" : "";
+  const cliPart = `${formatCommandLine(baseArgv)}${taskFlag}`;
+  const labelArg = ` --label role=${role}`;
+  if (windows) {
+    return `hc run --bg --name <short-slug>${cwdHint}${labelArg} -- ${cliPart} "<single-line task>"`;
+  }
+  return `hc run --bg --name <short-slug>${cwdHint}${labelArg} ${role} "<single-line task>"`;
+}
+
+export function buildHerdrCollabSkillMd({
+  executorAgent = null,
+  explorerAgent = null,
+  windows = isWindows(),
+} = {}) {
+  const execCmdWin = buildDirectRoleLaunchHint(executorAgent ?? { key: "codex", run: ["codex", "--no-daemon"] }, "executor", {
+    cwdHint: ' --cwd "C:\\path\\to\\repo"',
+    windows: true,
+  });
+  const explCmdWin = explorerAgent
+    ? buildDirectRoleLaunchHint(explorerAgent, "explorer", { cwdHint: ' --cwd "C:\\path\\to\\repo"', windows: true })
+    : null;
+
   return [
     "---",
     "name: herdr-collab",
@@ -236,36 +272,50 @@ export function buildHerdrCollabSkillMd() {
     "---",
     "# Herdr Multi-CLI Collaboration (`hc`)",
     "",
-    "When running inside a Herdr terminal (`$HC_TERMINAL_ID` is set), you can act as **Planner** and delegate bounded work to CLI-bound sub-agents via `hc` templates without hardcoding models.",
+    "When running inside a Herdr terminal (Windows PowerShell: `$env:HC_TERMINAL_ID`; Unix/macOS: `$HC_TERMINAL_ID`), you can act as **Planner** and delegate bounded work to CLI-bound sub-agents via `hc` without hardcoding models.",
     "",
-    "## Available Role Templates",
-    "Run `hc templates` to verify active templates configured by Herdr Plus:",
+    "## Available Roles",
     "- `executor`: Implementation & verification worker CLI.",
     "- `explorer` *(optional, only when enabled)*: Read-only codebase exploration CLI.",
+    "- Run `hc templates --json` to inspect configured templates (note: on Windows without `sh` on the `herdr-core` daemon `PATH`, launching by template name can fail with `cannot start \"sh\"`; always use direct `-- <cli>` argv + `--label role=executor` on Windows!).",
     "",
-    "## Delegation Workflow",
-    "1. **Spawn in background** (always use `--bg`, give a short slug `--name`, explicit `--cwd`, and a clear file/task scope):",
-    "   ```sh",
-    "   hc run --bg --name fix-auth --cwd /path/to/repo executor \"Fix token refresh in src/auth.ts and run unit tests. Do not touch unrelated files or spawn sub-agents. Report back with hc send $HC_TERMINAL_ID when done or stuck.\"",
+    "## Critical Reliability Rules (Learned from Production Runs)",
+    "1. **Windows Direct Launch (Avoid `sh: not found` & `.cmd` newline errors)**:",
+    "   - On Windows, spawn workers directly with `--` and `--label role=executor` (or `role=explorer`) instead of bare template names:",
+    "     ```powershell",
+    `     ${execCmdWin}`,
+    ...(explCmdWin ? [`     # Explorer (read-only):`, `     ${explCmdWin}`] : []),
+    "     ```",
+    "   - On macOS/Linux (or remote Unix hosts), template invocation works natively:",
+    "     ```sh",
+    '     hc run --bg --name fix-auth --cwd /path/to/repo --label role=executor executor "<single-line task>"',
+    "     ```",
+    "2. **Always Use Short Single-Line Launch & Follow-up Prompts (< 350 chars, ZERO line breaks)**:",
+    "   - Windows `.cmd`/`.bat` CLI wrappers (`codex.cmd`, `claude.cmd`) **reject any argument containing newlines** (`can't take an argument with a line break`).",
+    "   - Large inline pastes (> ~800 chars) into `hc send` can fold into an unsubmitted `[Pasted Content ...]` draft in TUI composers (returning `{\"started\":false,\"status\":\"idle\"}`).",
+    "   - **Best Practice**: For any multi-step or multi-file task, write the detailed specification to a scratch/temp markdown file first, then dispatch a short 1-line pointer:",
+    '     `"Read and execute <abs-spec-path>. Stay strictly within the listed files, run <verify-cmd>, do not spawn sub-agents, and output a concise final summary."`',
+    "3. **Do NOT Require Sandboxed Workers to Run `hc send` on Completion**:",
+    "   - Sandboxed CLIs (such as Codex workspace-write sandbox) cannot access `hc.exe` outside the repo and will stall on an approval dialog (`status: blocked`) if told to run `hc send`.",
+    "   - Instead, tell workers to output a concise final summary directly in their response and end their turn. `hc wait --children all` automatically wakes up when the child transitions to `done` (or `blocked`/`error`), and you inspect output with `hc read --lines 80 <name>`.",
+    "4. **Wait Cleanly Without Polling Loops**:",
+    "   ```powershell",
+    "   hc wait --children all --timeout 300",
     "   ```",
-    "2. **Wait without polling or sleeping** (never loop `hc wait` in one shell command):",
-    "   ```sh",
-    "   hc wait --children all",
+    "   Use `--children any` to react as each worker finishes. If `hc wait` returns `reason: \"timeout\"` while children are still `working`, inspect progress with `hc read --lines 80 <name>` and call `hc wait` again.",
+    "5. **Follow-up & Draft Recovery (`hc send --json`)**:",
+    "   ```powershell",
+    '   hc send --json <name> "Read and apply the 2 follow-up fixes in <spec-path>, run tests, and summarize."',
     "   ```",
-    "   Use `hc wait --children any` if you want to react as each worker finishes.",
-    "3. **Inspect or follow up**:",
-    "   ```sh",
-    "   hc read --lines 80 fix-auth",
-    "   hc send fix-auth \"Please also add a regression test for expired tokens.\"",
-    "   ```",
-    "4. **Clean up once accepted**:",
-    "   ```sh",
-    "   hc kill fix-auth && hc rm fix-auth",
-    "   ```",
+    "   - Check the JSON response: if `\"started\": false` (a TUI folded the paste as an unsubmitted draft), press Enter once with `hc keys <name> enter` and re-check `hc read --lines 30 <name>`. If still stuck, clean up (`hc kill <name>; hc rm <name>`) and spawn a fresh worker pointing to the spec file.",
+    "6. **Modern Shell Standard (PowerShell 7 `pwsh` / Herdr `hc`, No PowerShell 5.1)**:",
+    windows
+      ? "   - On Windows, prefer **PowerShell 7 (`pwsh`)** or Herdr `hc` terminals (Herdr's default shell is `pwsh` 7); do NOT invoke legacy `powershell.exe` (5.1). Use `$env:HC_TERMINAL_ID` and clean up with `hc kill <name>; hc rm <name>` (works in `pwsh` 7 and every PowerShell host)."
+      : "   - Unix/macOS: `hc kill <name> && hc rm <name>`. On Windows hosts, prefer PowerShell 7 (`pwsh`) or Herdr `hc` terminals (never legacy `powershell.exe` 5.1) with `$env:HC_TERMINAL_ID` and `hc kill <name>; hc rm <name>`.",
     "",
-    "## Rules",
-    "- Never run one-shot print modes (`-p`); `hc` templates launch interactive CLIs so users can peek, split, and steer them.",
-    "- If a child reports `blocked`, inspect via `hc read <name>` and notify the user rather than forcing `--force` through permission prompts.",
+    "## General Rules",
+    "- Never run one-shot print modes (`-p`); always keep sub-agent CLIs interactive so users can peek, split, and steer them.",
+    "- If a child reports `blocked`, inspect via `hc read --lines 80 <name>` and notify the user rather than blindly forcing `--force` through permission dialogs.",
     "",
   ].join("\n");
 }
@@ -299,7 +349,7 @@ async function writeExternalFiles(fileSpecs, { on = null } = {}) {
         }
       }
     }
-    const r = await exec("powershell", ["-NoProfile", "-Command", scriptLines.join("; ")], { timeout: 10000 });
+    const r = await execPwsh(["-NoProfile", "-Command", scriptLines.join("; ")], { timeout: 10000 });
     if (r.code !== 0) {
       throw new Error(r.stderr || r.stdout || `exit ${r.code}`);
     }
@@ -373,8 +423,22 @@ export async function syncHcTemplates({ roles = null, installedAgents = null, on
   return { ok: true, roles: r, execCmd, explorerEnabled: Boolean(explorerMd), templates };
 }
 
-export async function syncCliCollabSkills({ on = null } = {}) {
-  const skillMd = buildHerdrCollabSkillMd();
+export async function syncCliCollabSkills({ roles = null, installedAgents = null, on = null } = {}) {
+  let installed = Array.isArray(installedAgents) ? installedAgents.filter((a) => a.installed !== false) : [];
+  if (!installed.length) {
+    try {
+      installed = (await knownAgents({ on })).filter((a) => a.installed);
+    } catch {}
+  }
+  const r = roles ?? getCollabRoles(installed);
+  const execAg = findInstalledAgent(installed, r.executor) ?? installed[0] ?? { key: r.executor || "codex", run: null };
+  const explAg = r.explorer ? findInstalledAgent(installed, r.explorer) : null;
+
+  const skillMd = buildHerdrCollabSkillMd({
+    executorAgent: execAg,
+    explorerAgent: explAg,
+    windows: !on && isWindows(),
+  });
   await writeExternalFiles(
     [
       {
@@ -408,7 +472,7 @@ export async function checkCliCollabSkills({ on = null } = {}) {
       "@{ claude = $c; agents = $a } | ConvertTo-Json -Compress",
     ].join(" ");
     try {
-      const r = await exec("powershell", ["-NoProfile", "-Command", cmd], { timeout: 4000 });
+      const r = await execPwsh(["-NoProfile", "-Command", cmd], { timeout: 4000 });
       if (r.code === 0 && r.stdout.trim()) return JSON.parse(r.stdout.trim());
     } catch {}
     return { claude: false, agents: false };
@@ -430,18 +494,48 @@ export async function checkCliCollabSkills({ on = null } = {}) {
   return { claude: false, agents: false };
 }
 
-export function buildPlannerBootstrapTask({ userTask = "", executorName = "Executor", explorerName = null, folder = "" } = {}) {
+export function buildPlannerBootstrapTask({
+  userTask = "",
+  executorAgent = null,
+  explorerAgent = null,
+  executorName = "Executor",
+  explorerName = null,
+  folder = "",
+  machine = null,
+} = {}) {
+  const win = !machine && isWindows();
+  const termVar = win ? "$env:HC_TERMINAL_ID" : "$HC_TERMINAL_ID";
+  const cleanupCmd = win ? "hc kill <name>; hc rm <name>" : "hc kill <name> && hc rm <name>";
   const cwdHint = folder ? ` --cwd "${folder.replace(/"/g, '\\"')}"` : "";
+  const execLaunch = buildDirectRoleLaunchHint(
+    executorAgent ?? { key: executorName, run: null },
+    "executor",
+    { cwdHint, windows: win },
+  );
+  const explLaunch = explorerName
+    ? buildDirectRoleLaunchHint(explorerAgent ?? { key: explorerName, run: null }, "explorer", {
+        cwdHint,
+        windows: win,
+      })
+    : null;
+
   const lines = [
     "[Herdr Multi-CLI Planner Mode]",
-    `You are acting as the **Planner** in Herdr terminal $HC_TERMINAL_ID.`,
-    `- Executor template: \`executor\` (CLI: ${executorName}) — delegates scoped implementation, fixes, and test runs.`,
-    ...(explorerName
-      ? [`- Explorer template: \`explorer\` (CLI: ${explorerName}, read-only) — delegates read-only code inspection.`]
+    `You are acting as the **Planner** in Herdr terminal ${termVar}.`,
+    `- Executor CLI: ${executorName} (implementation, fixes, and verification).`,
+    ...(explorerName ? [`- Explorer CLI: ${explorerName} (read-only codebase inspection).`] : []),
+    "- Spawn background workers:",
+    `  \`${execLaunch}\``,
+    ...(explLaunch ? [`  (Explorer: \`${explLaunch}\`)`] : []),
+    "- Reliability rules:",
+    "  1. Keep every `hc run` task and `hc send` message **short & single-line (< 350 chars, zero newlines)**. For detailed/multi-file specs, write a scratch markdown file first and pass a 1-line pointer (`\"Read and execute <spec-path>. Stay strictly within the listed files, run <verify-cmd>, do not spawn sub-agents, and output a concise summary.\"`).",
+    "  2. Do NOT tell sandboxed workers (e.g. Codex) to run `hc send` on completion — they cannot access `hc` outside the sandbox and will stall on an approval dialog. Just let them output a concise final summary and end their turn; `hc wait --children all --timeout 300` wakes automatically when a worker reaches `done`/`blocked`/`error`.",
+    "  3. Inspect results with `hc read --lines 80 <name>`. For follow-ups use `hc send --json <name> \"<short 1-line msg>\"`: if `started` is `false` (composer draft), submit with `hc keys <name> enter` or respawn cleanly. Clean up accepted workers with `" + cleanupCmd + "`.",
+    ...(win
+      ? [
+          "  4. Shell standard on Windows: use PowerShell 7 (`pwsh`) or Herdr `hc` terminals (never invoke legacy `powershell.exe` 5.1); remind sub-agents to use `pwsh` / Herdr tools rather than Windows PowerShell 5.1.",
+        ]
       : []),
-    "- Delegate via background hc terminals:",
-    `  \`hc run --bg --name <short-slug>${cwdHint} executor "<scoped task>. Do not spawn sub-agents. Report back with hc send $HC_TERMINAL_ID when done or stuck."\``,
-    "- Wait without polling/sleeping: `hc wait --children all` (or `any`), inspect with `hc read --lines 80 <name>`, steer with `hc send <name> \"...\"`, and clean up accepted workers with `hc kill <name> && hc rm <name>`.",
   ];
   const cleanTask = String(userTask ?? "").trim();
   if (cleanTask) {
@@ -487,6 +581,9 @@ export async function launchPlannerTab({
 
   try {
     await syncHcTemplates({ roles, installedAgents: installed, on: targetMachine });
+    if (!targetMachine && shared(COLLAB_SKILL_SYNCED_KEY)) {
+      await syncCliCollabSkills({ roles, installedAgents: installed, on: null }).catch(() => {});
+    }
   } catch (e) {
     notify({
       title: tr("同步 hc 协作模板失败", "Failed to sync hc templates"),
@@ -498,9 +595,12 @@ export async function launchPlannerTab({
 
   const task = buildPlannerBootstrapTask({
     userTask,
+    executorAgent: execAg,
+    explorerAgent: explAg,
     executorName: execAg?.name || roles.executor,
     explorerName: explAg ? explAg.name || roles.explorer : null,
     folder: targetFolder,
+    machine: targetMachine,
   });
   const { argv } = buildInteractiveLaunch(plannerAg, { role: "planner", task });
 
@@ -523,6 +623,39 @@ export function sanitizeHcName(raw, prefix = "exec") {
   const suffix = Math.random().toString(36).slice(2, 6);
   const base = clean || `${prefix}-${suffix}`;
   return /^[a-z0-9]/.test(base) ? base.slice(0, 32) : `${prefix}-${base}`.slice(0, 32);
+}
+
+async function writeTempSpecFile(workerName, content, { on = null } = {}) {
+  const b64 = utf8ToBase64(content);
+  if (!on && isWindows()) {
+    const safeName = `${workerName}-${Date.now()}.md`.replace(/[^A-Za-z0-9._-]/g, "-");
+    const cmd = [
+      "$ErrorActionPreference = 'Stop'",
+      "$dir = Join-Path ([System.IO.Path]::GetTempPath()) 'herdr-plus-tasks'",
+      "New-Item -ItemType Directory -Force -Path $dir | Out-Null",
+      `$p = Join-Path $dir '${safeName}'`,
+      `$utf8 = [System.Text.UTF8Encoding]::new($false)`,
+      `[System.IO.File]::WriteAllText($p, [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}')), $utf8)`,
+      "Write-Output $p",
+    ].join("; ");
+    const r = await execPwsh(["-NoProfile", "-Command", cmd], { timeout: 8000 });
+    if (r.code === 0 && r.stdout.trim()) return r.stdout.trim();
+    return null;
+  }
+  const safeName = `${workerName}-${Date.now()}.md`.replace(/[^A-Za-z0-9._-]/g, "-");
+  const sh = `set -e; d="\${TMPDIR:-/tmp}/herdr-plus-tasks"; mkdir -p "$d"; p="$d/${safeName}"; printf '%s' '${b64}' | base64 -d > "$p"; printf '%s' "$p"`;
+  const r = await exec("sh", ["-c", sh], { on, timeout: 8000 });
+  if (r.code === 0 && r.stdout.trim()) return r.stdout.trim();
+  return null;
+}
+
+function parseHcError(r) {
+  let msg = r.stderr || r.stdout || `exit ${r.code}`;
+  try {
+    const errObj = JSON.parse(r.stderr || r.stdout);
+    msg = errObj?.error?.message || msg;
+  } catch {}
+  return msg;
 }
 
 export async function spawnSubagentWorker({
@@ -551,32 +684,92 @@ export async function spawnSubagentWorker({
     return { ok: false, error: tr("浏览者角色当前未启用，请先在角色条中为其选择 CLI", "Explorer role is currently disabled. Select a CLI for it first.") };
   }
 
-  await syncHcTemplates({ roles, installedAgents: installed, on: machine });
+  const workerKey = role === "explorer" ? roles.explorer : roles.executor;
+  const workerAg = findInstalledAgent(installed, workerKey) ?? installed[0] ?? { key: workerKey || "codex", run: null };
+
+  // Keep hc templates synced for Unix/macOS & `hc templates` visibility
+  try {
+    await syncHcTemplates({ roles, installedAgents: installed, on: machine });
+  } catch {}
 
   const workerName = sanitizeHcName(name, role === "explorer" ? "expl" : "exec");
-  const finalTask = parent
-    ? `${cleanTask}\n\nReport concise results back with: hc send ${parent} "<summary>" when done or stuck.`
-    : cleanTask;
+  const win = !machine && isWindows();
+  const shellHint = win ? " Use PowerShell 7 (pwsh) or Herdr terminals, never legacy powershell.exe 5.1." : "";
+  const roleGuard =
+    role === "explorer"
+      ? `Read-only exploration: do not edit files or spawn sub-agents.${shellHint} Output concise findings with file paths and line numbers, then end your turn.`
+      : `Stay within scope, do not spawn sub-agents, verify your changes.${shellHint} Output a concise final summary before ending your turn.`;
 
-  const args = ["run", "--bg", "--json", "--name", workerName];
-  if (folder) args.push("--cwd", folder);
-  if (machine) args.push("--on", machine);
-  if (parent) args.push("--parent", parent);
-  else args.push("--no-parent");
-  args.push(role, finalTask);
+  let launchTask = "";
+  const isLongOrMultiline = cleanTask.length > 360 || /[\r\n]/.test(cleanTask);
+  if (isLongOrMultiline) {
+    const specPath = await writeTempSpecFile(workerName, `# Task (${role})\n\n${cleanTask}\n`, { on: machine }).catch(() => null);
+    if (specPath) {
+      launchTask = `Read and execute the task spec in ${specPath}. ${roleGuard}`;
+    } else {
+      const flat = cleanTask.replace(/\r?\n+/g, " ").replace(/\s+/g, " ").trim();
+      launchTask = `${flat} ${roleGuard}`;
+    }
+  } else {
+    launchTask = `${cleanTask} ${roleGuard}`;
+  }
 
-  const r = await hc(args);
+  const baseArgs = ["run", "--bg", "--json", "--name", workerName, "--label", `role=${role}`];
+  if (folder) baseArgs.push("--cwd", folder);
+  if (machine) baseArgs.push("--on", machine);
+  if (parent) baseArgs.push("--parent", parent);
+  else baseArgs.push("--no-parent");
+
+  const runDirect = async () => {
+    const { argv } = buildInteractiveLaunch(workerAg, { role, task: launchTask, singleLine: true });
+    return hc([...baseArgs, "--", ...argv]);
+  };
+
+  let r;
+  if (win) {
+    // On Windows, herdr-core v0.1.x template runner invokes `sh -c` which fails when sh is not on daemon PATH.
+    // Direct `-- <cli-argv>` uses native Windows CreateProcess/PATHEXT resolution and preserves agent status tracking.
+    r = await runDirect();
+  } else {
+    r = await hc([...baseArgs, role, launchTask]);
+    if (r.code !== 0 && /cannot start "sh"/i.test(`${r.stderr || ""} ${r.stdout || ""}`)) {
+      r = await runDirect();
+    }
+  }
+
   if (r.code !== 0) {
-    let msg = r.stderr || r.stdout || `exit ${r.code}`;
-    try {
-      const errObj = JSON.parse(r.stderr || r.stdout);
-      msg = errObj?.error?.message || msg;
-    } catch {}
-    return { ok: false, error: msg };
+    return { ok: false, error: parseHcError(r) };
   }
   let parsed = null;
   try {
     parsed = JSON.parse(r.stdout);
   } catch {}
   return { ok: true, name: workerName, terminal: parsed?.terminal ?? parsed ?? null };
+}
+
+export async function sendMessageToTerminal(target, rawText) {
+  const clean = String(rawText ?? "")
+    .replace(/\r?\n+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!target || !clean) return { ok: false, error: "empty" };
+
+  const r = await hc(["send", "--json", target, clean]);
+  if (r.code !== 0) {
+    return { ok: false, error: parseHcError(r) };
+  }
+  let parsed = null;
+  try {
+    parsed = JSON.parse(r.stdout);
+  } catch {}
+
+  if (parsed && parsed.started === false) {
+    // TUI composers (e.g. Codex bracketed paste folding) occasionally leave the pasted text as an unsubmitted draft.
+    // Nudge once with Enter so the turn starts cleanly.
+    try {
+      await hc(["keys", target, "enter"]);
+      return { ok: true, started: false, recovered: true, status: parsed.status ?? null };
+    } catch {}
+  }
+  return { ok: true, started: parsed?.started ?? true, recovered: false, status: parsed?.status ?? null };
 }

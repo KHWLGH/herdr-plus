@@ -23,6 +23,7 @@ import {
 import {
   dockSubagentsToSidebar,
   effectiveSpaceFolder,
+  openSubagentPeek,
   openSubagentsTab,
   shortPath,
   withAlpha,
@@ -33,6 +34,7 @@ import {
   findInstalledAgent,
   getCollabRoles,
   launchPlannerTab,
+  sendMessageToTerminal,
   setCollabRoles,
   spawnSubagentWorker,
   syncCliCollabSkills,
@@ -57,8 +59,9 @@ function cliIcon(program, size, color) {
 }
 
 function inferRole(t) {
-  if (t.template === "executor") return { key: "executor", zh: "执行者", en: "Executor" };
-  if (t.template === "explorer") return { key: "explorer", zh: "浏览者", en: "Explorer" };
+  const roleLabel = String(t.labels?.role || "").toLowerCase();
+  if (t.template === "executor" || roleLabel === "executor") return { key: "executor", zh: "执行者", en: "Executor" };
+  if (t.template === "explorer" || roleLabel === "explorer") return { key: "explorer", zh: "浏览者", en: "Explorer" };
   if (t.parent) return { key: "sub", zh: "子智能体", en: "Sub-agent" };
   if (t.hasChildren || String(t.name || "").startsWith("规划") || String(t.name || "").startsWith("Planner")) {
     return { key: "planner", zh: "规划者", en: "Planner" };
@@ -255,6 +258,7 @@ export default class PlusSubagents extends View {
         address: t.address,
         name: t.name || t.template || a?.tab_name || t.program?.name || t.address,
         template: t.template ?? null,
+        labels: t.labels ?? {},
         parent: t.parent ?? null,
         state: t.state ?? "live",
         status: a?.status ?? t.status ?? null,
@@ -264,7 +268,14 @@ export default class PlusSubagents extends View {
         hasPane: Boolean(p),
         spaceId: sp?.id ?? a?.space ?? null,
         spaceName: sp?.name ?? a?.space_name ?? "",
-        isAgent: Boolean(a || t.program?.agent || t.template === "executor" || t.template === "explorer"),
+        isAgent: Boolean(
+          a ||
+            t.program?.agent ||
+            t.template === "executor" ||
+            t.template === "explorer" ||
+            t.labels?.role === "executor" ||
+            t.labels?.role === "explorer",
+        ),
       });
     }
 
@@ -273,12 +284,18 @@ export default class PlusSubagents extends View {
         const addr = r.address || r.id;
         if (!addr || map.has(addr)) continue;
         if (r.state !== "finished") continue;
-        const isCollab = Boolean(r.parent) || r.template === "executor" || r.template === "explorer";
+        const isCollab =
+          Boolean(r.parent) ||
+          r.template === "executor" ||
+          r.template === "explorer" ||
+          r.labels?.role === "executor" ||
+          r.labels?.role === "explorer";
         if (!isCollab) continue;
         map.set(addr, {
           address: addr,
           name: r.name || r.template || addr,
           template: r.template ?? null,
+          labels: r.labels ?? {},
           parent: r.parent ?? null,
           state: "finished",
           status: r.status ?? null,
@@ -491,16 +508,22 @@ export default class PlusSubagents extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const r = await hc(["send", target, text]);
-        if (r.code !== 0) {
+        const res = await sendMessageToTerminal(target, text);
+        if (!res.ok) {
           notify({
             title: tr("发送指令失败", "Send failed"),
-            body: stripAnsi(r.stderr || r.stdout || `exit ${r.code}`),
+            body: stripAnsi(res.error || "failed"),
             level: "warning",
           });
         } else {
           this.sendInput.set_value("");
-          notify({ title: tr(`已发送至 ${target}`, `Sent to ${target}`), level: "success", timeout: 1500 });
+          notify({
+            title: res.recovered
+              ? tr(`已发送并触发回车 (${target})`, `Sent & submitted (${target})`)
+              : tr(`已发送至 ${target}`, `Sent to ${target}`),
+            level: "success",
+            timeout: 1500,
+          });
           cx.timer.after(500, (cx) => this.refreshScreen(target, cx));
         }
       } finally {
@@ -516,7 +539,7 @@ export default class PlusSubagents extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        await syncCliCollabSkills();
+        await syncCliCollabSkills({ installedAgents: this.installedAgents });
         await syncHcTemplates({ installedAgents: this.installedAgents });
         this.skillsState = await checkCliCollabSkills();
         notify({
@@ -1194,7 +1217,7 @@ export default class PlusSubagents extends View {
                 el.child(
                   actBtn("sa-act-peek", "eye", tr("透视", "Peek"), () => {
                     if (this.isOverlay) this.close();
-                    run("terminal.peek", { terminal: node.address });
+                    openSubagentPeek(node.address);
                   }),
                 ),
               )
