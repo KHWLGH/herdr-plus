@@ -79,18 +79,14 @@ export default class PlusEmpty extends View {
     this.launchKey = shared("plus.defaultSpaceAgent") ?? "terminal";
     this.agents = (shared(KNOWN_CACHE_KEY)?.[where] ?? []).filter((a) => a.installed);
     this.loadedMachine = null;
-    this.loadingAgents = this.agents.length === 0;
     this.recentSessions = [];
     this.sessionsLoadedKey = "";
-    this.pickingRole = null; // "planner" | "executor" | "explorer" | null
+    this.pickingRole = null;
     this.launching = false;
     this.inputFocused = false;
 
     this.taskInput = InputState.new({
-      placeholder: tr(
-        "输入首条任务指令（可选），按 Enter 直接启动…",
-        "Initial task prompt (optional), press Enter to launch…",
-      ),
+      placeholder: tr("输入首条任务指令（可选），回车启动…", "Optional initial prompt, press Enter to launch…"),
     });
     this.taskInput.on("focus", (_e, cx) => {
       this.inputFocused = true;
@@ -105,10 +101,7 @@ export default class PlusEmpty extends View {
     });
 
     this.handle = cx.focus_handle();
-    if (checking()) {
-      this.loadingAgents = false;
-      return;
-    }
+    if (checking()) return;
 
     this.ensureAgentsLoaded(machine, cx);
     const space = this.resolveSpace();
@@ -143,18 +136,13 @@ export default class PlusEmpty extends View {
     const key = machine ?? "";
     if (this.loadedMachine === key && this.agents.length > 0) return;
     this.loadedMachine = key;
-    this.loadingAgents = true;
     cx.spawn(async (cx) => {
       try {
         const list = await knownAgents({ on: machine });
         setShared(KNOWN_CACHE_KEY, { ...(shared(KNOWN_CACHE_KEY) ?? {}), [key]: list });
         this.agents = list.filter((a) => a.installed);
-      } catch {
-        // keep cached list
-      } finally {
-        this.loadingAgents = false;
-        cx.notify();
-      }
+      } catch {}
+      cx.notify();
     });
   }
 
@@ -274,117 +262,105 @@ export default class PlusEmpty extends View {
     run("layout.show", { id: "panel" });
   }
 
-  renderRoleSelector(t, roles) {
-    const roleChip = (role, labelText, selectedKey, allowOff = false) => {
+  renderCollabFooter(t, roles) {
+    const roleBtn = (role, label, selectedKey, allowOff = false) => {
       const ag = selectedKey ? findInstalledAgent(this.agents, selectedKey) : null;
       const open = this.pickingRole === role;
-      const display = ag ? ag.name : allowOff && !selectedKey ? tr("关闭", "Off") : selectedKey || "—";
+      const name = ag ? ag.name : allowOff && !selectedKey ? tr("关闭", "Off") : selectedKey || "—";
       return h_flex()
         .id(`pe-role-${role}`)
-        .h(30)
-        .px(10)
-        .gap(6)
+        .h(25)
+        .px(7)
+        .gap(5)
+        .flex_none()
         .items_center()
-        .rounded(7)
-        .border_1()
-        .border_color(open ? t.accent : t.border)
-        .bg(open ? withAlpha(t.accent, "1f") : t.raised)
+        .rounded(6)
+        .bg(open ? t.selected : "#00000000")
         .cursor_pointer()
         .hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => {
           this.pickingRole = open ? null : role;
           cx.notify();
         })
-        .child(div().text_size(11).text_color(t.dim).child(labelText))
-        .when(Boolean(ag), (el) => el.child(cliIcon(ag, 13, t.foreground)))
+        .child(div().text_size(11).text_color(t.dim).whitespace_nowrap().child(label))
+        .when(Boolean(ag), (el) => el.child(cliIcon(ag, 12, t.foreground)))
         .child(
           div()
-            .text_size(12)
+            .text_size(11.8)
             .font_medium()
+            .whitespace_nowrap()
             .text_color(ag ? t.foreground : t.dim)
-            .child(display),
+            .child(name),
         )
-        .child(svg(I(open ? "chevron-down" : "chevron-right")).size(11).text_color(t.dim));
+        .child(svg(I(open ? "chevron-down" : "chevron-right")).size(10).flex_none().text_color(t.dim));
     };
 
-    const pickerList = this.pickingRole
-      ? h_flex()
-          .gap(6)
-          .flex_wrap()
-          .p(8)
-          .rounded(8)
-          .border_1()
-          .border_color(withAlpha(t.accent, "44"))
-          .bg(t.surface)
-          .when(this.pickingRole === "explorer", (el) => {
-            const isOff = !roles.explorer;
-            return el.child(
-              h_flex()
-                .id("pe-pick-off")
-                .h(26)
-                .px(9)
-                .gap(5)
-                .items_center()
-                .rounded(6)
-                .border_1()
-                .border_color(isOff ? t.accent : t.border)
-                .bg(isOff ? withAlpha(t.accent, "22") : t.raised)
-                .text_size(11.5)
-                .text_color(isOff ? t.foreground : t.muted)
-                .cursor_pointer()
-                .hover((s) => s.bg(t.hover))
-                .on_click((_e, cx) => this.pickRoleCli("explorer", null, cx))
-                .child(tr("关闭（不启用浏览者）", "Off (Disable Explorer)")),
-            );
-          })
-          .children(
-            this.agents.map((a) => {
-              const cur = roles[this.pickingRole];
-              const active = cur && findInstalledAgent([a], cur);
-              return h_flex()
-                .id(`pe-pick-${this.pickingRole}-${a.key}`)
-                .h(26)
-                .px(9)
-                .gap(5)
-                .items_center()
-                .rounded(6)
-                .border_1()
-                .border_color(active ? t.accent : t.border)
-                .bg(active ? withAlpha(t.accent, "22") : t.raised)
-                .text_size(11.5)
-                .text_color(active ? t.foreground : t.muted)
-                .cursor_pointer()
-                .hover((s) => s.bg(t.hover))
-                .on_click((_e, cx) => this.pickRoleCli(this.pickingRole, a.key, cx))
-                .child(cliIcon(a, 12.5, active ? t.accent : t.muted))
-                .child(a.name);
-            }),
-          )
-      : null;
-
     return v_flex()
-      .gap(8)
+      .w_full()
+      .min_w(0)
+      .gap(6)
       .child(
         h_flex()
-          .gap(8)
+          .w_full()
+          .min_w(0)
+          .gap(4)
           .flex_wrap()
           .items_center()
-          .child(roleChip("planner", tr("规划者", "Planner"), roles.planner, false))
-          .child(div().text_size(12).text_color(t.dim).child("→"))
-          .child(roleChip("executor", tr("执行者", "Executor"), roles.executor, false))
-          .child(roleChip("explorer", tr("浏览者(可选)", "Explorer (Opt)"), roles.explorer, true)),
+          .child(roleBtn("planner", tr("规划", "Plan"), roles.planner, false))
+          .child(div().text_size(11).text_color(t.dim).child("→"))
+          .child(roleBtn("executor", tr("执行", "Exec"), roles.executor, false))
+          .child(div().mx(2).h(12).w(1).bg(t.border))
+          .child(roleBtn("explorer", tr("浏览", "Expl"), roles.explorer, true)),
       )
-      .when(Boolean(pickerList), (el) => el.child(pickerList))
-      .child(
-        div()
-          .text_size(11.5)
-          .text_color(t.dim)
-          .child(
-            tr(
-              "按 CLI 角色绑定（不写死模型），启动规划者时自动同步 hc 执行者模板并注入调度指令。",
-              "CLI-bound roles (no hardcoded models). Launching Planner syncs hc templates automatically.",
+      .when(Boolean(this.pickingRole), (box) =>
+        box.child(
+          h_flex()
+            .w_full()
+            .gap(5)
+            .flex_wrap()
+            .pt(4)
+            .border_t(1)
+            .border_color(t.border)
+            .when(this.pickingRole === "explorer", (el) => {
+              const isOff = !roles.explorer;
+              return el.child(
+                h_flex()
+                  .id("pe-pick-off")
+                  .h(24)
+                  .px(8)
+                  .items_center()
+                  .rounded(5)
+                  .bg(isOff ? t.selected : "#00000000")
+                  .text_size(11.5)
+                  .text_color(isOff ? t.foreground : t.muted)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .on_click((_e, cx) => this.pickRoleCli("explorer", null, cx))
+                  .child(tr("关闭浏览者", "Disable Explorer")),
+              );
+            })
+            .children(
+              this.agents.map((a) => {
+                const cur = roles[this.pickingRole];
+                const active = Boolean(cur && findInstalledAgent([a], cur));
+                return h_flex()
+                  .id(`pe-pick-${this.pickingRole}-${a.key}`)
+                  .h(24)
+                  .px(8)
+                  .gap(5)
+                  .items_center()
+                  .rounded(5)
+                  .bg(active ? t.selected : "#00000000")
+                  .text_size(11.5)
+                  .text_color(active ? t.foreground : t.muted)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .on_click((_e, cx) => this.pickRoleCli(this.pickingRole, a.key, cx))
+                  .child(cliIcon(a, 12, active ? t.accent : t.muted))
+                  .child(div().whitespace_nowrap().child(a.name));
+              }),
             ),
-          ),
+        ),
       );
   }
 
@@ -404,40 +380,39 @@ export default class PlusEmpty extends View {
     ];
     const selectedSingleAgent =
       this.launchKey !== "terminal" ? findInstalledAgent(this.agents, this.launchKey) : null;
+    const showInput = this.mode === "collab" || Boolean(selectedSingleAgent);
 
-    const quickCard = (id, iconName, titleText, subText, onClick) =>
+    const ghostAction = (id, iconName, labelText, onClick, { danger = false } = {}) =>
       h_flex()
         .id(id)
-        .flex_1()
-        .min_w(130)
-        .p(10)
-        .gap(9)
+        .h(28)
+        .px(9)
+        .gap(6)
+        .flex_none()
         .items_center()
-        .rounded(9)
-        .border_1()
-        .border_color(t.border)
-        .bg(t.surface)
+        .rounded(7)
+        .text_size(12)
+        .text_color(t.muted)
         .cursor_pointer()
-        .hover((s) => s.bg(t.hover).border_color(t.input))
+        .hover((s) => s.bg(danger ? withAlpha(t.ansi1, "16") : t.hover).text_color(danger ? t.ansi1 : t.foreground))
         .on_click(onClick)
-        .child(
-          h_flex()
-            .size(28)
-            .flex_none()
-            .rounded(7)
-            .bg(t.raised)
-            .items_center()
-            .justify_center()
-            .child(svg(I(iconName)).size(14).text_color(t.accent)),
-        )
-        .child(
-          v_flex()
-            .flex_1()
-            .min_w(0)
-            .gap(1)
-            .child(div().text_size(12.5).font_medium().truncate().text_color(t.foreground).child(titleText))
-            .child(div().text_size(11).truncate().text_color(t.dim).child(subText)),
-        );
+        .child(svg(I(iconName)).size(13).flex_none())
+        .child(div().whitespace_nowrap().child(labelText));
+
+    const segItem = (id, active, labelText, onClick) =>
+      div()
+        .id(id)
+        .px(10)
+        .py(3)
+        .rounded(6)
+        .text_size(12)
+        .font_medium()
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .when(active, (el) => el.bg(t.popover).text_color(t.foreground).border_1().border_color(t.border))
+        .when(!active, (el) => el.text_color(t.muted).hover((s) => s.text_color(t.foreground)))
+        .on_click(onClick)
+        .child(labelText);
 
     return v_flex()
       .id("plus-empty-root")
@@ -459,429 +434,379 @@ export default class PlusEmpty extends View {
           }
         }
       })
-      // Top Workspace Header Strip
-      .child(
-        h_flex()
-          .flex_none()
-          .px(20)
-          .py(12)
-          .gap(10)
-          .items_center()
-          .border_b(1)
-          .border_color(t.border)
-          .bg(t.surface)
-          .child(
-            h_flex()
-              .size(28)
-              .flex_none()
-              .rounded(7)
-              .bg(fill)
-              .items_center()
-              .justify_center()
-              .text_size(13)
-              .font_bold()
-              .text_color("#ffffff")
-              .child(spaceAvatar(space?.name || "W")),
-          )
-          .child(
-            v_flex()
-              .flex_1()
-              .min_w(0)
-              .gap(2)
-              .child(
-                h_flex()
-                  .gap(8)
-                  .items_center()
-                  .child(
-                    div()
-                      .id("pe-rename-space")
-                      .text_size(15)
-                      .font_semibold()
-                      .truncate()
-                      .cursor_pointer()
-                      .tooltip(tr("点击重命名工作区", "Click to rename workspace"))
-                      .hover((s) => s.text_color(t.accent))
-                      .on_click(() => space && run("space.rename", { id: space.id }))
-                      .child(space?.name || tr("工作区", "Workspace")),
-                  )
-                  .when(Boolean(machine), (el) =>
-                    el.child(
-                      h_flex()
-                        .px(6)
-                        .h(18)
-                        .gap(4)
-                        .items_center()
-                        .rounded(5)
-                        .bg(t.raised)
-                        .text_size(10.5)
-                        .text_color(t.muted)
-                        .child(svg(I("server")).size(10.5))
-                        .child(machine),
-                    ),
-                  )
-                  .when(Boolean(space?.branch), (el) =>
-                    el.child(
-                      h_flex()
-                        .px(6)
-                        .h(18)
-                        .gap(4)
-                        .items_center()
-                        .rounded(5)
-                        .bg(withAlpha(t.accent, "1c"))
-                        .text_size(10.5)
-                        .text_color(t.accent)
-                        .child(svg(I("git-branch")).size(10.5))
-                        .child(space.branch),
-                    ),
-                  ),
-              )
-              .child(
-                h_flex()
-                  .gap(8)
-                  .items_center()
-                  .child(
-                    div()
-                      .id("pe-folder-path")
-                      .text_size(11.5)
-                      .text_color(t.dim)
-                      .truncate()
-                      .cursor_pointer()
-                      .tooltip(folder || tr("未绑定目录", "No folder bound"))
-                      .hover((s) => s.text_color(t.foreground))
-                      .on_click(() => {
-                        if (folder && !machine) openInExplorer(folder, null);
-                      })
-                      .child(folder ? shortPath(folder) : tr("未绑定目录", "No folder bound")),
-                  )
-                  .when(Boolean(space) && !machine, (el) =>
-                    el.child(
-                      div()
-                        .id("pe-rebind-folder")
-                        .px(5)
-                        .py(1)
-                        .rounded(4)
-                        .text_size(10.5)
-                        .text_color(t.muted)
-                        .bg(t.raised)
-                        .cursor_pointer()
-                        .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                        .on_click(() =>
-                          openOverlay({
-                            mod: "plus-space-new",
-                            kind: "dialog",
-                            width: 620,
-                            height: 520,
-                            props: { mode: "rebind", spaceId: space.id },
-                          }),
-                        )
-                        .child(tr("更改目录", "Change")),
-                    ),
-                  ),
-              ),
-          )
-          .child(
-            h_flex()
-              .id("pe-close-workspace")
-              .h(30)
-              .px(11)
-              .gap(6)
-              .flex_none()
-              .items_center()
-              .rounded(7)
-              .border_1()
-              .border_color(withAlpha(t.ansi1, "55"))
-              .bg(withAlpha(t.ansi1, "14"))
-              .text_size(12)
-              .font_medium()
-              .text_color(t.ansi1)
-              .cursor_pointer()
-              .tooltip(tr("关闭并移除当前工作区", "Close and remove this workspace"))
-              .hover((s) => s.bg(withAlpha(t.ansi1, "28")))
-              .on_click(() => space && closeWorkspaceExplicitly(space.id))
-              .child(svg(I("x")).size(12.5))
-              .child(tr("关闭工作区", "Close Workspace")),
-          ),
-      )
-      // Main Scrollable Centered Body
       .child(
         v_flex()
           .id("pe-scroll-body")
           .flex_1()
+          .w_full()
           .min_h(0)
           .overflow_y_scrollbar()
           .items_center()
-          .px(24)
-          .py(26)
+          .px(28)
+          .py(32)
           .child(
             v_flex()
               .w_full()
-              .max_w(720)
-              .gap(16)
-              // Empty state banner hint
+              .max_w(560)
+              .gap(20)
+              // 1. Quiet Borderless Workspace Identity Header
               .child(
-                v_flex()
-                  .gap(4)
-                  .child(
-                    div()
-                      .text_size(18)
-                      .font_semibold()
-                      .text_color(t.foreground)
-                      .child(tr("工作区已就绪 · 当前无打开的标签页", "Workspace Ready · No Open Tabs")),
-                  )
-                  .child(
-                    div()
-                      .text_size(12.5)
-                      .text_color(t.muted)
-                      .child(
-                        tr(
-                          "关闭全部标签页会保留当前工作区。在此快速启动终端、CLI 智能体或规划者/执行者协同会话。",
-                          "Closing all tabs keeps this workspace alive. Launch a terminal, CLI agent, or Planner → Executor session below.",
-                        ),
-                      ),
-                  ),
-              )
-              // Primary Launch Card
-              .child(
-                v_flex()
-                  .p(16)
-                  .gap(13)
-                  .rounded(12)
-                  .border_1()
-                  .border_color(t.border)
-                  .bg(t.surface)
-                  // Mode switcher
+                h_flex()
+                  .w_full()
+                  .min_w(0)
+                  .gap(12)
+                  .items_center()
                   .child(
                     h_flex()
-                      .gap(6)
+                      .size(34)
+                      .flex_none()
+                      .rounded(9)
+                      .bg(fill)
                       .items_center()
+                      .justify_center()
+                      .text_size(15)
+                      .font_bold()
+                      .text_color("#ffffff")
+                      .child(spaceAvatar(space?.name || "W")),
+                  )
+                  .child(
+                    v_flex()
+                      .flex_1()
+                      .min_w(0)
+                      .gap(2)
                       .child(
                         h_flex()
-                          .id("pe-mode-single")
-                          .h(28)
-                          .px(10)
-                          .gap(6)
+                          .gap(7)
                           .items_center()
-                          .rounded(7)
-                          .border_1()
-                          .border_color(this.mode === "single" ? t.accent : t.border)
-                          .bg(this.mode === "single" ? withAlpha(t.accent, "20") : t.raised)
-                          .text_size(12)
-                          .font_medium()
-                          .text_color(this.mode === "single" ? t.foreground : t.muted)
-                          .cursor_pointer()
-                          .hover((s) => s.bg(t.hover))
-                          .on_click((_e, cx) => {
-                            this.mode = "single";
-                            this.pickingRole = null;
-                            setShared("plus.empty.launchMode", "single");
-                            cx.notify();
-                          })
-                          .child(svg(I("terminal")).size(13))
-                          .child(tr("单 CLI / 终端启动", "Single CLI / Terminal")),
+                          .child(
+                            div()
+                              .id("pe-rename-space")
+                              .text_size(18)
+                              .font_semibold()
+                              .truncate()
+                              .cursor_pointer()
+                              .tooltip(tr("点击重命名工作区", "Click to rename workspace"))
+                              .hover((s) => s.text_color(t.accent))
+                              .on_click(() => space && run("space.rename", { id: space.id }))
+                              .child(space?.name || tr("工作区", "Workspace")),
+                          )
+                          .when(Boolean(machine), (el) =>
+                            el.child(
+                              h_flex()
+                                .px(6)
+                                .h(18)
+                                .gap(4)
+                                .flex_none()
+                                .items_center()
+                                .rounded(5)
+                                .bg(t.raised)
+                                .text_size(10.5)
+                                .text_color(t.muted)
+                                .child(svg(I("server")).size(10.5).flex_none())
+                                .child(machine),
+                            ),
+                          )
+                          .when(Boolean(space?.branch), (el) =>
+                            el.child(
+                              h_flex()
+                                .px(6)
+                                .h(18)
+                                .gap(4)
+                                .flex_none()
+                                .items_center()
+                                .rounded(5)
+                                .bg(t.raised)
+                                .text_size(10.5)
+                                .text_color(t.muted)
+                                .child(svg(I("git-branch")).size(10.5).flex_none())
+                                .child(space.branch),
+                            ),
+                          ),
                       )
                       .child(
                         h_flex()
-                          .id("pe-mode-collab")
-                          .h(28)
-                          .px(10)
-                          .gap(6)
+                          .gap(8)
                           .items_center()
-                          .rounded(7)
+                          .child(
+                            div()
+                              .id("pe-folder-path")
+                              .min_w(0)
+                              .truncate()
+                              .text_size(12)
+                              .text_color(t.dim)
+                              .cursor_pointer()
+                              .tooltip(folder || tr("未绑定目录", "No folder bound"))
+                              .hover((s) => s.text_color(t.foreground))
+                              .on_click(() => {
+                                if (folder && !machine) openInExplorer(folder, null);
+                              })
+                              .child(folder ? shortPath(folder) : tr("未绑定目录", "No folder bound")),
+                          )
+                          .when(Boolean(space) && !machine, (el) =>
+                            el.child(
+                              div()
+                                .id("pe-rebind-folder")
+                                .flex_none()
+                                .text_size(11.5)
+                                .text_color(t.dim)
+                                .cursor_pointer()
+                                .hover((s) => s.text_color(t.foreground))
+                                .on_click(() =>
+                                  openOverlay({
+                                    mod: "plus-space-new",
+                                    kind: "dialog",
+                                    width: 620,
+                                    height: 520,
+                                    props: { mode: "rebind", spaceId: space.id },
+                                  }),
+                                )
+                                .child(tr("更改目录", "Change")),
+                            ),
+                          ),
+                      ),
+                  )
+                  .child(
+                    ghostAction(
+                      "pe-close-workspace",
+                      "x",
+                      tr("关闭工作区", "Close Workspace"),
+                      () => space && closeWorkspaceExplicitly(space.id),
+                      { danger: true },
+                    ),
+                  ),
+              )
+              // 2. Single Clean Native Composer Card (Herdr / Codex style)
+              .child(
+                v_flex()
+                  .w_full()
+                  .min_w(0)
+                  .rounded(12)
+                  .border_1()
+                  .border_color(this.inputFocused ? t.accent : t.border)
+                  .bg(t.surface)
+                  .overflow_hidden()
+                  // Top bar inside card: Native segmented mode switcher
+                  .child(
+                    h_flex()
+                      .w_full()
+                      .min_w(0)
+                      .px(12)
+                      .py(10)
+                      .gap(8)
+                      .items_center()
+                      .justify_between()
+                      .child(
+                        h_flex()
+                          .p(2)
+                          .gap(2)
+                          .flex_none()
+                          .rounded(8)
                           .border_1()
-                          .border_color(this.mode === "collab" ? t.accent : t.border)
-                          .bg(this.mode === "collab" ? withAlpha(t.accent, "20") : t.raised)
-                          .text_size(12)
-                          .font_medium()
-                          .text_color(this.mode === "collab" ? t.foreground : t.muted)
-                          .cursor_pointer()
-                          .hover((s) => s.bg(t.hover))
-                          .on_click((_e, cx) => {
-                            this.mode = "collab";
-                            setShared("plus.empty.launchMode", "collab");
-                            cx.notify();
-                          })
-                          .child(svg(I("layers")).size(13))
-                          .child(tr("规划者 → 执行者协同", "Planner → Executor Collab")),
+                          .border_color(t.border)
+                          .bg(t.chrome)
+                          .child(
+                            segItem("pe-mode-single", this.mode === "single", tr("终端 / CLI", "Terminal / CLI"), (_e, cx) => {
+                              this.mode = "single";
+                              this.pickingRole = null;
+                              setShared("plus.empty.launchMode", "single");
+                              cx.notify();
+                            }),
+                          )
+                          .child(
+                            segItem("pe-mode-collab", this.mode === "collab", tr("规划者协同", "Planner Collab"), (_e, cx) => {
+                              this.mode = "collab";
+                              setShared("plus.empty.launchMode", "collab");
+                              cx.notify();
+                            }),
+                          ),
                       )
-                      .child(div().flex_1())
                       .when(this.mode === "single", (el) =>
                         el.child(
                           div()
                             .text_size(11)
                             .text_color(t.dim)
-                            .child(tr("未聚焦输入框时可按 1-9 秒启 CLI", "Press 1-9 to quick-launch CLI")),
+                            .whitespace_nowrap()
+                            .child(tr("按 1-9 秒启 CLI", "Keys 1-9 to launch")),
                         ),
                       ),
                   )
-                  // Single CLI chooser
-                  .when(this.mode === "single", (card) =>
-                    card.child(
-                      h_flex()
-                        .gap(7)
-                        .flex_wrap()
-                        .children(
-                          singleChoices.map((a, idx) => {
-                            const active = this.launchKey === a.key;
-                            const numHint = a.key !== "terminal" && idx <= 9 ? String(idx) : "";
-                            return h_flex()
-                              .id(`pe-cli-${a.key}`)
-                              .h(32)
-                              .px(10)
-                              .gap(6)
-                              .items_center()
-                              .rounded(8)
-                              .border_1()
-                              .border_color(active ? t.accent : t.border)
-                              .bg(active ? withAlpha(t.accent, "22") : t.raised)
-                              .text_size(12.2)
-                              .text_color(active ? t.foreground : t.muted)
-                              .cursor_pointer()
-                              .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                              .on_click((_e, cx) => {
-                                this.launchKey = a.key;
-                                setShared("plus.defaultSpaceAgent", a.key);
-                                cx.notify();
-                              })
-                              .child(cliIcon(a, 14, active ? t.accent : t.muted))
-                              .child(a.name)
-                              .when(Boolean(numHint), (el) =>
-                                el.child(div().text_size(10).text_color(t.dim).child(numHint)),
-                              );
-                          }),
-                        ),
-                    ),
-                  )
-                  // Collab role selector
-                  .when(this.mode === "collab", (card) => card.child(this.renderRoleSelector(t, roles)))
-                  // Task prompt + Launch button
+                  // Middle: Prompt input + primary launch button
                   .child(
                     h_flex()
+                      .w_full()
+                      .min_w(0)
+                      .px(12)
+                      .pb(12)
                       .gap(8)
                       .items_center()
-                      .when(this.mode === "collab" || Boolean(selectedSingleAgent), (row) =>
+                      .when(showInput, (row) =>
                         row.child(
                           h_flex()
                             .flex_1()
+                            .min_w(0)
                             .h(36)
-                            .px(11)
+                            .px(10)
                             .items_center()
                             .rounded(8)
                             .border_1()
-                            .border_color(this.inputFocused ? t.accent : t.input)
+                            .border_color(t.input)
                             .bg(t.background)
-                            .child(Input.new(this.taskInput).flex_1().h_full().text_size(12.5).text_color(t.foreground)),
+                            .child(Input.new(this.taskInput).flex_1().h_full().text_size(12.8).text_color(t.foreground)),
+                        ),
+                      )
+                      .when(!showInput, (row) =>
+                        row.child(
+                          div()
+                            .flex_1()
+                            .min_w(0)
+                            .text_size(12.5)
+                            .text_color(t.muted)
+                            .child(tr("在当前项目目录打开交互式终端", "Open an interactive shell in this workspace")),
                         ),
                       )
                       .child(
                         h_flex()
                           .id("pe-launch-btn")
                           .h(36)
-                          .px(16)
-                          .gap(7)
+                          .px(14)
+                          .gap(6)
                           .flex_none()
                           .items_center()
                           .rounded(8)
                           .bg(t.solid)
                           .text_color(t.solid_foreground)
-                          .text_size(12.8)
-                          .font_semibold()
+                          .text_size(12.5)
+                          .font_medium()
                           .cursor_pointer()
                           .hover((s) => s.opacity(0.9))
                           .on_click((_e, cx) => this.launchCurrent(cx))
                           .child(
                             this.launching
-                              ? svg(I("spinner")).size(13).spin(900)
-                              : svg(I("play")).size(13),
+                              ? svg(I("spinner")).size(12.5).flex_none().spin(900)
+                              : svg(I(showInput ? "play" : "terminal")).size(12.5).flex_none(),
                           )
                           .child(
-                            this.mode === "collab"
-                              ? this.launching
-                                ? tr("正在启动规划者…", "Launching Planner…")
-                                : tr("启动规划者", "Start Planner")
-                              : selectedSingleAgent
-                                ? tr(`启动 ${selectedSingleAgent.name}`, `Launch ${selectedSingleAgent.name}`)
-                                : tr("新建终端", "New Terminal"),
+                            div()
+                              .whitespace_nowrap()
+                              .child(
+                                this.mode === "collab"
+                                  ? this.launching
+                                    ? tr("启动中…", "Starting…")
+                                    : tr("启动规划者", "Start Planner")
+                                  : selectedSingleAgent
+                                    ? tr(`启动 ${selectedSingleAgent.name}`, `Start ${selectedSingleAgent.name}`)
+                                    : tr("新建终端", "New Terminal"),
+                              ),
                           ),
                       ),
+                  )
+                  // Footer strip inside card: CLI chips or Collab roles
+                  .child(
+                    v_flex()
+                      .w_full()
+                      .min_w(0)
+                      .px(12)
+                      .py(8)
+                      .border_t(1)
+                      .border_color(t.border)
+                      .bg(t.chrome)
+                      .when(this.mode === "single", (box) =>
+                        box.child(
+                          h_flex()
+                            .w_full()
+                            .min_w(0)
+                            .gap(4)
+                            .flex_wrap()
+                            .items_center()
+                            .children(
+                              singleChoices.map((a, idx) => {
+                                const active = this.launchKey === a.key;
+                                const numHint = a.key !== "terminal" && idx <= 9 ? String(idx) : "";
+                                return h_flex()
+                                  .id(`pe-cli-${a.key}`)
+                                  .h(26)
+                                  .px(8)
+                                  .gap(5)
+                                  .flex_none()
+                                  .items_center()
+                                  .rounded(6)
+                                  .border_1()
+                                  .border_color(active ? t.border : "#00000000")
+                                  .bg(active ? t.popover : "#00000000")
+                                  .text_size(12)
+                                  .text_color(active ? t.foreground : t.muted)
+                                  .cursor_pointer()
+                                  .hover((s) => s.bg(active ? t.popover : t.hover).text_color(t.foreground))
+                                  .on_click((_e, cx) => {
+                                    this.launchKey = a.key;
+                                    setShared("plus.defaultSpaceAgent", a.key);
+                                    cx.notify();
+                                  })
+                                  .child(cliIcon(a, 13, active ? t.accent : t.muted))
+                                  .child(div().whitespace_nowrap().child(a.name))
+                                  .when(Boolean(numHint), (el) =>
+                                    el.child(div().text_size(10).text_color(t.dim).child(numHint)),
+                                  );
+                              }),
+                            ),
+                        ),
+                      )
+                      .when(this.mode === "collab", (box) => box.child(this.renderCollabFooter(t, roles))),
                   ),
               )
-              // Quick Actions Grid
+              // 3. Quiet Compact Shortcut Bar (zero truncation at any width)
               .child(
                 h_flex()
-                  .gap(8)
+                  .w_full()
+                  .min_w(0)
+                  .gap(4)
                   .flex_wrap()
+                  .items_center()
                   .child(
-                    quickCard(
-                      "pe-qa-term",
-                      "terminal",
-                      tr("新建终端", "New Terminal"),
-                      "Ctrl+Shift+T",
-                      () => space && run("tab.new", { space: space.id, ...(folder ? { folder } : {}) }),
+                    ghostAction("pe-qa-term", "terminal", tr("新建终端", "New Terminal"), () =>
+                      space && run("tab.new", { space: space.id, ...(folder ? { folder } : {}) }),
                     ),
                   )
+                  .child(ghostAction("pe-qa-files", "files", tr("文件", "Files"), () => this.openPanel("files")))
                   .child(
-                    quickCard(
-                      "pe-qa-files",
-                      "files",
-                      tr("文件浏览", "Explorer"),
-                      tr("展开右侧文件树", "Open files sidebar"),
-                      () => this.openPanel("files"),
+                    ghostAction("pe-qa-subagents", "layers", tr("协同面板", "Sub-agents"), () =>
+                      this.openPanel("subagents"),
                     ),
                   )
-                  .child(
-                    quickCard(
-                      "pe-qa-subagents",
-                      "layers",
-                      tr("子智能体协同", "Sub-agents"),
-                      "Ctrl+Shift+A",
-                      () => this.openPanel("subagents"),
-                    ),
-                  )
-                  .child(
-                    quickCard(
-                      "pe-qa-git",
-                      "git-branch",
-                      tr("Git 差异 / 提交树", "Git Diff & Graph"),
-                      "Ctrl+Shift+G",
-                      () => openDiffTab(space?.id),
-                    ),
-                  ),
+                  .child(ghostAction("pe-qa-git", "git-branch", "Git", () => openDiffTab(space?.id))),
               )
-              // Recent Project Conversations
+              // 4. Clean Borderless Recent Project Conversations
               .when(this.recentSessions.length > 0, (col) =>
                 col.child(
                   v_flex()
-                    .p(14)
-                    .gap(8)
-                    .rounded(12)
-                    .border_1()
+                    .w_full()
+                    .min_w(0)
+                    .pt(6)
+                    .gap(4)
+                    .border_t(1)
                     .border_color(t.border)
-                    .bg(t.surface)
                     .child(
                       h_flex()
+                        .w_full()
+                        .px(6)
+                        .py(4)
                         .items_center()
                         .justify_between()
                         .child(
-                          h_flex()
-                            .gap(6)
-                            .items_center()
-                            .child(svg(I("messages")).size(13.5).text_color(t.accent))
-                            .child(
-                              div()
-                                .text_size(12.5)
-                                .font_semibold()
-                                .text_color(t.foreground)
-                                .child(tr("该项目最近对话", "Recent Project Conversations")),
-                            ),
+                          div()
+                            .text_size(11.5)
+                            .font_medium()
+                            .text_color(t.dim)
+                            .child(tr("最近对话", "Recent Conversations")),
                         )
                         .child(
                           div()
                             .id("pe-all-sessions")
-                            .px(7)
-                            .py(2)
+                            .px(5)
+                            .py(1)
                             .rounded(5)
                             .text_size(11.5)
-                            .text_color(t.muted)
+                            .text_color(t.dim)
                             .cursor_pointer()
                             .hover((s) => s.bg(t.hover).text_color(t.foreground))
                             .on_click(() =>
@@ -893,7 +818,7 @@ export default class PlusEmpty extends View {
                                 props: { scope: "workspace", machine },
                               }),
                             )
-                            .child(tr("查看全部 →", "View all →")),
+                            .child(tr("全部 →", "All →")),
                         ),
                     )
                     .children(
@@ -901,21 +826,20 @@ export default class PlusEmpty extends View {
                         const def = agentDef(s.agent);
                         return h_flex()
                           .id(`pe-sess-${idx}`)
-                          .h(36)
-                          .px(10)
+                          .w_full()
+                          .min_w(0)
+                          .h(34)
+                          .px(8)
                           .gap(9)
                           .items_center()
-                          .rounded(8)
-                          .bg(t.background)
-                          .border_1()
-                          .border_color(t.border)
+                          .rounded(7)
                           .cursor_pointer()
-                          .hover((st) => st.bg(t.hover).border_color(t.input))
+                          .hover((st) => st.bg(t.hover))
                           .on_click(() => this.resumeRecent(s))
                           .child(
                             def.tint
-                              ? svg(def.icon).size(14).flex_none().text_color(def.color || t.foreground)
-                              : image(def.icon).size(14).flex_none(),
+                              ? svg(def.icon).size(13.5).flex_none().text_color(def.color || t.foreground)
+                              : image(def.icon).size(13.5).flex_none(),
                           )
                           .child(
                             div()
@@ -926,17 +850,13 @@ export default class PlusEmpty extends View {
                               .text_color(t.foreground)
                               .child(s.title || s.preview || s.id),
                           )
-                          .child(div().flex_none().text_size(11).text_color(t.dim).child(relativeTime(s.updated_at)))
                           .child(
                             div()
                               .flex_none()
-                              .px(7)
-                              .py(2)
-                              .rounded(5)
-                              .bg(t.raised)
+                              .whitespace_nowrap()
                               .text_size(11)
-                              .text_color(t.accent)
-                              .child(tr("恢复", "Resume")),
+                              .text_color(t.dim)
+                              .child(relativeTime(s.updated_at)),
                           );
                       }),
                     ),

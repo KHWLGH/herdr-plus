@@ -37,6 +37,7 @@ export default class PlusNewMenu extends View {
     const where = machine ?? "";
     this.agents = shared(KNOWN)?.[where] ?? [];
     this.failed = false;
+    this.busy = false;
     this.handle = cx.focus_handle();
     this.handle.focus();
     if (checking()) return;
@@ -51,7 +52,7 @@ export default class PlusNewMenu extends View {
     });
   }
 
-  row(id, icon, name, action, hint = "", enabled = true) {
+  row(id, icon, name, action, hint = "", enabled = true, { asyncAction = false } = {}) {
     const t = theme();
     return h_flex()
       .id(id)
@@ -66,11 +67,24 @@ export default class PlusNewMenu extends View {
       .cursor_pointer()
       .text_color(enabled ? t.foreground : t.dim)
       .when(enabled, (el) => el.hover((s) => s.bg(t.selected)))
-      .on_click(() => {
-        if (enabled) {
-          closeOverlay(props().overlay);
-          action();
+      .on_click((_e, cx) => {
+        if (!enabled) return;
+        const overlayId = props()?.overlay;
+        if (asyncAction) {
+          if (this.busy) return;
+          this.busy = true;
+          cx.notify();
+          cx.spawn(async () => {
+            try {
+              await action();
+            } finally {
+              if (overlayId) closeOverlay(overlayId);
+            }
+          });
+          return;
         }
+        if (overlayId) closeOverlay(overlayId);
+        action();
       })
       .child(h_flex().w(14).h(14).flex_none().items_center().justify_center().child(icon))
       .child(div().flex_1().min_w(0).truncate().child(name))
@@ -96,7 +110,7 @@ export default class PlusNewMenu extends View {
       .text_size(12.8)
       .id("plus-new-menu")
       .track_focus(this.handle)
-      .on_key_down((e) => {
+      .on_key_down((e, cx) => {
         if (e.key === "escape") {
           closeOverlay(props().overlay);
           return;
@@ -108,8 +122,17 @@ export default class PlusNewMenu extends View {
           return;
         }
         if (e.key === "p" || e.key === "P") {
-          closeOverlay(props().overlay);
-          launchPlannerTab({ spaceId: space?.id, folder, machine: space?.machine ?? null, installedAgents: installed });
+          if (this.busy) return;
+          this.busy = true;
+          const overlayId = props()?.overlay;
+          cx.notify();
+          cx.spawn(async () => {
+            try {
+              await launchPlannerTab({ spaceId: space?.id, folder, machine: space?.machine ?? null, installedAgents: installed });
+            } finally {
+              if (overlayId) closeOverlay(overlayId);
+            }
+          });
           return;
         }
         if (e.key === "s" || e.key === "S") {
@@ -143,12 +166,14 @@ export default class PlusNewMenu extends View {
       .child(
         this.row(
           "collab-planner",
-          svg("mods/plus-new-menu/assets/play.svg").size(14).text_color(t.accent),
-          tr("启动协同规划者", "Start Collab Planner"),
-          () => {
-            launchPlannerTab({ spaceId: space?.id, folder, machine: space?.machine ?? null, installedAgents: installed });
-          },
+          this.busy
+            ? svg("mods/plus-new-menu/assets/spinner.svg").size(14).text_color(t.working).spin(900)
+            : svg("mods/plus-new-menu/assets/play.svg").size(14).text_color(t.accent),
+          this.busy ? tr("正在启动协同规划者…", "Launching Planner…") : tr("启动协同规划者", "Start Collab Planner"),
+          () => launchPlannerTab({ spaceId: space?.id, folder, machine: space?.machine ?? null, installedAgents: installed }),
           "P",
+          true,
+          { asyncAction: true },
         ),
       )
       .child(

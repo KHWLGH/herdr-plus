@@ -386,13 +386,24 @@ export default class PlusSubagents extends View {
     }
   }
 
+  ensureScreenLoaded(cx) {
+    if (!cx?.spawn || !this.selectedAddr) return;
+    if (this.screenAddr === this.selectedAddr || this.screenLoading) return;
+    this.refreshScreen(this.selectedAddr, cx);
+  }
+
   doLaunchPlanner(cx) {
     if (this.launchingPlanner) return;
     this.launchingPlanner = true;
+    const overlayId = this.isOverlay ? props()?.overlay : null;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        await launchPlannerTab({ installedAgents: this.installedAgents });
+        const res = await launchPlannerTab({ installedAgents: this.installedAgents });
+        if (res?.ok && overlayId) {
+          closeOverlay(overlayId);
+          return;
+        }
       } finally {
         this.launchingPlanner = false;
         cx.notify();
@@ -893,6 +904,7 @@ export default class PlusSubagents extends View {
 
     return v_flex()
       .flex_1()
+      .h_full()
       .min_h(0)
       .min_w(0)
       .bg(t.background)
@@ -1064,7 +1076,9 @@ export default class PlusSubagents extends View {
     if (!node) {
       return v_flex()
         .flex_1()
+        .h_full()
         .min_h(0)
+        .min_w(0)
         .items_center()
         .justify_center()
         .p(20)
@@ -1098,12 +1112,15 @@ export default class PlusSubagents extends View {
 
     return v_flex()
       .flex_1()
+      .h_full()
       .min_h(0)
       .min_w(0)
       .bg(t.background)
       // Detail Header
       .child(
         v_flex()
+          .w_full()
+          .min_w(0)
           .flex_none()
           .p(10)
           .gap(8)
@@ -1162,26 +1179,34 @@ export default class PlusSubagents extends View {
               .flex_wrap()
               .items_center()
               .when(live, (el) =>
-                el.child(actBtn("sa-act-peek", "eye", tr("透视", "Peek"), () => run("terminal.peek", { terminal: node.address }))),
+                el.child(
+                  actBtn("sa-act-peek", "eye", tr("透视", "Peek"), () => {
+                    if (this.isOverlay) this.close();
+                    run("terminal.peek", { terminal: node.address });
+                  }),
+                ),
               )
               .when(live && !node.hasPane, (el) =>
                 el
                   .child(
-                    actBtn("sa-act-split", "split-right", tr("右分屏", "Split Right"), () =>
-                      run("terminal.keep", { terminal: node.address, place: "right" }),
-                    ),
+                    actBtn("sa-act-split", "split-right", tr("右分屏", "Split Right"), () => {
+                      if (this.isOverlay) this.close();
+                      run("terminal.keep", { terminal: node.address, place: "right" });
+                    }),
                   )
                   .child(
-                    actBtn("sa-act-tab", "plus", tr("提为标签", "Keep Tab"), () =>
-                      run("terminal.keep", { terminal: node.address, place: "tab" }),
-                    ),
+                    actBtn("sa-act-tab", "plus", tr("提为标签", "Keep Tab"), () => {
+                      if (this.isOverlay) this.close();
+                      run("terminal.keep", { terminal: node.address, place: "tab" });
+                    }),
                   ),
               )
               .when(node.hasPane, (el) =>
                 el.child(
-                  actBtn("sa-act-focus", "terminal", tr("聚焦分屏", "Focus"), () =>
-                    run("pane.focus", { terminal: node.address }),
-                  ),
+                  actBtn("sa-act-focus", "terminal", tr("聚焦分屏", "Focus"), () => {
+                    if (this.isOverlay) this.close();
+                    run("pane.focus", { terminal: node.address });
+                  }),
                 ),
               )
               .when(live && node.hasPane && Boolean(node.parent), (el) =>
@@ -1254,7 +1279,9 @@ export default class PlusSubagents extends View {
         v_flex()
           .id("sa-screen-box")
           .flex_1()
+          .w_full()
           .min_h(0)
+          .min_w(0)
           .p(10)
           .gap(1)
           .overflow_y_scrollbar()
@@ -1267,6 +1294,7 @@ export default class PlusSubagents extends View {
               div()
                 .id(`sa-ln-${i}`)
                 .w_full()
+                .min_w(0)
                 .line_height("17px")
                 .child(line || " "),
             ),
@@ -1276,6 +1304,8 @@ export default class PlusSubagents extends View {
       .when(live, (col) =>
         col.child(
           h_flex()
+            .w_full()
+            .min_w(0)
             .flex_none()
             .p(8)
             .gap(6)
@@ -1286,6 +1316,7 @@ export default class PlusSubagents extends View {
             .child(
               h_flex()
                 .flex_1()
+                .min_w(0)
                 .h(32)
                 .px(9)
                 .items_center()
@@ -1318,7 +1349,7 @@ export default class PlusSubagents extends View {
       );
   }
 
-  render() {
+  render(cx) {
     const t = theme();
     const selReq = shared("plus.subagents.select");
     if (selReq?.terminal && selReq.at && selReq.at > this.lastSelectAt) {
@@ -1332,6 +1363,7 @@ export default class PlusSubagents extends View {
       const firstSub = all.find((x) => Boolean(x.parent) || x.template === "executor" || x.template === "explorer");
       this.selectedAddr = firstSub?.address ?? all[0]?.address ?? null;
     }
+    if (!checking()) this.ensureScreenLoaded(cx);
     const selectedNode = all.find((x) => x.address === this.selectedAddr) ?? null;
     const roles = getCollabRoles(this.installedAgents);
     const compact = this.isCompact();
@@ -1378,7 +1410,9 @@ export default class PlusSubagents extends View {
             : this.renderTreePane(t, rows, true)
           : h_flex()
               .flex_1()
+              .w_full()
               .min_h(0)
+              .items_stretch()
               .child(
                 v_flex()
                   .w(310)

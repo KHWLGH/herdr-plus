@@ -64,19 +64,20 @@ export default class PlusPane extends View {
       "plus-empty": tr("工作区概览", "Workspace"),
     };
     const isEmptyPane = p.mod === "plus-empty";
+    const ownerSpace = spaces().find((s) => (s.tabs ?? []).some((tb) => tb.id === p.tab));
     const modTitle = p.mod ? (MOD_TITLES[p.mod] ?? p.mod.replace(/^plus-/, "")) : null;
-    const name =
-      p.name ||
-      ((p.program?.agent || p.program?.shell) && p.program.name) ||
-      modTitle ||
-      p.title ||
-      p.program?.name ||
-      tr("终端", "Terminal");
+    const name = isEmptyPane
+      ? (ownerSpace?.name || tr("工作区", "Workspace"))
+      : (p.name ||
+        ((p.program?.agent || p.program?.shell) && p.program.name) ||
+        modTitle ||
+        p.title ||
+        p.program?.name ||
+        tr("终端", "Terminal"));
     const pic = icon(p.program, 14, t.dim);
     const st = p.status;
     const pane = p.pane;
     const bottom = paneFrame(layout())?.header?.position === "bottom";
-    const ownerSpace = spaces().find((s) => (s.tabs ?? []).some((tb) => tb.id === p.tab));
     const cwd = p.cwd || effectiveSpaceFolder(ownerSpace, panes()) || "";
     const machine = ownerSpace?.machine ?? null;
 
@@ -130,13 +131,6 @@ export default class PlusPane extends View {
           .child(
             this.btn(t, `ph-x-${pane}`, "close", tr("关闭分屏", "Close pane"), () => closePaneKeepSpace(pane)),
           ),
-      )
-      .when(isEmptyPane, (el) =>
-        el.child(
-          this.btn(t, `ph-newtab-${pane}`, "plus", tr("新建标签页", "New tab"), () =>
-            run("tab.new", { space: ownerSpace?.id, ...(cwd ? { folder: cwd } : {}) }),
-          ),
-        ),
       );
   }
 }
