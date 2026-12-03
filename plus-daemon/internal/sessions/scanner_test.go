@@ -1,12 +1,46 @@
 package sessions_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/sessions"
 )
+
+func TestAntigravityScanCapsConversationsByMtime(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("USERPROFILE", fakeHome)
+	t.Setenv("HOME", fakeHome)
+	root := filepath.Join(fakeHome, ".gemini", "antigravity-cli")
+	var history strings.Builder
+	for i := 0; i <= 300; i++ {
+		id := fmt.Sprintf("conversation-%03d", i)
+		dir := filepath.Join(root, "brain", id)
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		mtime := time.Unix(1764600000+int64(i), 0)
+		if err := os.Chtimes(dir, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(&history, "{\"conversationId\":%q}\n", id)
+	}
+	if err := os.WriteFile(filepath.Join(root, "history.jsonl"), []byte(history.String()), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	res := sessions.ListAll(sessions.ListOptions{Agent: "antigravity", Limit: 301})
+	if res.Scanned != 300 || len(res.Sessions) != 300 {
+		t.Fatalf("expected 300 Antigravity conversations, scanned %d and returned %d", res.Scanned, len(res.Sessions))
+	}
+	if first, last := res.Sessions[0].ID, res.Sessions[299].ID; first != "conversation-300" || last != "conversation-001" {
+		t.Fatalf("expected the newest 300 conversations, got endpoints %s and %s", first, last)
+	}
+}
 
 func TestFiveAgentSessionParsers(t *testing.T) {
 	fakeHome := t.TempDir()

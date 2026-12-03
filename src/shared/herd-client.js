@@ -2,6 +2,9 @@ import { exec, home } from "herdr";
 import { isWindows, joinPath, toNativePath } from "./utils.js";
 
 const ADMIN_BASE = "http://127.0.0.1:17502";
+let lastHttpFailAt = 0;
+let httpFailStreak = 0;
+let httpProbe = null;
 
 export function daemonExePath() {
   const h = home();
@@ -11,11 +14,7 @@ export function daemonExePath() {
 }
 
 async function fetchAdminJSON(path, method = "GET") {
-  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
-  const res = await fetch(`${ADMIN_BASE}${path}`, {
-    method,
-    ...(ctrl ? { signal: ctrl.signal } : {}),
-  });
+  const res = await fetch(`${ADMIN_BASE}${path}`, { method });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return await res.json();
 }
@@ -36,28 +35,47 @@ async function runDaemonJSON(args, timeout = 15000) {
   return parsed ?? { ok: true };
 }
 
-export async function getHerdStatus() {
-  try {
-    return await fetchAdminJSON("/api/status", "GET");
-  } catch {
+export function resetHerdProbeBackoff() {
+  lastHttpFailAt = 0;
+  httpFailStreak = 0;
+  httpProbe = null;
+}
+
+export async function getHerdStatus({ allowSubprocess = true, forceHttp = false } = {}) {
+  const cooldown = Math.min(30000, 4000 * httpFailStreak);
+  if (forceHttp || !httpFailStreak || Date.now() - lastHttpFailAt >= cooldown) {
+    const probe = (httpProbe ??= fetchAdminJSON("/api/status"));
     try {
-      return await runDaemonJSON(["herd", "status"], 4000);
-    } catch (e) {
-      return {
-        daemon_missing: true,
-        daemon_running: false,
-        herd_joined: false,
-        error: String(e?.message ?? e),
-        sidecar: { installed: false, running: false },
-        peers: [],
-        mobile_peers: [],
-      };
+      const status = await probe;
+      if (httpProbe === probe) resetHerdProbeBackoff();
+      return status;
+    } catch {
+      if (httpProbe === probe) {
+        httpFailStreak += 1;
+        lastHttpFailAt = Date.now();
+        httpProbe = null;
+      }
     }
+  }
+
+  if (!allowSubprocess) return null;
+  try {
+    return await runDaemonJSON(["herd", "status"], 3500);
+  } catch (e) {
+    return {
+      daemon_missing: true,
+      daemon_running: false,
+      herd_joined: false,
+      error: String(e?.message ?? e),
+      sidecar: { installed: false, running: false },
+      peers: [],
+      mobile_peers: [],
+    };
   }
 }
 
 export async function startHerdDaemon() {
-  return await runDaemonJSON(["start"], 6000);
+  return await runDaemonJSON(["start"], 6000).finally(resetHerdProbeBackoff);
 }
 
 export async function stopHerdDaemon() {
@@ -65,13 +83,15 @@ export async function stopHerdDaemon() {
     return await fetchAdminJSON("/api/shutdown", "POST");
   } catch {
     return await runDaemonJSON(["stop"], 5000);
+  } finally {
+    resetHerdProbeBackoff();
   }
 }
 
 export async function initHerd({ alias, policy = "full-mesh" } = {}) {
   const args = ["herd", "init", "--policy", policy];
   if (alias?.trim()) args.push("--alias", alias.trim());
-  return await runDaemonJSON(args, 10000);
+  return await runDaemonJSON(args, 10000).finally(resetHerdProbeBackoff);
 }
 
 export async function createHerdInvite({ role = "", ttlHours = 168 } = {}) {
@@ -83,7 +103,7 @@ export async function createHerdInvite({ role = "", ttlHours = 168 } = {}) {
 export async function joinHerd({ token, alias, policy = "full-mesh" }) {
   const args = ["herd", "join", "--token", token.trim(), "--policy", policy];
   if (alias?.trim()) args.push("--alias", alias.trim());
-  return await runDaemonJSON(args, 10000);
+  return await runDaemonJSON(args, 10000).finally(resetHerdProbeBackoff);
 }
 
 export async function setHerdMountPolicy(policy) {
@@ -95,7 +115,7 @@ export async function revokeHerdPeer(nodeId, reason = "manual_revoke") {
 }
 
 export async function leaveHerd() {
-  return await runDaemonJSON(["herd", "leave"], 8000);
+  return await runDaemonJSON(["herd", "leave"], 8000).finally(resetHerdProbeBackoff);
 }
 
 export async function wakeHerdMachine(machineName) {
@@ -103,6 +123,8 @@ export async function wakeHerdMachine(machineName) {
     return await fetchAdminJSON(`/api/wake?machine=${encodeURIComponent(machineName)}`, "POST");
   } catch {
     return { ok: false };
+  } finally {
+    resetHerdProbeBackoff();
   }
 }
 

@@ -4,24 +4,26 @@ import { spaces, agents, theme, run, window, keys, panes, shared, setShared, nex
 import { effectiveSpaceFolder, shortPath, withAlpha } from "./shared/utils.js";
 import { setLang, toggleLang, tr } from "./shared/i18n.js";
 import { getHerdStatus } from "./shared/herd-client.js";
+import { backoffMultiplier, isWindowVisible, recordTimerTick, withBgSlot } from "./shared/perf-guard.js";
 
 export default class PlusStatus extends View {
   init(_props, cx) {
     this.herd = shared("plus.herd.summary") ?? null;
     this.polling = false;
     this.lastPollAt = 0;
+    this.didInitialSubprocessCheck = false;
+    this.lastSubprocessCheckAt = 0;
     if (checking()) return;
 
     cx.spawn(async (cx) => {
-      await this.pollHerd(cx);
+      if (isWindowVisible()) await this.pollHerd(cx);
     });
 
     cx.timer.every(5000, (cx) => {
-      if (window()?.visible === false) return;
-      const now = Date.now();
-      // Poll faster (5s) when joined to a Herd, gently (20s) when not joined
-      const minGap = this.herd?.joined ? 4800 : 19500;
-      if (now - this.lastPollAt < minGap) return;
+      recordTimerTick("plus-status.poll", 5000);
+      if (!isWindowVisible()) return;
+      const minGap = (this.herd?.running ? 5000 : 45000) * backoffMultiplier();
+      if (Date.now() - this.lastPollAt < minGap) return;
       this.pollHerd(cx);
     });
 
@@ -39,9 +41,24 @@ export default class PlusStatus extends View {
   async pollHerd(cx) {
     if (this.polling) return;
     this.polling = true;
-    this.lastPollAt = Date.now();
     try {
-      const st = await getHerdStatus();
+      const { skipped, value: st } = await withBgSlot(() => {
+        const now = Date.now();
+        const allowSubprocess = !this.didInitialSubprocessCheck ||
+          (!this.herd?.running && now - this.lastSubprocessCheckAt >= 90000);
+        this.lastPollAt = now;
+        if (allowSubprocess) {
+          this.didInitialSubprocessCheck = true;
+          this.lastSubprocessCheckAt = now;
+        }
+        return getHerdStatus({ allowSubprocess });
+      }, { priority: "low", maxHoldMs: 6000, label: "status.herd" });
+      if (skipped) return;
+      if (st === null) {
+        // Keep the last known membership when only the daemon is unreachable.
+        if (this.herd?.running) this.updateHerdSummary({ ...this.herd, running: false }, cx);
+        return;
+      }
       const peers = st?.peers ?? [];
       const mounted = peers.filter((p) => p.state === "MOUNTED");
       const degraded = peers.filter((p) => p.state === "DEGRADED");
@@ -68,16 +85,20 @@ export default class PlusStatus extends View {
         totalPeers: peers.filter((p) => p.state !== "REVOKED").length,
         byAlias,
       };
-      const prevJson = JSON.stringify(this.herd);
-      const nextJson = JSON.stringify(nextSummary);
-      this.herd = nextSummary;
-      if (prevJson !== nextJson) {
-        setShared("plus.herd.summary", nextSummary);
-      }
-      cx.notify();
+      this.updateHerdSummary(nextSummary, cx);
     } catch {
     } finally {
       this.polling = false;
+    }
+  }
+
+  updateHerdSummary(nextSummary, cx) {
+    const prevJson = JSON.stringify(this.herd);
+    const nextJson = JSON.stringify(nextSummary);
+    if (prevJson !== nextJson) {
+      this.herd = nextSummary;
+      setShared("plus.herd.summary", nextSummary);
+      cx.notify();
     }
   }
 
@@ -175,8 +196,6 @@ export default class PlusStatus extends View {
       .gap(12)
       .items_center()
       .bg(t.chrome)
-      .border_t(1)
-      .border_color(t.border)
       .text_size(11.5)
       .text_color(t.muted)
       .child(

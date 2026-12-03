@@ -17,7 +17,6 @@ import {
   setShared,
   notify,
   nextCommand,
-  window,
   checking,
 } from "herdr";
 import {
@@ -29,6 +28,14 @@ import {
   withAlpha,
 } from "./shared/utils.js";
 import { getLang, tr } from "./shared/i18n.js";
+import {
+  backoffMultiplier,
+  isPanelTabVisible,
+  isWindowVisible,
+  pressureLevel,
+  recordTimerTick,
+  withBgSlot,
+} from "./shared/perf-guard.js";
 import {
   checkCliCollabSkills,
   findInstalledAgent,
@@ -104,6 +111,11 @@ export default class PlusSubagents extends View {
     const activeMachine = spaces().find((s) => s.active)?.machine ?? null;
     this.installedAgents = (shared(KNOWN_CACHE_KEY)?.[activeMachine ?? ""] ?? []).filter((a) => a.installed);
     this.allHcRecords = [];
+    this.hcListLoading = false;
+    this.hcListJson = "";
+    this.wasVisible = false;
+    this.lastHcAt = 0;
+    this.lastScreenAt = 0;
     this.selectedAddr = shared("plus.subagents.select")?.terminal ?? null;
     this.lastSelectAt = shared("plus.subagents.select")?.at ?? 0;
 
@@ -124,36 +136,44 @@ export default class PlusSubagents extends View {
     if (checking()) return;
 
     this.refreshInstalled(activeMachine, cx);
-    this.refreshHcList(cx);
+    if (isWindowVisible() && this.isVisible() && this.showFinished) this.refreshHcList(cx);
     cx.spawn(async (cx) => {
       this.skillsState = await checkCliCollabSkills();
       cx.notify();
     });
 
     cx.timer.every(3000, (cx) => {
-      if (window()?.visible === false) return;
+      recordTimerTick("plus-subagents.hc", 3000);
+      if (!isWindowVisible() || !this.isVisible() || !this.showFinished || this.hcListLoading) return;
+      if (Date.now() - this.lastHcAt < 3000 * backoffMultiplier()) return;
       this.refreshHcList(cx);
     });
 
     cx.timer.every(2000, (cx) => {
-      if (window()?.visible === false) return;
-      if (!this.selectedAddr) return;
-      const item = this.findRecord(this.selectedAddr);
-      if (!item) return;
-      if (item.status === "working" || item.status === "blocked" || this.screenAddr !== this.selectedAddr) {
-        this.refreshScreen(this.selectedAddr, cx);
+      const addr = this.selectedAddr;
+      if (!isWindowVisible() || !this.isVisible() || !addr || this.screenLoading) return;
+      if (Date.now() - this.lastScreenAt < 2000 * backoffMultiplier()) return;
+      if (pressureLevel() >= 2 && this.screenAddr === addr && this.isCompact() && this.mobileStep === "list") return;
+      const term = terminals().find((t) => t.address === addr);
+      if (this.screenAddr !== addr) {
+        if (term || this.findRecord(addr)) this.refreshScreen(addr, cx);
+        return;
       }
+      if (!term || term.state === "finished") return;
+      const status = agents().find((a) => a.address === addr)?.status ?? term.status;
+      if (status === "working" || status === "blocked") this.refreshScreen(addr, cx);
     });
 
     cx.spawn(async (cx) => {
       for (;;) {
         const cmd = await nextCommand();
-        if (cmd === "focus") this.handle.focus();
-        else if (cmd === "refresh") {
+        if (cmd === "focus") {
+          this.handle.focus();
+          cx.notify();
+        } else if (cmd === "refresh") {
           this.refreshHcList(cx);
           if (this.selectedAddr) this.refreshScreen(this.selectedAddr, cx);
         }
-        cx.notify();
       }
     });
   }
@@ -180,6 +200,13 @@ export default class PlusSubagents extends View {
     return this.dockedMode || (this.width > 0 && this.width < 660);
   }
 
+  isVisible() {
+    if (this.isOverlay) return true;
+    if (this.dockedMode) return isPanelTabVisible("subagents");
+    const tab = spaces().find((s) => s.active)?.tabs?.find((t) => t.active);
+    return Boolean(tab && panes().some((p) => p.tab === tab.id && p.mod === "plus-subagents"));
+  }
+
   close() {
     if (this.isOverlay) closeOverlay(props().overlay);
   }
@@ -196,26 +223,43 @@ export default class PlusSubagents extends View {
   }
 
   refreshHcList(cx) {
+    if (this.hcListLoading || !isWindowVisible() || !this.isVisible()) return;
+    this.hcListLoading = true;
     cx.spawn(async (cx) => {
       try {
-        const r = await hc(["ls", "--all", "--json"]);
-        if (r.code === 0 && r.stdout.trim()) {
+        const { skipped, value: r } = await withBgSlot(() => {
+          if (!isWindowVisible() || !this.isVisible()) return;
+          this.lastHcAt = Date.now();
+          return hc(["ls", "--all", "--json"]);
+        }, { priority: "low", maxHoldMs: 8000, label: "subagents.ls" });
+        if (!skipped && r?.code === 0 && r.stdout.trim() && r.stdout !== this.hcListJson) {
           const parsed = JSON.parse(r.stdout);
           this.allHcRecords = Array.isArray(parsed) ? parsed : (parsed.terminals ?? []);
+          this.hcListJson = r.stdout;
           cx.notify();
         }
-      } catch {}
+      } catch {
+      } finally {
+        this.hcListLoading = false;
+      }
     });
   }
 
   refreshScreen(addr, cx) {
-    if (!addr || this.screenLoading) return;
+    if (!addr || this.screenLoading || !isWindowVisible() || !this.isVisible()) return;
     this.screenLoading = true;
-    this.screenAddr = addr;
     cx.spawn(async (cx) => {
+      const prevText = this.screenText;
+      const prevAddr = this.screenAddr;
       try {
-        const r = await hc(["read", "--lines", "80", addr]);
+        const { skipped, value: r } = await withBgSlot(() => {
+          if (this.selectedAddr !== addr || !isWindowVisible() || !this.isVisible()) return;
+          this.lastScreenAt = Date.now();
+          return hc(["read", "--lines", "80", addr]);
+        }, { priority: "normal", maxHoldMs: 8000, label: "subagents.read" });
+        if (skipped || !r) return;
         if (this.selectedAddr === addr) {
+          this.screenAddr = addr;
           if (r.code === 0) {
             const clean = stripAnsi(r.stdout).trimEnd();
             this.screenText = clean || tr("(当前屏幕暂无输出)", "(No screen output yet)");
@@ -226,11 +270,12 @@ export default class PlusSubagents extends View {
         }
       } catch (e) {
         if (this.selectedAddr === addr) {
+          this.screenAddr = addr;
           this.screenText = String(e?.message ?? e);
         }
       } finally {
         this.screenLoading = false;
-        cx.notify();
+        if (this.screenText !== prevText || this.screenAddr !== prevAddr) cx.notify();
       }
     });
   }
@@ -322,19 +367,25 @@ export default class PlusSubagents extends View {
       return resolveSpaceId(map.get(rec.parent), seen);
     };
 
+    const parentsWithKids = new Set();
+    for (const record of map.values()) {
+      if (record.parent) parentsWithKids.add(record.parent);
+    }
     const all = [...map.values()].map((r) => ({
       ...r,
       resolvedSpaceId: resolveSpaceId(r),
-      hasChildren: [...map.values()].some((k) => k.parent === r.address),
+      hasChildren: parentsWithKids.has(r.address),
     }));
 
+    const wsFolder = this.scope === "workspace" && activeSpace
+      ? effectiveSpaceFolder(activeSpace, allPanes).replace(/\\/g, "/").toLowerCase()
+      : "";
     const filtered = all.filter((r) => {
       const relevant = r.isAgent || Boolean(r.parent) || r.hasChildren;
       if (!relevant) return false;
       if (this.scope === "workspace" && activeSpace) {
         if (r.resolvedSpaceId) return r.resolvedSpaceId === activeSpace.id;
         // Include parentless executor/explorer workers whose cwd matches active workspace
-        const wsFolder = effectiveSpaceFolder(activeSpace, allPanes).replace(/\\/g, "/").toLowerCase();
         const rcwd = (r.cwd || "").replace(/\\/g, "/").toLowerCase();
         if (wsFolder && rcwd) return rcwd === wsFolder || rcwd.startsWith(wsFolder + "/");
         return r.template === "executor" || r.template === "explorer";
@@ -994,7 +1045,7 @@ export default class PlusSubagents extends View {
           .child(
             filterPill("sa-sc-fin", this.showFinished, tr("含已结束", "Finished"), (_e, cx) => {
               this.showFinished = !this.showFinished;
-              this.refreshHcList(cx);
+              if (this.showFinished) this.refreshHcList(cx);
               cx.notify();
             }),
           ),
@@ -1170,7 +1221,8 @@ export default class PlusSubagents extends View {
         .child(svg(I(iconName)).size(12))
         .child(label);
 
-    const lines = (this.screenText || tr("正在读取实时画面…", "Reading live screen…")).split("\n");
+    const screenText = this.screenAddr === node.address ? this.screenText : "";
+    const lines = (screenText || tr("正在读取实时画面…", "Reading live screen…")).split("\n");
 
     return v_flex()
       .flex_1()
@@ -1452,6 +1504,9 @@ export default class PlusSubagents extends View {
   }
 
   render(cx) {
+    const visible = this.isVisible() && isWindowVisible();
+    const becameVisible = visible && !this.wasVisible;
+    this.wasVisible = visible;
     if (!checking() && this.lang !== getLang() && !this.rebuildingInput && cx?.spawn) {
       this.rebuildingInput = true;
       cx.spawn(async (cx) => {
@@ -1487,17 +1542,21 @@ export default class PlusSubagents extends View {
       const firstSub = all.find((x) => Boolean(x.parent) || x.template === "executor" || x.template === "explorer");
       this.selectedAddr = firstSub?.address ?? all[0]?.address ?? null;
     }
-    if (!checking()) this.ensureScreenLoaded(cx);
+    if (!checking() && visible) {
+      if (becameVisible && this.showFinished) this.refreshHcList(cx);
+      this.ensureScreenLoaded(cx);
+    }
     const selectedNode = all.find((x) => x.address === this.selectedAddr) ?? null;
     const roles = getCollabRoles(this.installedAgents);
     const compact = this.isCompact();
 
+    const bare = props()?.bare === true;
     return v_flex()
       .id("plus-subagents-root")
       .track_focus(this.handle)
       .size_full()
       .min_h(0)
-      .bg(t.popover)
+      .bg(bare ? t.background : t.popover)
       .text_color(t.foreground)
       .text_size(12.5)
       .on_size_change((sz, cx) => {

@@ -1,20 +1,11 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, checking } from "herdr";
-import { findLayoutNode, openSubagentPeek, withAlpha } from "./shared/utils.js";
+import { findLayoutNode, openSubagentPeek, safeLayoutOptions, toggleSidebarSheet, withAlpha } from "./shared/utils.js";
 import { tr } from "./shared/i18n.js";
+import { isWindowVisible } from "./shared/perf-guard.js";
 
 const narrow = () => (findLayoutNode(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
-
-function toggleSidebar() {
-  const width = findLayoutNode(layout(), "sidebar")?.size?.px;
-  if (!narrow()) setShared("sidebar.width", width);
-  setShared("sidebar.collapsed", !narrow());
-  run("layout.resize", {
-    id: "sidebar",
-    px: narrow() ? (shared("sidebar.width") ?? 272) : window()?.platform === "macos" ? 76 : 44,
-  });
-}
 
 const clean = (s) =>
   (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
@@ -72,9 +63,11 @@ function icon(p, size, color) {
 export default class PlusAgents extends View {
   init(_props, cx) {
     this.folded = new Set();
+    this.helperFoldOverrides = new Map();
     this.changed = {};
     this.pendingPins = [];
     this.migratingPins = new Set();
+    this.lastAgentOrderKey = null;
     if (props()?.sortMenu) return;
     try { this.changed = JSON.parse(localStorage.getItem("changed") ?? "{}"); } catch { this.changed = {}; }
     if (!this.changed || typeof this.changed !== "object" || Array.isArray(this.changed)) this.changed = {};
@@ -82,7 +75,9 @@ export default class PlusAgents extends View {
     if (!Array.isArray(this.pendingPins)) this.pendingPins = [];
     if (!this.pendingPins.length) localStorage.removeItem("pins");
     if (checking()) return;
-    cx.timer.every(30000, (cx) => cx.notify());
+    cx.timer.every(30000, (cx) => {
+      if (isWindowVisible()) cx.notify();
+    });
   }
 
   track(list, now) {
@@ -154,15 +149,16 @@ export default class PlusAgents extends View {
 
   peek(addr) { openSubagentPeek(addr); }
 
-  tree(all, addr, lead = []) {
-    const kids = all.filter((k) => k.parent === addr && k.state === "live");
-    return kids.flatMap((k, i) => {
+  tree(childrenByParent, addr, lead = [], seen = new Set(), rows = []) {
+    seen.add(addr);
+    const kids = (childrenByParent.get(addr) ?? []).filter((k) => !seen.has(k.address));
+    kids.forEach((k, i) => {
+      if (seen.has(k.address)) return;
       const last = i === kids.length - 1;
-      return [
-        { t: k, lines: [...lead, last ? "└" : "├"] },
-        ...this.tree(all, k.address, [...lead, last ? "" : "│"]),
-      ];
+      rows.push({ t: k, lines: [...lead, last ? "└" : "├"] });
+      this.tree(childrenByParent, k.address, [...lead, last ? "" : "│"], seen, rows);
     });
+    return rows;
   }
 
   subRow(t, s, shown, compact) {
@@ -244,19 +240,69 @@ export default class PlusAgents extends View {
     const shown = focused()?.agent;
     const now = Date.now();
     this.track(list, now);
-    const nested = new Set(collapsed ? [] : list.flatMap((a) => this.tree(all, a.address).map((s) => s.t.address)));
-    list = list.filter((a) => a.pinned || !nested.has(a.address));
+    const childrenByParent = new Map();
+    const liveByAddr = new Map();
+    for (const terminal of all) {
+      if (terminal.state !== "live") continue;
+      liveByAddr.set(terminal.address, terminal);
+      if (!terminal.parent) continue;
+      if (!childrenByParent.has(terminal.parent)) childrenByParent.set(terminal.parent, []);
+      childrenByParent.get(terminal.parent).push(terminal);
+    }
+
+    const treeByAddr = new Map();
+    if (!collapsed) {
+      const nested = new Set();
+      const pending = list.map((a) => a.address);
+      while (pending.length) {
+        for (const child of childrenByParent.get(pending.pop()) ?? []) {
+          if (nested.has(child.address)) continue;
+          nested.add(child.address);
+          pending.push(child.address);
+        }
+      }
+      const roots = list.filter((a) => a.pinned || !nested.has(a.address));
+      const covered = new Set();
+      const addTree = (agent) => {
+        const rows = this.tree(childrenByParent, agent.address);
+        treeByAddr.set(agent.address, rows);
+        covered.add(agent.address);
+        for (const { t } of rows) covered.add(t.address);
+      };
+      roots.forEach(addTree);
+      // A parent cycle can leave a group with no root. Keep that group reachable.
+      for (const agent of list) {
+        if (covered.has(agent.address)) continue;
+        roots.push(agent);
+        addTree(agent);
+      }
+      list = roots;
+    }
     const tabCounts = new Map();
     for (const a of list) tabCounts.set(a.tab, (tabCounts.get(a.tab) ?? 0) + 1);
     const byPriority = sort.id === "priority";
-    const kidRank = (k) => { const s = kidStatus(k, this.listed); return RANK[s === "done" ? "idle" : s] ?? 0; };
-    const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...this.tree(all, a.address).map((s) => kidRank(s.t)))]));
-    const rankOf = (a) => urgency.get(a.address);
+    const descendantRank = new Map();
+    for (const terminal of liveByAddr.values()) {
+      const status = kidStatus(terminal, this.listed);
+      const rank = RANK[status === "done" ? "idle" : status] ?? 0;
+      let parent = terminal.parent;
+      // Each ancestor's rank can increase only four times, including in a cycle.
+      while (parent && rank > (descendantRank.get(parent) ?? 0)) {
+        descendantRank.set(parent, rank);
+        parent = liveByAddr.get(parent)?.parent;
+      }
+    }
+    const rankOf = (a) => Math.max(this.rank(a), descendantRank.get(a.address) ?? 0);
     if (byPriority) list = [...list].sort((x, y) => rankOf(y) - rankOf(x) || this.since(y) - this.since(x) || y.seq - x.seq);
     const pinned = list.filter((a) => a.pinned);
     const rest = list.filter((a) => !a.pinned);
     list = [...pinned, ...rest];
-    setAgentOrder(list.map((a) => a.address));
+    const addresses = list.map((a) => a.address);
+    const orderKey = addresses.join("\0");
+    if (orderKey !== this.lastAgentOrderKey) {
+      setAgentOrder(addresses);
+      this.lastAgentOrderKey = orderKey;
+    }
 
     const leads = leadPanes(panes());
     const tabs = new Map(spaces().flatMap((s) => s.tabs).map((tab) => [tab.id, tab]));
@@ -273,10 +319,15 @@ export default class PlusAgents extends View {
       if (detail.get(a.address) == null && seen[`${a.space_name}\u0000`] > 1) detail.set(a.address, label(a));
     }
 
+    const isHelperFolded = (addr) => {
+      if (this.helperFoldOverrides.has(addr)) return this.helperFoldOverrides.get(addr);
+      return safeLayoutOptions().helpers === "folded";
+    };
+
     const fold = (a, subs) => {
       const sts = subs.map((s) => kidStatus(s.t, this.listed));
       const top = sts.reduce((m, s) => ((RANK[s] ?? 0) > (RANK[m] ?? 0) ? s : m), null);
-      const open = !this.folded.has(a.address);
+      const open = !isHelperFolded(a.address);
       return div()
         .id(`fold-${a.address}`)
         .h(18)
@@ -291,7 +342,7 @@ export default class PlusAgents extends View {
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_click((_e, cx) => {
           cx.stop_propagation();
-          open ? this.folded.add(a.address) : this.folded.delete(a.address);
+          this.helperFoldOverrides.set(a.address, open);
           cx.notify();
         })
         .child(svg(`mods/plus-agents/assets/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none())
@@ -427,9 +478,9 @@ export default class PlusAgents extends View {
     };
 
     const withKids = (a, i) => {
-      const subs = collapsed ? [] : this.tree(all, a.address);
+      const subs = treeByAddr.get(a.address) ?? [];
       const r = row(a, i, subs);
-      if (this.folded.has(a.address)) return [r];
+      if (isHelperFolded(a.address)) return [r];
       return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority))];
     };
 
@@ -517,7 +568,7 @@ export default class PlusAgents extends View {
                 .text_color(t.dim)
                 .cursor_pointer()
                 .hover((s) => s.text_color(t.foreground))
-                .on_click(toggleSidebar)
+                .on_click(toggleSidebarSheet)
                 .child("»"),
             ),
         ),

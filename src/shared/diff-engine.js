@@ -1,24 +1,46 @@
-const untab = (text) =>
-  String(text ?? "").replace(/[^\t]*\t/g, (s) => s.slice(0, -1).padEnd((s.length - 1) - ((s.length - 1) % 4) + 4));
+import { lruSet } from "./perf-guard.js";
+
+function untab(text) {
+  let tab = text.indexOf("\t");
+  if (tab === -1) return text;
+  let out = "";
+  let start = 0;
+  while (tab !== -1) {
+    const chunk = text.slice(start, tab);
+    out += chunk + " ".repeat(4 - (chunk.length % 4));
+    start = tab + 1;
+    tab = text.indexOf("\t", start);
+  }
+  return out + text.slice(start);
+}
 
 const HUNK_RE = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@(.*)$/;
 
-export function parseUnifiedDiff(rawDiffText) {
-  const lines = String(rawDiffText ?? "").replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n");
+export function parseUnifiedDiff(rawDiffText, { maxBytes = 600000, maxLines = 6000 } = {}) {
+  const text = String(rawDiffText ?? "");
+  const cutAt = text.length > maxBytes ? text.slice(0, maxBytes).lastIndexOf("\n") + 1 : text.length;
+  const lines = text.slice(0, cutAt).replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n");
   const hunks = [];
+  let truncated = cutAt < text.length;
+  let rowCount = 0;
   let current = null;
   let oldNo = 0;
   let newNo = 0;
 
   for (const raw of lines) {
     if (raw.startsWith("@@")) {
-      const m = HUNK_RE.exec(raw);
+      const header = raw.length > 4000 ? raw.slice(0, 4000) + "…" : raw;
+      const m = HUNK_RE.exec(header);
       if (m) {
+        if (rowCount >= maxLines) {
+          truncated = true;
+          break;
+        }
         oldNo = Number(m[1]);
         newNo = Number(m[3]);
         current = {
           index: hunks.length,
-          header: raw,
+          header,
           oldStart: oldNo,
           oldLines: m[2] !== undefined ? Number(m[2]) : 1,
           newStart: newNo,
@@ -27,6 +49,10 @@ export function parseUnifiedDiff(rawDiffText) {
           rawLines: [],
           rows: [],
         };
+        if (header !== raw) {
+          current.rawHeader = raw;
+          truncated = true;
+        }
         hunks.push(current);
         continue;
       }
@@ -38,8 +64,19 @@ export function parseUnifiedDiff(rawDiffText) {
     }
     const kind = raw[0];
     if (kind === "-" || kind === "+" || kind === " ") {
+      if (rowCount >= maxLines) {
+        current.truncated = true;
+        truncated = true;
+        break;
+      }
+      rowCount++;
+      // Keep the original patch line for hunk actions even when the display is shortened.
       current.rawLines.push(raw);
-      const text = untab(raw.slice(1));
+      let text = untab(raw.slice(1, 4001));
+      if (raw.length > 4001 || text.length > 4000) {
+        text = text.slice(0, 4000) + "…";
+        truncated = true;
+      }
       if (kind === "-") {
         current.rows.push({ kind: "-", oldNo: oldNo++, newNo: null, text, raw });
       } else if (kind === "+") {
@@ -49,6 +86,11 @@ export function parseUnifiedDiff(rawDiffText) {
       }
     }
   }
+  if (cutAt < text.length && current) {
+    const missingRows = oldNo - current.oldStart < current.oldLines || newNo - current.newStart < current.newLines;
+    if (missingRows || text.startsWith("\\ No newline at end of file", cutAt)) current.truncated = true;
+  }
+  hunks.truncated = truncated;
   return hunks;
 }
 
@@ -71,6 +113,12 @@ function mergeSpans(tokens, flags) {
 }
 
 export function computeIntraLineTokens(delText, addText) {
+  if (delText.length > 280 || addText.length > 280) {
+    return {
+      left: delText ? [{ text: delText, changed: true }] : [],
+      right: addText ? [{ text: addText, changed: true }] : [],
+    };
+  }
   if (delText === addText) {
     return {
       left: delText ? [{ text: delText, changed: false }] : [],
@@ -79,35 +127,39 @@ export function computeIntraLineTokens(delText, addText) {
   }
   const a = tokenizeWords(delText);
   const b = tokenizeWords(addText);
-  if (a.length > 160 || b.length > 160 || a.length === 0 || b.length === 0) {
-    return {
-      left: delText ? [{ text: delText, changed: true }] : [],
-      right: addText ? [{ text: addText, changed: true }] : [],
-    };
+  let start = 0;
+  let endA = a.length;
+  let endB = b.length;
+  while (start < endA && start < endB && a[start] === b[start]) start++;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+    endA--;
+    endB--;
   }
-  const n = a.length;
-  const m = b.length;
-  const dp = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
-  for (let i = n - 1; i >= 0; i--) {
-    for (let j = m - 1; j >= 0; j--) {
-      if (a[i] === b[j]) dp[i][j] = dp[i + 1][j + 1] + 1;
-      else dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
+  const leftChanged = new Array(a.length).fill(false).fill(true, start, endA);
+  const rightChanged = new Array(b.length).fill(false).fill(true, start, endB);
+  const n = endA - start;
+  const m = endB - start;
+  if (n > 0 && m > 0 && n <= 96 && m <= 96) {
+    const dp = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+    for (let i = n - 1; i >= 0; i--) {
+      for (let j = m - 1; j >= 0; j--) {
+        if (a[start + i] === b[start + j]) dp[i][j] = dp[i + 1][j + 1] + 1;
+        else dp[i][j] = Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
     }
-  }
-  const leftChanged = new Array(n).fill(true);
-  const rightChanged = new Array(m).fill(true);
-  let i = 0;
-  let j = 0;
-  while (i < n && j < m) {
-    if (a[i] === b[j]) {
-      leftChanged[i] = false;
-      rightChanged[j] = false;
-      i++;
-      j++;
-    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-      i++;
-    } else {
-      j++;
+    let i = 0;
+    let j = 0;
+    while (i < n && j < m) {
+      if (a[start + i] === b[start + j]) {
+        leftChanged[start + i] = false;
+        rightChanged[start + j] = false;
+        i++;
+        j++;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        i++;
+      } else {
+        j++;
+      }
     }
   }
   return {
@@ -116,8 +168,9 @@ export function computeIntraLineTokens(delText, addText) {
   };
 }
 
-export function buildSideBySideRows(hunks) {
+export function buildSideBySideRows(hunks, { maxIntraLines = 220 } = {}) {
   const out = [];
+  let intraCount = 0;
   for (const hunk of hunks) {
     out.push({ type: "hunk", hunk });
     const rows = hunk.rows;
@@ -150,7 +203,8 @@ export function buildSideBySideRows(hunks) {
         const a = adds[k] ?? null;
         let leftTokens = null;
         let rightTokens = null;
-        if (d && a) {
+        if (d && a && intraCount < maxIntraLines) {
+          intraCount++;
           const intra = computeIntraLineTokens(d.text, a.text);
           leftTokens = intra.left;
           rightTokens = intra.right;
@@ -167,8 +221,9 @@ export function buildSideBySideRows(hunks) {
   return out;
 }
 
-export function buildUnifiedRows(hunks) {
+export function buildUnifiedRows(hunks, { maxIntraLines = 220 } = {}) {
   const out = [];
+  let intraCount = 0;
   for (const hunk of hunks) {
     out.push({ type: "hunk", hunk });
     const rows = hunk.rows;
@@ -182,15 +237,16 @@ export function buildUnifiedRows(hunks) {
       const dels = [];
       const adds = [];
       while (i < rows.length && rows[i].kind === "-") {
-        dels.push({ ...rows[i] });
+        dels.push({ ...rows[i], tokens: null });
         i++;
       }
       while (i < rows.length && rows[i].kind === "+") {
-        adds.push({ ...rows[i] });
+        adds.push({ ...rows[i], tokens: null });
         i++;
       }
       const paired = Math.min(dels.length, adds.length);
-      for (let k = 0; k < paired; k++) {
+      for (let k = 0; k < paired && intraCount < maxIntraLines; k++) {
+        intraCount++;
         const intra = computeIntraLineTokens(dels[k].text, adds[k].text);
         dels[k].tokens = intra.left;
         adds[k].tokens = intra.right;
@@ -208,17 +264,23 @@ export function buildHunkPatch(fileRelPath, hunk) {
     `diff --git a/${clean} b/${clean}`,
     `--- a/${clean}`,
     `+++ b/${clean}`,
-    hunk.header,
+    hunk.rawHeader ?? hunk.header,
     ...hunk.rawLines,
   ];
   return lines.join("\n") + "\n";
 }
 
 const SYNTAX_RE = /\/\/.*$|#.*$|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b(?:const|let|var|function|return|if|else|for|while|switch|case|break|continue|import|export|from|default|class|extends|async|await|try|catch|finally|throw|new|typeof|true|false|null|undefined|fn|pub|struct|enum|impl|match|use|mod|def|elif|with|as|in|not|and|or)\b|\b\d+(?:\.\d+)?\b/gm;
+const SYNTAX_CACHE = new Map();
 
 export function tokenizeCodeSyntax(text) {
   if (!text) return [{ text: " ", role: "plain" }];
   if (text.length > 500) return [{ text, role: "plain" }];
+  const cached = SYNTAX_CACHE.get(text);
+  if (cached) {
+    lruSet(SYNTAX_CACHE, text, cached, 800);
+    return cached;
+  }
   const spans = [];
   let last = 0;
   SYNTAX_RE.lastIndex = 0;
@@ -234,5 +296,6 @@ export function tokenizeCodeSyntax(text) {
     last = m.index + tok.length;
   }
   if (last < text.length) spans.push({ text: text.slice(last), role: "plain" });
-  return spans.length ? spans : [{ text: " ", role: "plain" }];
+  lruSet(SYNTAX_CACHE, text, spans, 800);
+  return spans;
 }

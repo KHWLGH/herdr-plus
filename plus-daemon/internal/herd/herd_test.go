@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -173,7 +174,7 @@ func (m *mockSidecar) RemovePortForward(_ context.Context, slot int) error {
 
 type mockHC struct {
 	machines []reconciler.HCMachineInfo
-	logins   []string
+	logins   chan string
 	removed  []string
 }
 
@@ -185,7 +186,9 @@ func (m *mockHC) AddMachineVia(_ context.Context, name, via string) error {
 	return nil
 }
 func (m *mockHC) LoginMachine(_ context.Context, name string) error {
-	m.logins = append(m.logins, name)
+	if m.logins != nil {
+		m.logins <- name
+	}
 	return nil
 }
 func (m *mockHC) RemoveMachine(_ context.Context, name string) error {
@@ -193,10 +196,111 @@ func (m *mockHC) RemoveMachine(_ context.Context, name string) error {
 	return nil
 }
 
+type blockingProbe struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (p blockingProbe) HelloAndVerify(ctx context.Context, _ int, _ string) (*shim.HelloMeta, error) {
+	close(p.started)
+	select {
+	case <-p.release:
+		return &shim.HelloMeta{SuggestedAlias: "remote", MountPolicy: identity.PolicyFullMesh}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestSnapshotPeersDuringSlowProbe(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg, err := identity.InitNewHerd("local", identity.PolicyFullMesh, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := &mockSidecar{cands: []peercenter.Candidate{{NodeID: "remote", Role: "desktop", VIP: "10.1.0.2"}}}
+	probe := blockingProbe{started: make(chan struct{}), release: make(chan struct{})}
+	hc := &mockHC{}
+	rec := reconciler.NewReconciler(t.TempDir(), cfg, "plus-daemon", sc, probe, hc, nil, nil)
+	if err := rec.ReconcileTick(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	tickDone := make(chan struct{})
+	go func() {
+		defer close(tickDone)
+		_ = rec.ReconcileTick(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-tickDone
+	}()
+	select {
+	case <-probe.started:
+	case <-time.After(time.Second):
+		t.Fatal("reconcile tick did not start probing")
+	}
+
+	snapshot := make(chan []reconciler.ManagedPeer, 1)
+	go func() {
+		peers, _ := rec.SnapshotPeers()
+		snapshot <- peers
+	}()
+	select {
+	case peers := <-snapshot:
+		if len(peers) != 1 || peers[0].NodeID != "remote" {
+			t.Fatalf("unexpected peer snapshot: %+v", peers)
+		}
+	case <-time.After(50 * time.Millisecond):
+		t.Fatal("SnapshotPeers blocked for at least 50 ms during HelloAndVerify")
+	}
+
+	revoked := make(chan struct{})
+	go func() {
+		rec.HandleExternalCRL(ctx, []string{"remote"})
+		close(revoked)
+	}()
+	select {
+	case <-revoked:
+	case <-time.After(time.Second):
+		t.Fatal("revocation blocked during HelloAndVerify")
+	}
+	close(probe.release)
+	<-tickDone
+	peers, _ := rec.SnapshotPeers()
+	if peers[0].State != reconciler.StateRevoked || peers[0].RegisteredHC || len(hc.machines) != 0 || len(sc.forwards) != 0 {
+		t.Fatalf("late probe restored revoked peer or its connections: %+v", peers[0])
+	}
+}
+
 func TestEndToEndShimProbeDialAndReconcilerHysteresis(t *testing.T) {
 	ctx := context.Background()
 	dirA := t.TempDir()
 	dirB := t.TempDir()
+
+	// The shim checks for an executable before advertising readiness. The echo dial and
+	// mocked machine commands let this test run without an installed herdr-core.
+	t.Setenv("USERPROFILE", dirB)
+	t.Setenv("HOME", dirB)
+	binDir := filepath.Join(dirB, ".herdr", "bin")
+	if err := os.MkdirAll(binDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := "herdr-core"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	if err := os.WriteFile(filepath.Join(binDir, name), fixture, 0755); err != nil {
+		t.Fatal(err)
+	}
 
 	cfgA, err := identity.InitNewHerd("pc-a", identity.PolicyFullMesh, nil)
 	if err != nil {
@@ -237,7 +341,7 @@ func TestEndToEndShimProbeDialAndReconcilerHysteresis(t *testing.T) {
 		}},
 	}
 	// Forward mock slot directly to srvB's port by overriding LocalSlot to portB after discovery
-	hcMock := &mockHC{}
+	hcMock := &mockHC{logins: make(chan string, 1)}
 	probeA := shim.NewProbeClient(cfgA, crlA, nil)
 	rec := reconciler.NewReconciler(dirA, cfgA, `C:\Users\demo\.herdr\bin\plus-daemon.exe`, sc, probeA, hcMock, crlA, nil)
 
@@ -288,9 +392,13 @@ func TestEndToEndShimProbeDialAndReconcilerHysteresis(t *testing.T) {
 		NodeID: cfgB.NodeID, Role: "desktop", Hostname: cfgB.Hostname, VIP: cfgB.VIP, DirectAddr: srvB.Addr(),
 	}}
 	_ = rec.ReconcileTick(ctx)
-	time.Sleep(80 * time.Millisecond)
-	if len(hcMock.logins) != 1 || hcMock.logins[0] != "hp-office-b" {
-		t.Fatalf("expected wake boost `hc machine login hp-office-b`, got %v", hcMock.logins)
+	select {
+	case name := <-hcMock.logins:
+		if name != "hp-office-b" {
+			t.Fatalf("expected wake boost for hp-office-b, got %s", name)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected wake boost `hc machine login hp-office-b`")
 	}
 
 	// Finally, verify signed RevokeCert triggers `hc machine rm`!

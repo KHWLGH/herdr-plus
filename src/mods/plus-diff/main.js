@@ -36,11 +36,22 @@ import {
 } from "./shared/diff-engine.js";
 import { layoutGitGraph, parseGitGraphLog } from "./shared/git-graph.js";
 import { tr, getLang } from "./shared/i18n.js";
+import { withBgSlot } from "./shared/perf-guard.js";
 
 const textOf = (v) => (v && typeof v === "object" ? tr(v.zh, v.en) : v);
 
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 const ROW_H = 22;
+const SIDEBAR_PAGE_SIZE = 150;
+
+async function readGit(args, cwd, on) {
+  const { skipped, value } = await withBgSlot(
+    () => exec("git", [...READ, ...args], { cwd, on, timeout: 12000 }),
+    { maxHoldMs: 13000, label: "diff.git" },
+  );
+  if (skipped) throw new Error(tr("Git 正忙，请重试", "Git is busy. Try again."));
+  return value;
+}
 
 const toMono = (s) => (s ? String(s).replace(/ /g, "\u00A0") : "\u00A0");
 
@@ -58,7 +69,7 @@ function renderFilePathLabel(filePath, t, maxNameW = 135) {
 }
 
 function parseNumstatMap(stdout) {
-  const map = {};
+  const map = Object.create(null);
   for (const line of String(stdout ?? "").split("\0")) {
     const [a, d, ...parts] = line.split("\t");
     if (!parts.length) continue;
@@ -86,6 +97,8 @@ export default class PlusDiff extends View {
     // Working Tree state
     this.staged = [];
     this.unstaged = [];
+    this.totalChanges = 0;
+    this.sidebarFileLimit = SIDEBAR_PAGE_SIZE;
     this.foldStaged = false;
     this.foldUnstaged = false;
     this.workingSelection = null; // { path, section: "staged" | "unstaged" }
@@ -97,6 +110,7 @@ export default class PlusDiff extends View {
     this.graphFilter = "";
     this.graphCommits = [];
     this.graphLayout = [];
+    this.graphStale = true;
     this.selectedCommit = null; // commit object
     this.commitFiles = [];
     this.selectedCommitFile = null;
@@ -228,10 +242,13 @@ export default class PlusDiff extends View {
   }
 
   loadRepo(cx) {
+    this.sidebarFileLimit = SIDEBAR_PAGE_SIZE;
+    this.graphStale = true;
     const p = props() ?? {};
     const space = this.resolveSpace();
     this.spaceId = space?.id ?? null;
-    this.on = space?.machine ?? null;
+    const on = space?.machine ?? null;
+    this.on = on;
     const folder = p.root || effectiveSpaceFolder(space, panes());
     if (!folder) {
       this.error = { zh: "当前工作区没有关联目录", en: "Current workspace has no linked folder" };
@@ -241,14 +258,18 @@ export default class PlusDiff extends View {
     this.error = null;
     cx.spawn(async (cx) => {
       try {
-        const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd: folder, on: this.on });
+        const top = await readGit(["rev-parse", "--show-toplevel"], folder, on);
         if (top.code !== 0) {
           this.root = null;
           this.error = { zh: "当前目录不是 Git 仓库", en: "Current directory is not a Git repository" };
           return;
         }
         this.root = toSlash(top.stdout.trim());
-        await Promise.all([this.refreshWorking(cx), this.refreshGraph(cx)]);
+        if (this.tab === "graph") {
+          await Promise.all([this.refreshWorking(cx), this.refreshGraph(cx)]);
+        } else {
+          await this.refreshWorking(cx);
+        }
         await this.loadActiveDiff(cx);
       } catch (e) {
         this.error = String(e.message ?? e);
@@ -261,7 +282,8 @@ export default class PlusDiff extends View {
 
   async refreshWorking(cx) {
     if (!this.root) return;
-    const git = (args) => exec("git", [...READ, ...args], { cwd: this.root, on: this.on });
+    const { root, on } = this;
+    const git = (args) => readGit(args, root, on);
 
     const br = await git(["symbolic-ref", "--short", "-q", "HEAD"]).catch(() => null);
     this.branch = br?.code === 0 ? br.stdout.trim() : { zh: "(游离 HEAD)", en: "(Detached HEAD)" };
@@ -277,13 +299,6 @@ export default class PlusDiff extends View {
 
     const st = await git(["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
     if (st.code !== 0) throw new Error(st.stderr);
-
-    const [stagedRes, unstagedRes] = await Promise.all([
-      git(["diff", "--cached", "--numstat", "-z", "--no-renames"]),
-      git(["diff", "--numstat", "-z", "--no-renames"]),
-    ]);
-    const stagedStats = stagedRes.code === 0 ? parseNumstatMap(stagedRes.stdout) : {};
-    const unstagedStats = unstagedRes.code === 0 ? parseNumstatMap(unstagedRes.stdout) : {};
 
     const tokens = st.stdout.split("\0");
     const staged = [];
@@ -302,17 +317,28 @@ export default class PlusDiff extends View {
         continue;
       }
       if (xy[0] !== " " && xy[0] !== "?") {
-        const s = stagedStats[path] ?? { add: 0, del: 0, binary: false };
-        staged.push({ path, status: xy[0], fresh: false, ...s });
+        staged.push({ path, status: xy[0], fresh: false, add: 0, del: 0, binary: false });
       }
       if (xy[1] !== " ") {
-        const s = unstagedStats[path] ?? { add: 0, del: 0, binary: false };
-        unstaged.push({ path, status: xy[1], fresh: false, ...s });
+        unstaged.push({ path, status: xy[1], fresh: false, add: 0, del: 0, binary: false });
+      }
+    }
+
+    const [stagedRes, unstagedRes] = await Promise.all([
+      staged.length ? git(["diff", "--cached", "--numstat", "-z", "--no-renames"]) : null,
+      unstaged.some((f) => !f.fresh) ? git(["diff", "--numstat", "-z", "--no-renames"]) : null,
+    ]);
+    for (const [files, res] of [[staged, stagedRes], [unstaged, unstagedRes]]) {
+      if (res?.code !== 0) continue;
+      const stats = parseNumstatMap(res.stdout);
+      for (const file of files) {
+        if (!file.fresh && stats[file.path]) Object.assign(file, stats[file.path]);
       }
     }
 
     this.staged = staged;
     this.unstaged = unstaged;
+    this.totalChanges = uniquePaths.size;
 
     if (this.spaceId) {
       const curCounts = shared("plus.changes.counts") ?? {};
@@ -336,7 +362,6 @@ export default class PlusDiff extends View {
   async refreshGraph(cx) {
     if (!this.root) return;
     const args = [
-      ...READ,
       "log",
       ...(this.graphAllBranches ? ["--all"] : []),
       "--topo-order",
@@ -345,7 +370,7 @@ export default class PlusDiff extends View {
       "--format=%H%x09%h%x09%P%x09%D%x09%an%x09%cr%x09%s",
       ...(this.historyPath && this.historyPath !== "." ? ["--", this.historyPath] : []),
     ];
-    const r = await exec("git", args, { cwd: this.root, on: this.on }).catch(() => null);
+    const r = await readGit(args, this.root, this.on).catch(() => null);
     if (!r || r.code !== 0) {
       this.graphCommits = [];
       this.graphLayout = [];
@@ -371,11 +396,13 @@ export default class PlusDiff extends View {
       this.commitFiles = [];
       this.selectedCommitFile = null;
     }
+    this.graphStale = false;
   }
 
   async loadCommitFiles(sha) {
     if (!this.root || !sha) return;
-    const git = (args) => exec("git", [...READ, ...args], { cwd: this.root, on: this.on });
+    const { root, on } = this;
+    const git = (args) => readGit(args, root, on);
     const [ns, st] = await Promise.all([
       git(["diff-tree", "--no-commit-id", "--numstat", "-z", "-r", "--root", sha]),
       git(["diff-tree", "--no-commit-id", "--name-status", "-z", "-r", "--root", sha]),
@@ -470,6 +497,7 @@ export default class PlusDiff extends View {
       cx.notify();
 
       let rawDiff = "";
+      let sourceTruncated = false;
       if (this.tab === "working" && fileObj.fresh) {
         const text = await readTextFile(`${this.root}/${fileObj.path}`, { on: this.on }).catch(() => null);
         if (this.diffGen !== gen) return;
@@ -487,8 +515,10 @@ export default class PlusDiff extends View {
           this.uniRows = [];
           return;
         }
-        const lines = text.slice(0, 400000).replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n");
-        fileObj.add = lines.length;
+        sourceTruncated = text.length > 400000;
+        const preview = text.slice(0, 400000).replace(/\r\n/g, "\n").replace(/\n$/, "");
+        const lines = preview.split("\n", 6001);
+        fileObj.add = lines.length < 6001 ? lines.length : preview.length - preview.replace(/\n/g, "").length + 1;
         rawDiff = `@@ -0,0 +1,${lines.length} @@\n` + lines.map((l) => `+${l}`).join("\n");
       } else {
         const flags = ["--no-ext-diff", "--no-textconv", "--no-color", this.fullContext ? "-U9999" : "-U3"];
@@ -496,28 +526,34 @@ export default class PlusDiff extends View {
         if (this.tab === "working") {
           args =
             this.workingSelection.section === "staged"
-              ? [...READ, "diff", "--cached", ...flags, "--", targetFile]
-              : [...READ, "diff", ...flags, "--", targetFile];
+              ? ["diff", "--cached", ...flags, "--", targetFile]
+              : ["diff", ...flags, "--", targetFile];
         } else {
-          args = [...READ, "diff-tree", "--no-commit-id", "-p", "--root", ...flags, this.selectedCommit.sha, "--", targetFile];
+          args = ["diff-tree", "--no-commit-id", "-p", "--root", ...flags, this.selectedCommit.sha, "--", targetFile];
         }
-        const r = await exec("git", args, { cwd: this.root, on: this.on });
+        const r = await readGit(args, this.root, this.on);
         if (this.diffGen !== gen) return;
         if (r.code !== 0) throw new Error(r.stderr || r.stdout);
         rawDiff = r.stdout;
       }
 
       const hunks = parseUnifiedDiff(rawDiff);
+      if (sourceTruncated) hunks.truncated = true;
       this.hunks = hunks;
+      this.sideRows = null;
+      this.uniRows = null;
       if (!hunks.length) {
         this.sideRows = [];
         this.uniRows = [];
-        this.diffMessage = fileObj.binary
-          ? { zh: "二进制文件已修改", en: "Binary file changed" }
-          : { zh: "无文本差异", en: "No text diff" };
+        if (!hunks.truncated) {
+          this.diffMessage = fileObj.binary
+            ? { zh: "二进制文件已修改", en: "Binary file changed" }
+            : { zh: "无文本差异", en: "No text diff" };
+        }
+      } else if (this.viewMode === "split" && this.panelWidth >= 520) {
+        this.ensureSideRows();
       } else {
-        this.sideRows = buildSideBySideRows(hunks);
-        this.uniRows = buildUnifiedRows(hunks);
+        this.ensureUniRows();
       }
     } catch (e) {
       if (this.diffGen !== gen) return;
@@ -533,6 +569,14 @@ export default class PlusDiff extends View {
     }
   }
 
+  ensureSideRows() {
+    return (this.sideRows ??= this.hunks.length ? buildSideBySideRows(this.hunks) : []);
+  }
+
+  ensureUniRows() {
+    return (this.uniRows ??= this.hunks.length ? buildUnifiedRows(this.hunks) : []);
+  }
+
   activeFilePath() {
     return this.tab === "working" ? this.workingSelection?.path ?? null : this.selectedCommitFile ?? null;
   }
@@ -543,7 +587,7 @@ export default class PlusDiff extends View {
     if (!fromRender) cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const r = await exec("git", args, { cwd: this.root, on: this.on });
+        const r = await exec("git", args, { cwd: this.root, on: this.on, timeout: 20000 });
         if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
         await this.refreshWorking(cx);
         await this.loadActiveDiff(cx);
@@ -564,13 +608,13 @@ export default class PlusDiff extends View {
     cx.spawn(async (cx) => {
       try {
         if (payload.all) {
-          const r = await exec("git", ["checkout", "--", "."], { cwd: this.root, on: this.on });
+          const r = await exec("git", ["checkout", "--", "."], { cwd: this.root, on: this.on, timeout: 20000 });
           if (r.code !== 0) throw new Error(r.stderr || r.stdout);
-          await exec("git", ["clean", "-fd"], { cwd: this.root, on: this.on });
+          await exec("git", ["clean", "-fd"], { cwd: this.root, on: this.on, timeout: 20000 });
         } else if (payload.fresh) {
-          await exec("git", ["clean", "-f", "--", payload.path], { cwd: this.root, on: this.on });
+          await exec("git", ["clean", "-f", "--", payload.path], { cwd: this.root, on: this.on, timeout: 20000 });
         } else {
-          const r = await exec("git", ["checkout", "--", payload.path], { cwd: this.root, on: this.on });
+          const r = await exec("git", ["checkout", "--", payload.path], { cwd: this.root, on: this.on, timeout: 20000 });
           if (r.code !== 0) throw new Error(r.stderr || r.stdout);
         }
         await this.refreshWorking(cx);
@@ -595,13 +639,15 @@ export default class PlusDiff extends View {
       try {
         const steps = hasStaged ? [["commit", "-m", msg]] : [["add", "-A"], ["commit", "-m", msg]];
         for (const args of steps) {
-          const r = await exec("git", args, { cwd: this.root, on: this.on });
+          const r = await exec("git", args, { cwd: this.root, on: this.on, timeout: 20000 });
           if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
         }
         this.commitMsg = "";
         this.commitInput.set_value("");
         notify({ title: tr("Git 提交成功", "Git commit succeeded"), body: msg, level: "success", timeout: 2500 });
-        await Promise.all([this.refreshWorking(cx), this.refreshGraph(cx)]);
+        this.graphStale = true;
+        await this.refreshWorking(cx);
+        if (this.tab === "graph") await this.refreshGraph(cx);
         await this.loadActiveDiff(cx);
         bumpGitState();
       } catch (e) {
@@ -615,7 +661,7 @@ export default class PlusDiff extends View {
 
   applyHunkOp(hunk, op, cx, { fromRender = false } = {}) {
     const targetFile = this.workingSelection?.path;
-    if (!targetFile || !this.root || this.busy) return;
+    if (!targetFile || !this.root || this.busy || hunk.truncated) return;
     this.busy = true;
     if (!fromRender) cx.notify();
     cx.spawn(async (cx) => {
@@ -631,7 +677,7 @@ export default class PlusDiff extends View {
             : op === "unstage"
               ? ["apply", "--cached", "-R", "--unidiff-zero", patchPath]
               : ["apply", "-R", "--unidiff-zero", patchPath];
-        const r = await exec("git", args, { cwd: this.root, on: this.on });
+        const r = await exec("git", args, { cwd: this.root, on: this.on, timeout: 20000 });
         if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
         await this.refreshWorking(cx);
         await this.loadActiveDiff(cx);
@@ -924,7 +970,7 @@ export default class PlusDiff extends View {
   }
 
   renderHunkHeader(hunk, t) {
-    const isWorking = this.tab === "working";
+    const isWorking = this.tab === "working" && !hunk.truncated;
     const fileObj = isWorking
       ? (this.workingSelection?.section === "staged" ? this.staged : this.unstaged).find((f) => f.path === this.workingSelection?.path)
       : null;
@@ -983,7 +1029,7 @@ export default class PlusDiff extends View {
 
   renderDiffBody(t, codeSize) {
     const isSplit = this.viewMode === "split" && this.panelWidth >= 520;
-    const rows = isSplit ? this.sideRows : this.uniRows;
+    const rows = isSplit ? this.ensureSideRows() : this.ensureUniRows();
     const shown = rows.slice(0, this.rowLimit);
     const activeFile = this.activeFilePath();
     const fileComments = this.allRepoComments().filter((c) => c.file === activeFile);
@@ -1160,6 +1206,17 @@ export default class PlusDiff extends View {
       );
     }
 
+    if (this.hunks.truncated) {
+      out.push(
+        div()
+          .px(14)
+          .py(8)
+          .text_size(11)
+          .text_color(t.dim)
+          .child(tr("为保持界面流畅，已截断部分差异。", "Diff truncated to keep the viewer responsive.")),
+      );
+    }
+
     return out;
   }
 
@@ -1167,6 +1224,8 @@ export default class PlusDiff extends View {
     const hasStaged = this.staged.length > 0;
     const hasAny = this.staged.length > 0 || this.unstaged.length > 0;
     const canCommit = Boolean(this.commitMsg.trim() && !this.busy && hasAny);
+    const canShowMore = (!this.foldStaged && this.staged.length > this.sidebarFileLimit) ||
+      (!this.foldUnstaged && this.unstaged.length > this.sidebarFileLimit);
 
     const secHeader = (id, title, count, folded, toggleFn, actions) =>
       h_flex()
@@ -1290,7 +1349,7 @@ export default class PlusDiff extends View {
                     .child(tr("− 全部", "− All")),
                 ]),
               )
-              .when(!this.foldStaged, (x) => x.children(this.staged.map((f) => fileItem(f, "staged")))),
+              .when(!this.foldStaged, (x) => x.children(this.staged.slice(0, this.sidebarFileLimit).map((f) => fileItem(f, "staged")))),
           )
           .when(this.unstaged.length > 0, (el) =>
             el
@@ -1330,7 +1389,25 @@ export default class PlusDiff extends View {
                     .child(tr("+ 全部", "+ All")),
                 ]),
               )
-              .when(!this.foldUnstaged, (x) => x.children(this.unstaged.map((f) => fileItem(f, "unstaged")))),
+              .when(!this.foldUnstaged, (x) => x.children(this.unstaged.slice(0, this.sidebarFileLimit).map((f) => fileItem(f, "unstaged")))),
+          )
+          .when(canShowMore, (el) =>
+            el.child(
+              div()
+                .id("ws-show-more")
+                .px(6)
+                .py(4)
+                .rounded(5)
+                .text_size(11)
+                .text_color(t.accent)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover))
+                .on_click((_e, cx) => {
+                  this.sidebarFileLimit += SIDEBAR_PAGE_SIZE;
+                  cx.notify();
+                })
+                .child(tr("显示更多", "Show more")),
+            ),
           )
           .when(!hasAny, (el) =>
             el.child(div().p(10).text_size(12).text_color(t.dim).child(this.loading ? tr("加载中…", "Loading…") : tr("工作区干净", "Working tree clean"))),
@@ -1815,7 +1892,7 @@ export default class PlusDiff extends View {
       this.executeDiscardFile(discFile, cx, { fromRender: true });
     }
 
-    const totalChanges = new Set([...this.staged.map((f) => f.path), ...this.unstaged.map((f) => f.path)]).size;
+    const totalChanges = this.totalChanges;
     const comments = this.allRepoComments();
     const activeFile = this.activeFilePath();
 
@@ -1915,7 +1992,7 @@ export default class PlusDiff extends View {
                   this.tab = "graph";
                   cx.notify();
                   cx.spawn(async (cx) => {
-                    if (!this.graphCommits.length) await this.refreshGraph(cx).catch(() => {});
+                    if (this.graphStale || !this.graphCommits.length) await this.refreshGraph(cx).catch(() => {});
                     await this.loadActiveDiff(cx);
                   });
                 }),

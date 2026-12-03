@@ -31,6 +31,7 @@ import {
   withAlpha,
 } from "./shared/utils.js";
 import { getLang, tr } from "./shared/i18n.js";
+import { isPanelTabVisible, isWindowVisible, lruSet, withBgSlot } from "./shared/perf-guard.js";
 import { buildInteractiveLaunch } from "./shared/cli-collab.js";
 import {
   AGENT_DEFS,
@@ -50,6 +51,7 @@ const I = (name) => `mods/plus-sessions/assets/${name}.svg`;
 const STARRED_KEY = "plus.sessions.starred";
 const TITLES_KEY = "plus.sessions.titles";
 const ACTION_KEY = "plus.sessions.action";
+const ROW_PAGE_SIZE = 80;
 
 function relativeTime(ms) {
   if (!ms) return "";
@@ -98,6 +100,10 @@ export default class PlusSessions extends View {
     this.sessions = [];
     this.agentStats = AGENT_DEFS.map((a) => ({ ...a, installed: false, count: 0 }));
     this.loading = true;
+    this.loadedOnce = false;
+    this.wasVisible = false;
+    this.rowLimit = ROW_PAGE_SIZE;
+    this.reloading = false;
     this.error = null;
 
     this.selectedIdx = 0;
@@ -122,14 +128,9 @@ export default class PlusSessions extends View {
       cx.timer.after(150, () => this.searchInput.focus());
     }
 
-    // Load sessions immediately without waiting on `hc machine ls`
-    cx.spawn(async (cx) => {
-      await this.reload(cx);
-    });
-    cx.spawn(async (cx) => {
-      await this.loadMachines();
-      cx.notify();
-    });
+    this.wasVisible = this.isVisible() && isWindowVisible();
+    if (this.wasVisible) this.loadInitialData(cx);
+    else this.loading = false;
 
     cx.spawn(async (cx) => {
       for (;;) {
@@ -159,6 +160,7 @@ export default class PlusSessions extends View {
     });
     inp.on("change", (_e, cx) => {
       this.query = inp.value();
+      this.rowLimit = ROW_PAGE_SIZE;
       this.selectedIdx = 0;
       cx.notify();
     });
@@ -176,6 +178,24 @@ export default class PlusSessions extends View {
     });
     inp.on("submit", (_e, cx) => this.commitRename(cx));
     return inp;
+  }
+
+  isVisible() {
+    if (this.isOverlay) return true;
+    if (this.dockedMode) return isPanelTabVisible("sessions");
+    const tab = spaces().find((s) => s.active)?.tabs?.find((t) => t.active);
+    return Boolean(tab && panes().some((p) => p.tab === tab.id && p.mod === "plus-sessions"));
+  }
+
+  loadInitialData(cx) {
+    cx.spawn(async (cx) => {
+      await this.reload(cx);
+    });
+    cx.spawn(async (cx) => {
+      if (!isWindowVisible() || !this.isVisible()) return;
+      await this.loadMachines();
+      cx.notify();
+    });
   }
 
   async loadMachines() {
@@ -206,34 +226,47 @@ export default class PlusSessions extends View {
       const activeAg = this.agentStats.find((a) => a.key === this.agentFilter);
       if (!activeAg || activeAg.count === 0) {
         this.agentFilter = "all";
+        this.rowLimit = ROW_PAGE_SIZE;
       }
     }
   }
 
   async reload(cx) {
+    if (this.reloading) return;
+    if (!isWindowVisible() || !this.isVisible()) {
+      this.loading = false;
+      this.wasVisible = false;
+      return;
+    }
+    this.reloading = true;
     this.loading = true;
     this.error = null;
+    const machine = this.machine;
+    const cache = this.transcriptCache;
     cx.notify();
     try {
       const cwd = this.scope === "workspace" ? this.activeWorkspaceFolder() : "";
-      const res = await listAllSessions({
-        cwd,
-        agent: "",
-        query: "",
-        includeArchived: true,
-        limit: 260,
-        on: this.machine,
-      });
+      const { skipped, value: res } = await withBgSlot(() => {
+        if (!isWindowVisible() || !this.isVisible()) {
+          this.wasVisible = false;
+          return;
+        }
+        if (cache !== this.transcriptCache) return;
+        return listAllSessions({ cwd, agent: "", query: "", includeArchived: true, limit: 260, on: machine });
+      }, { priority: "normal", maxHoldMs: 12000, label: "sessions.list" });
+      if (skipped || !res || cache !== this.transcriptCache) return;
       this.sessions = res.sessions ?? [];
       const byKey = new Map((res.agents ?? []).map((a) => [a.key, a]));
       this.recomputeAgentCounts(byKey);
-      this.loading = false;
-      this.ensureSelectionLoaded(cx);
+      this.loadedOnce = true;
     } catch (e) {
+      if (cache === this.transcriptCache) this.error = String(e?.message ?? e);
+    } finally {
       this.loading = false;
-      this.error = String(e?.message ?? e);
+      this.reloading = false;
+      if (cache !== this.transcriptCache) this.reload(cx);
+      cx.notify();
     }
-    cx.notify();
   }
 
   starredSet() {
@@ -338,21 +371,30 @@ export default class PlusSessions extends View {
     cx?.notify();
   }
 
-  ensureSelectionLoaded(cx) {
-    if (!cx?.spawn) return;
-    const sel = this.currentSession();
+  ensureSelectionLoaded(cx, sel) {
+    if (!cx?.spawn || !isWindowVisible() || !this.isVisible()) return;
+    if (sel === undefined) sel = this.currentSession();
     if (!sel) return;
     const k = sessionKey(sel);
-    if (this.transcriptCache.has(k) || this.loadingDetailKey === k) return;
+    const cache = this.transcriptCache;
+    if (cache.has(k)) {
+      lruSet(cache, k, cache.get(k), 20);
+      return;
+    }
+    if (this.loadingDetailKey !== null) return;
+    const machine = this.machine;
     this.loadingDetailKey = k;
     cx.spawn(async (cx) => {
       try {
-        const detail = await readSessionTranscript(sel, { on: this.machine, maxMessages: 100 });
-        this.transcriptCache.set(k, detail);
-      } catch (e) {
-        this.transcriptCache.set(k, { summary: sel, turns: [], error: String(e?.message ?? e) });
+        if (cache !== this.transcriptCache || !isWindowVisible() || !this.isVisible()) return;
+        const detail = await readSessionTranscript(sel, { on: machine, maxMessages: 100 }).catch((e) => ({
+          summary: sel, turns: [], error: String(e?.message ?? e),
+        }));
+        if (cache === this.transcriptCache && this.sessions.some((s) => sessionKey(s) === k)) {
+          lruSet(cache, k, detail, 20);
+        }
       } finally {
-        if (this.loadingDetailKey === k) this.loadingDetailKey = null;
+        this.loadingDetailKey = null;
         cx.notify();
       }
     });
@@ -646,15 +688,13 @@ export default class PlusSessions extends View {
     }
     if (this.renamingKey) return;
 
-    if (e.key === "down" && list.length) {
-      const next = Math.min(list.length - 1, this.selectedIdx + 1);
+    if ((e.key === "down" || e.key === "up") && list.length) {
+      const next = e.key === "down"
+        ? Math.min(list.length - 1, this.selectedIdx + 1)
+        : Math.max(0, this.selectedIdx - 1);
+      if (next >= this.rowLimit) this.rowLimit = Math.ceil((next + 1) / ROW_PAGE_SIZE) * ROW_PAGE_SIZE;
       this.selectSession(list[next], next, cx, false);
       this.listScroll.scroll_to_item(next);
-      cx.stop_propagation();
-    } else if (e.key === "up" && list.length) {
-      const prev = Math.max(0, this.selectedIdx - 1);
-      this.selectSession(list[prev], prev, cx, false);
-      this.listScroll.scroll_to_item(prev);
       cx.stop_propagation();
     } else if (e.key === "enter" && !this.searchFocused && list[this.selectedIdx]) {
       const place = e.modifiers?.control || e.modifiers?.shift ? "split" : "tab";
@@ -860,6 +900,7 @@ export default class PlusSessions extends View {
               tr("全部项目", "All Projects"),
               (_e, cx) => {
                 this.scope = "all";
+                this.rowLimit = ROW_PAGE_SIZE;
                 this.selectedIdx = 0;
                 cx.notify();
               },
@@ -872,6 +913,7 @@ export default class PlusSessions extends View {
               tr("当前目录", "Current Dir"),
               (_e, cx) => {
                 this.scope = "workspace";
+                this.rowLimit = ROW_PAGE_SIZE;
                 this.selectedIdx = 0;
                 cx.notify();
               },
@@ -889,6 +931,7 @@ export default class PlusSessions extends View {
                 .child(tr("收藏", "Starred")),
               (_e, cx) => {
                 this.starredOnly = !this.starredOnly;
+                this.rowLimit = ROW_PAGE_SIZE;
                 this.selectedIdx = 0;
                 cx.notify();
               },
@@ -901,6 +944,7 @@ export default class PlusSessions extends View {
               tr("含归档", "Archived"),
               (_e, cx) => {
                 this.includeArchived = !this.includeArchived;
+                this.rowLimit = ROW_PAGE_SIZE;
                 this.recomputeAgentCounts();
                 cx.notify();
               },
@@ -914,8 +958,16 @@ export default class PlusSessions extends View {
                   (this.machine ?? null) === m,
                   m ?? tr("本机", "Local"),
                   (_e, cx) => {
+                    if (this.machine === m) return;
                     this.machine = m;
+                    this.rowLimit = ROW_PAGE_SIZE;
+                    this.sessions = [];
+                    this.transcriptCache = new Map();
+                    this.loadedOnce = false;
+                    this.selectedIdx = 0;
+                    this.selectedKey = null;
                     this.reload(cx);
+                    cx.notify();
                   },
                 ),
               ),
@@ -936,6 +988,7 @@ export default class PlusSessions extends View {
                 tr(`全部 (${totalCount})`, `All (${totalCount})`),
                 (_e, cx) => {
                   this.agentFilter = "all";
+                  this.rowLimit = ROW_PAGE_SIZE;
                   this.selectedIdx = 0;
                   cx.notify();
                 },
@@ -955,6 +1008,7 @@ export default class PlusSessions extends View {
                     .child(div().text_size(10.5).text_color(t.muted).child(String(ag.count))),
                   (_e, cx) => {
                     this.agentFilter = on ? "all" : ag.key;
+                    this.rowLimit = ROW_PAGE_SIZE;
                     this.selectedIdx = 0;
                     cx.notify();
                   },
@@ -1586,6 +1640,10 @@ export default class PlusSessions extends View {
   }
 
   render(cx) {
+    const visible = this.isVisible() && isWindowVisible();
+    const becameVisible = visible && !this.wasVisible;
+    this.wasVisible = visible;
+    if (!checking() && becameVisible && !this.loadedOnce) this.loadInitialData(cx);
     if (!checking() && this.lang !== getLang() && !this.rebuildingInput && cx?.spawn) {
       this.rebuildingInput = true;
       cx.spawn(async (cx) => {
@@ -1621,7 +1679,7 @@ export default class PlusSessions extends View {
     const compact = this.isCompact();
     const list = this.visibleSessions();
     const selected = this.currentSession(list);
-    this.ensureSelectionLoaded(cx);
+    if (visible) this.ensureSelectionLoaded(cx, selected);
 
     const listColumn = v_flex()
       .w(compact ? "100%" : 360)
@@ -1653,8 +1711,27 @@ export default class PlusSessions extends View {
           )
           .when(!this.loading && list.length === 0, (el) => el.child(this.renderEmptyHint(t)))
           .children(
-            list.map((s, idx) =>
+            list.slice(0, this.rowLimit).map((s, idx) =>
               this.renderSessionRow(t, s, idx, selected && sessionKey(s) === sessionKey(selected), compact),
+            ),
+          )
+          .when(list.length > this.rowLimit, (el) =>
+            el.child(
+              div()
+                .id("sess-show-more")
+                .mx(8)
+                .px(8)
+                .py(6)
+                .rounded(5)
+                .cursor_pointer()
+                .text_size(12)
+                .text_color(t.muted)
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_click((_e, cx) => {
+                  this.rowLimit += ROW_PAGE_SIZE;
+                  cx.notify();
+                })
+                .child(tr("显示更多", "Show more")),
             ),
           ),
       );

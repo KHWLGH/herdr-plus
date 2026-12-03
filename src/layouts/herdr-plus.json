@@ -1,27 +1,137 @@
 {
   "id": "root",
   "type": "row",
+  "options": {
+    "pane_gaps": {
+      "kind": "choice",
+      "label": "Pane gaps",
+      "description": "Space between split panes.",
+      "default": "off",
+      "choices": [
+        { "value": "off", "label": "Off" },
+        { "value": "4", "label": "4" },
+        { "value": "8", "label": "8" },
+        { "value": "12", "label": "12" }
+      ],
+      "set": {
+        "4": {
+          "sheet": {
+            "background": "chrome",
+            "corners": null,
+            "gap": 4,
+            "divider": null
+          },
+          "main": {
+            "background": "chrome",
+            "content": {
+              "pane": {
+                "gap": 4,
+                "border": { "width": 1, "color": "border" },
+                "corners": { "radii": [11, 11, 11, 11], "outside": "chrome" }
+              }
+            }
+          },
+          "panel": {
+            "background": "background",
+            "corners": { "radii": [11, 11, 11, 11], "outside": "chrome" },
+            "padding": 0
+          }
+        },
+        "8": {
+          "sheet": {
+            "background": "chrome",
+            "corners": null,
+            "gap": 8,
+            "divider": null
+          },
+          "main": {
+            "background": "chrome",
+            "content": {
+              "pane": {
+                "gap": 8,
+                "border": { "width": 1, "color": "border" },
+                "corners": { "radii": [11, 11, 11, 11], "outside": "chrome" }
+              }
+            }
+          },
+          "panel": {
+            "background": "background",
+            "corners": { "radii": [11, 11, 11, 11], "outside": "chrome" },
+            "padding": 0
+          }
+        },
+        "12": {
+          "sheet": {
+            "background": "chrome",
+            "corners": null,
+            "gap": 12,
+            "divider": null
+          },
+          "main": {
+            "background": "chrome",
+            "content": {
+              "pane": {
+                "gap": 12,
+                "border": { "width": 1, "color": "border" },
+                "corners": { "radii": [11, 11, 11, 11], "outside": "chrome" }
+              }
+            }
+          },
+          "panel": {
+            "background": "background",
+            "corners": { "radii": [11, 11, 11, 11], "outside": "chrome" },
+            "padding": 0
+          }
+        }
+      }
+    },
+    "sidebar_button": {
+      "kind": "choice",
+      "label": "Sidebar button",
+      "description": "What clicking the sidebar button does.",
+      "default": "rail",
+      "choices": [
+        { "value": "rail", "label": "Fold to rail" },
+        { "value": "hide", "label": "Hide" }
+      ]
+    },
+    "space_marks": {
+      "kind": "choice",
+      "label": "Space marks",
+      "description": "How spaces are marked in the sidebar.",
+      "default": "letter",
+      "choices": [
+        { "value": "letter", "label": "Letter" },
+        { "value": "color", "label": "Color" }
+      ]
+    },
+    "helpers": {
+      "kind": "choice",
+      "label": "Helpers",
+      "description": "How an agent's helpers start in the agents list. Your own folds are kept.",
+      "default": "show",
+      "choices": [
+        { "value": "show", "label": "Show" },
+        { "value": "folded", "label": "Folded" }
+      ]
+    }
+  },
   "titlebar": "none",
   "traffic_lights": [12, 16],
   "preview": "layouts/herdr-plus.svg",
   "terminal_menu": "plus-menu",
   "link_handlers": ["plus-viewer"],
-  "background": "canvas",
-  "terminal_padding": [14, 12],
-  "divider": {
-    "width": 1,
-    "color": "border"
-  },
+  "background": "chrome",
+  "terminal_padding": [6, 18],
   "children": [
     {
       "id": "sidebar",
       "type": "column",
       "size": {
-        "px": 272
+        "px": 268
       },
       "min": 44,
       "max": 480,
-      "background": "chrome",
       "resizable": false,
       "children": [
         {
@@ -40,7 +150,9 @@
           "type": "column",
           "divider": {
             "width": 1,
-            "color": "border"
+            "color": "border",
+            "hover": "accent",
+            "active": "accent"
           },
           "children": [
             {
@@ -91,7 +203,7 @@
           "id": "tabs",
           "type": "block",
           "size": {
-            "px": 42
+            "px": 46
           },
           "window_drag": true,
           "content": {
@@ -101,90 +213,131 @@
         {
           "id": "work-body",
           "type": "row",
-          "padding": 8,
-          "gap": 8,
+          "resizable": false,
           "children": [
             {
-              "id": "main",
-              "type": "block",
-              "content": {
-                "tab": "active",
-                "pane": {
-                  "gap": 8,
-                  "radius": 10,
-                  "background": "background",
-                  "lone": true,
-                  "border": {
-                    "width": 1,
-                    "color": "border"
-                  },
-                  "focus": {
-                    "width": 1,
-                    "color": "accent"
-                  },
-                  "header": {
-                    "content": {
-                      "mod": "plus-pane"
-                    },
-                    "height": 30,
-                    "position": "top",
-                    "reveal": "always"
-                  }
-                }
-              }
+              "id": "sheet-left-margin",
+              "type": "row",
+              "size": {
+                "px": 8
+              },
+              "hidden": true,
+              "children": []
             },
             {
-              "id": "panel",
-              "type": "column",
-              "hidden": true,
-              "size": {
-                "px": 380
+              "id": "sheet",
+              "type": "row",
+              "background": "background",
+              "corners": {
+                "radii": [11, 11, 11, 11],
+                "outside": "chrome"
               },
-              "min": 280,
-              "max": 920,
+              "divider": {
+                "width": 1,
+                "color": "border"
+              },
               "children": [
                 {
-                  "id": "panel-body",
-                  "type": "stack",
-                  "active": "files",
+                  "id": "main",
+                  "type": "block",
+                  "background": "border",
+                  "content": {
+                    "tab": "active",
+                    "pane": {
+                      "gap": 1,
+                      "background": "background",
+                      "border": {
+                        "width": 1,
+                        "color": "background"
+                      },
+                      "focus": {
+                        "width": 1,
+                        "color": "accent"
+                      },
+                      "focus_lone": false,
+                      "veil": 0.15,
+                      "lone": true,
+                      "header": {
+                        "content": {
+                          "mod": "plus-pane"
+                        },
+                        "program_background": true,
+                        "height": 32
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "panel",
+                  "type": "column",
+                  "hidden": true,
+                  "size": {
+                    "px": 380
+                  },
+                  "min": 280,
+                  "max": 920,
+                  "padding": [1, 0],
                   "children": [
                     {
-                      "id": "files",
-                      "type": "block",
-                      "content": {
-                        "mod": "plus-files"
-                      }
-                    },
-                    {
-                      "id": "changes",
-                      "type": "block",
-                      "content": {
-                        "mod": "plus-changes"
-                      }
-                    },
-                    {
-                      "id": "sessions",
-                      "type": "block",
-                      "content": {
-                        "mod": "plus-sessions",
-                        "props": {
-                          "docked": true
+                      "id": "panel-body",
+                      "type": "stack",
+                      "active": "files",
+                      "children": [
+                        {
+                          "id": "files",
+                          "type": "block",
+                          "content": {
+                            "mod": "plus-files",
+                            "props": {
+                              "bare": true
+                            }
+                          }
+                        },
+                        {
+                          "id": "changes",
+                          "type": "block",
+                          "content": {
+                            "mod": "plus-changes",
+                            "props": {
+                              "bare": true
+                            }
+                          }
+                        },
+                        {
+                          "id": "sessions",
+                          "type": "block",
+                          "content": {
+                            "mod": "plus-sessions",
+                            "props": {
+                              "docked": true,
+                              "bare": true
+                            }
+                          }
+                        },
+                        {
+                          "id": "subagents",
+                          "type": "block",
+                          "content": {
+                            "mod": "plus-subagents",
+                            "props": {
+                              "docked": true,
+                              "bare": true
+                            }
+                          }
                         }
-                      }
-                    },
-                    {
-                      "id": "subagents",
-                      "type": "block",
-                      "content": {
-                        "mod": "plus-subagents",
-                        "props": {
-                          "docked": true
-                        }
-                      }
+                      ]
                     }
                   ]
                 }
               ]
+            },
+            {
+              "id": "sheet-right-margin",
+              "type": "row",
+              "size": {
+                "px": 8
+              },
+              "children": []
             }
           ]
         },

@@ -9,6 +9,7 @@ import {
   terminals,
   theme,
   layout,
+  layoutOptions,
   focused,
   exec,
   hc,
@@ -998,4 +999,125 @@ export function openViewerTabOrPane({ root, file, on = null, line = null, split 
       props: { viewerId: reqId, root, file, on, line },
     });
   }
+}
+
+// =========================================================================
+// Herdr 0.1.19+ Official Sheet Layout Helpers (sidebar rail/hide, program ink)
+// =========================================================================
+
+export const DEFAULT_SIDEBAR_WIDTH = 268;
+export const sidebarExpanded = (width) => typeof width === "number" && width >= 160;
+export const sidebarRailWidth = () => (win()?.platform === "macos" ? 76 : 44);
+
+export function safeLayoutOptions() {
+  try {
+    return typeof layoutOptions === "function" ? (layoutOptions() ?? {}) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function sidebarButtonMode() {
+  return safeLayoutOptions().sidebar_button === "hide" ? "hide" : "rail";
+}
+
+export function sidebarWidthKey(name = shared("layout")) {
+  return JSON.stringify(["sidebar.width", name]);
+}
+
+export function resizeSidebarSheet(px) {
+  run("layout.resize", { id: "sidebar", px });
+}
+
+export function hideSidebarSheet() {
+  run("layout.hide", { id: "sidebar" });
+  run("layout.show", { id: "sheet-left-margin" });
+}
+
+export function showSidebarSheet() {
+  run("layout.show", { id: "sidebar" });
+  run("layout.hide", { id: "sheet-left-margin" });
+}
+
+export function rememberSidebarWidth(root, sidebar) {
+  if (!sidebar || (!sidebar.hidden && sidebarExpanded(sidebar.size?.px))) return;
+  const key = sidebarWidthKey();
+  if (sidebarExpanded(shared(key))) return;
+  const source = root?.cloned_from?.name;
+  const inherited = [
+    sidebar.size?.px,
+    source ? shared(sidebarWidthKey(source)) : null,
+    shared("sidebar.width"),
+  ].find(sidebarExpanded);
+  if (inherited !== undefined) setShared(key, inherited);
+}
+
+export function toggleSidebarSheet() {
+  const root = layout();
+  const sidebar = findLayoutNode(root, "sidebar");
+  if (!sidebar) return;
+  const width = sidebar.size?.px ?? DEFAULT_SIDEBAR_WIDTH;
+  if (sidebar.hidden || !sidebarExpanded(width)) {
+    rememberSidebarWidth(root, sidebar);
+    const remembered = shared(sidebarWidthKey());
+    const nextPx = sidebarExpanded(width)
+      ? width
+      : sidebarExpanded(remembered)
+        ? remembered
+        : DEFAULT_SIDEBAR_WIDTH;
+    setShared("sidebar.collapsed", false);
+    resizeSidebarSheet(nextPx);
+    if (sidebar.hidden) showSidebarSheet();
+    return;
+  }
+  setShared(sidebarWidthKey(), width);
+  setShared("sidebar.width", width);
+  setShared("sidebar.collapsed", true);
+  if (sidebarButtonMode() === "hide") hideSidebarSheet();
+  else resizeSidebarSheet(sidebarRailWidth());
+}
+
+export function inkOnHex(hex) {
+  const s = String(hex ?? "");
+  if (!s.startsWith("#") || s.length < 7) return "#ffffff";
+  const lin = (v) => {
+    const c = v / 255;
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  };
+  const [r, g, b] = [1, 3, 5].map((i) => lin(parseInt(s.slice(i, i + 2), 16)));
+  const light = 0.2126 * r + 0.7152 * g + 0.722 * b;
+  return (light + 0.05) / 0.05 >= 1.05 / (light + 0.05) ? "#000000" : "#ffffff";
+}
+
+export function mixHex(background, foreground, weight) {
+  const bg = String(background ?? "");
+  const fg = String(foreground ?? "");
+  if (!bg.startsWith("#") || bg.length < 7 || !fg.startsWith("#") || fg.length < 7) return foreground;
+  return (
+    "#" +
+    [1, 3, 5]
+      .map((i) => {
+        const base = parseInt(bg.slice(i, i + 2), 16);
+        const ink = parseInt(fg.slice(i, i + 2), 16);
+        return Math.round(base + (ink - base) * weight)
+          .toString(16)
+          .padStart(2, "0");
+      })
+      .join("")
+  );
+}
+
+export function programThemeInk(baseTheme, background) {
+  const fg = inkOnHex(background);
+  return {
+    ...baseTheme,
+    foreground: fg,
+    muted: fg,
+    dim: mixHex(background, fg, 0.78),
+    hover: mixHex(background, fg, 0.12),
+    accent: fg,
+    working: fg,
+    blocked: fg,
+    done: fg,
+  };
 }

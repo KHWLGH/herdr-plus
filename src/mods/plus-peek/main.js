@@ -18,6 +18,7 @@ import {
 import { openSubagentPeek, resolvePeekBackdrop, shortPath, withAlpha } from "./shared/utils.js";
 import { reviewBlockedSubagentInstant } from "./shared/cli-collab.js";
 import { tr } from "./shared/i18n.js";
+import { backoffMultiplier, isWindowVisible } from "./shared/perf-guard.js";
 
 const I = (name) => `mods/plus-peek/assets/${name}.svg`;
 
@@ -70,7 +71,10 @@ export default class PlusPeek extends View {
     this.busyAction = false;
     if (checking()) return;
     // Keep status/title synced smoothly even if terminal updates quietly
-    cx.timer.every(2500, (cx) => cx.notify());
+    cx.timer.every(5000, (cx) => {
+      if (!isWindowVisible() || backoffMultiplier() >= 5) return;
+      cx.notify();
+    });
   }
 
   keepSpace(terminal, parent, allSpaces, allPanes, allTerms) {

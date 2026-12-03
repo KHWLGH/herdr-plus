@@ -1,6 +1,7 @@
 package reconciler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -165,17 +166,22 @@ func (e ExecHCRunner) RemoveMachine(ctx context.Context, name string) error {
 
 // Reconciler implements the 6-state anti-flap hysteresis loop and idempotent `hc machine` orchestration.
 type Reconciler struct {
-	mu           sync.Mutex
-	stateDir     string
-	cfg          *identity.HerdConfig
-	daemonExe    string
-	peers        map[string]*ManagedPeer
-	mobilePeers  []peercenter.Candidate
-	sidecar      SidecarController
-	probeClient  HerdProbeClient
-	hc           HCRunner
-	crl          *identity.RevocationStore
-	onRevokePeer func(nodeID string)
+	reconcileMu sync.Mutex // Serialize startup and ticks.
+	effectsMu   sync.Mutex // Order forward and registration changes against revocation cleanup.
+	mu          sync.Mutex // Protect peer state and persistence.
+
+	stateDir          string
+	cfg               *identity.HerdConfig
+	daemonExe         string
+	peers             map[string]*ManagedPeer
+	mobilePeers       []peercenter.Candidate
+	sidecar           SidecarController
+	probeClient       HerdProbeClient
+	hc                HCRunner
+	crl               *identity.RevocationStore
+	onRevokePeer      func(nodeID string)
+	peersDirty        bool
+	lastPersistedJSON []byte
 }
 
 func NewReconciler(
@@ -215,29 +221,49 @@ func (r *Reconciler) loadPersistedPeers() {
 	var saved map[string]*ManagedPeer
 	if json.Unmarshal(b, &saved) == nil && saved != nil {
 		r.peers = saved
+		r.lastPersistedJSON = b
 	}
 }
 
 func (r *Reconciler) persistPeersLocked() error {
-	if r.stateDir == "" {
+	if r.stateDir == "" || !r.peersDirty {
 		return nil
-	}
-	if err := os.MkdirAll(r.stateDir, 0700); err != nil {
-		return err
 	}
 	b, err := json.MarshalIndent(r.peers, "", "  ")
 	if err != nil {
+		return err
+	}
+	if bytes.Equal(b, r.lastPersistedJSON) {
+		r.peersDirty = false
+		return nil
+	}
+	if err := os.MkdirAll(r.stateDir, 0700); err != nil {
 		return err
 	}
 	tmp := r.peersFile() + ".tmp"
 	if err := os.WriteFile(tmp, b, 0600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, r.peersFile())
+	if err := os.Rename(tmp, r.peersFile()); err != nil {
+		return err
+	}
+	r.lastPersistedJSON = b
+	r.peersDirty = false
+	return nil
+}
+
+func (r *Reconciler) updatePeerLocked(p *ManagedPeer, next ManagedPeer) {
+	previous := *p
+	previous.SeenStreak, previous.FailStreak = next.SeenStreak, next.FailStreak
+	r.peersDirty = r.peersDirty || previous != next
+	*p = next
 }
 
 // StartupReconcile aligns `peers.json` with `hc machine ls --json` and restores local port forwards.
 func (r *Reconciler) StartupReconcile(ctx context.Context) {
+	r.reconcileMu.Lock()
+	defer r.reconcileMu.Unlock()
+
 	machines, err := r.hc.ListMachines(ctx)
 	hcByName := make(map[string]HCMachineInfo)
 	if err == nil {
@@ -246,28 +272,37 @@ func (r *Reconciler) StartupReconcile(ctx context.Context) {
 		}
 	}
 
+	var revoked, forwards []ManagedPeer
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	for nodeID, p := range r.peers {
-		if r.crl != nil && r.crl.IsRevoked(nodeID) {
-			r.purgeRevokedPeerLocked(ctx, nodeID)
+		if p.State == StateRevoked {
 			continue
 		}
-		if p.Alias != "" {
-			if _, exists := hcByName[p.Alias]; exists {
-				p.RegisteredHC = true
-			} else {
-				p.RegisteredHC = false
-			}
+		if r.crl != nil && r.crl.IsRevoked(nodeID) {
+			revoked = append(revoked, r.markRevokedPeerLocked(nodeID))
+			continue
 		}
-		if p.LocalSlot > 0 && p.VIP != "" {
-			_ = r.sidecar.EnsurePortForward(ctx, p.LocalSlot, p.VIP, p.DirectAddr)
+		next := *p
+		if next.Alias != "" {
+			_, next.RegisteredHC = hcByName[next.Alias]
 		}
-		if p.State == StateMounted || p.State == StateMounting || p.State == StateProbing {
-			p.State = StateDegraded
+		if next.State == StateMounted || next.State == StateMounting || next.State == StateProbing {
+			next.State = StateDegraded
 		}
+		r.updatePeerLocked(p, next)
 	}
+	forwards = r.portForwardsLocked()
+	r.mu.Unlock()
+
+	for _, p := range revoked {
+		r.removeRevokedPeer(ctx, p)
+	}
+	for _, p := range forwards {
+		r.ensurePortForward(ctx, p)
+	}
+	r.mu.Lock()
 	_ = r.persistPeersLocked()
+	r.mu.Unlock()
 }
 
 // IsSteady returns true when all known non-revoked peers are stably MOUNTED or OFFLINE,
@@ -285,32 +320,44 @@ func (r *Reconciler) IsSteady() bool {
 
 func (r *Reconciler) SnapshotPeers() (desktop []ManagedPeer, mobile []peercenter.Candidate) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	for _, p := range r.peers {
 		desktop = append(desktop, *p)
 	}
-	sort.Slice(desktop, func(i, j int) bool { return desktop[i].NodeID < desktop[j].NodeID })
 	mobile = append([]peercenter.Candidate(nil), r.mobilePeers...)
+	r.mu.Unlock()
+	sort.Slice(desktop, func(i, j int) bool { return desktop[i].NodeID < desktop[j].NodeID })
 	return
 }
 
 // HandleExternalCRL immediately purges newly revoked nodes discovered via `:17501` gossip.
 func (r *Reconciler) HandleExternalCRL(ctx context.Context, nodeIDs []string) {
+	revoked := make([]ManagedPeer, 0, len(nodeIDs))
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	for _, id := range nodeIDs {
-		r.purgeRevokedPeerLocked(ctx, id)
+		revoked = append(revoked, r.markRevokedPeerLocked(id))
 	}
+	r.mu.Unlock()
+	for _, p := range revoked {
+		r.removeRevokedPeer(ctx, p)
+	}
+	r.mu.Lock()
 	_ = r.persistPeersLocked()
+	r.mu.Unlock()
 }
 
 // ReconcileTick runs every 2s..5s to synchronize PeerCenter topology, probe health, and hc machines.
 func (r *Reconciler) ReconcileTick(ctx context.Context) error {
+	r.reconcileMu.Lock()
+	defer r.reconcileMu.Unlock()
+
 	restarted, sidecarErr := r.sidecar.EnsureRunning(ctx)
 	if restarted {
 		r.mu.Lock()
-		r.replayAllPortForwardsLocked(ctx)
+		forwards := r.portForwardsLocked()
 		r.mu.Unlock()
+		for _, p := range forwards {
+			r.ensurePortForward(ctx, p)
+		}
 	}
 
 	snapshot, err := r.sidecar.FetchMergedTopology(ctx)
@@ -318,9 +365,9 @@ func (r *Reconciler) ReconcileTick(ctx context.Context) error {
 		return err
 	}
 
+	var revoked, online []ManagedPeer
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.mobilePeers = snapshot.MobilePeers
+	r.mobilePeers = append(r.mobilePeers[:0], snapshot.MobilePeers...)
 
 	seenNow := make(map[string]bool, len(snapshot.DesktopCandidates))
 	for _, cand := range snapshot.DesktopCandidates {
@@ -328,7 +375,9 @@ func (r *Reconciler) ReconcileTick(ctx context.Context) error {
 			continue
 		}
 		if r.crl != nil && r.crl.IsRevoked(cand.NodeID) {
-			r.purgeRevokedPeerLocked(ctx, cand.NodeID)
+			if _, known := r.peers[cand.NodeID]; !known {
+				revoked = append(revoked, ManagedPeer{NodeID: cand.NodeID})
+			}
 			continue
 		}
 		// Stage-2 policy check: server-only hosts never initiate outbound `hc machine add`
@@ -336,41 +385,78 @@ func (r *Reconciler) ReconcileTick(ctx context.Context) error {
 			continue
 		}
 		seenNow[cand.NodeID] = true
-		p := r.ensurePeerSlotLocked(ctx, cand)
-		p.SeenStreak++
-
-		// Up Hysteresis: require 2 consecutive topology sightings before probing
-		if p.State == StateDiscovered && p.SeenStreak < 2 {
-			continue
+		p := r.updateCandidateLocked(cand)
+		if p.State != StateRevoked {
+			online = append(online, *p)
 		}
-		r.advanceOnlinePeerLocked(ctx, p)
 	}
 
 	// Down Hysteresis: degrade after 3 missed cycles (~6s), offline after 15 (~30s).
 	// NEVER call `hc machine rm` on transient network loss!
 	for nodeID, p := range r.peers {
-		if seenNow[nodeID] || p.State == StateRevoked {
+		if p.State == StateRevoked {
 			continue
 		}
-		p.SeenStreak = 0
-		p.FailStreak++
-		if p.FailStreak >= 15 {
-			p.State = StateOffline
-		} else if p.FailStreak >= 3 && p.State == StateMounted {
-			p.State = StateDegraded
+		if r.crl != nil && r.crl.IsRevoked(nodeID) {
+			revoked = append(revoked, r.markRevokedPeerLocked(nodeID))
+			continue
+		}
+		if seenNow[nodeID] {
+			continue
+		}
+		next := *p
+		next.SeenStreak = 0
+		next.FailStreak++
+		if next.FailStreak >= 15 {
+			next.State = StateOffline
+		} else if next.FailStreak >= 3 && next.State == StateMounted {
+			next.State = StateDegraded
+		}
+		r.updatePeerLocked(p, next)
+	}
+	r.mu.Unlock()
+
+	for _, p := range revoked {
+		r.removeRevokedPeer(ctx, p)
+	}
+	for _, p := range online {
+		// Require two consecutive sightings before probing a newly discovered peer.
+		if r.ensurePortForward(ctx, p) && (p.State != StateDiscovered || p.SeenStreak >= 2) {
+			r.advanceOnlinePeer(ctx, p)
 		}
 	}
 
+	r.mu.Lock()
 	_ = r.persistPeersLocked()
+	r.mu.Unlock()
 	return sidecarErr
 }
 
-func (r *Reconciler) replayAllPortForwardsLocked(ctx context.Context) {
+func (r *Reconciler) portForwardsLocked() []ManagedPeer {
+	var forwards []ManagedPeer
 	for _, p := range r.peers {
 		if p.State != StateRevoked && p.LocalSlot > 0 && (p.VIP != "" || p.DirectAddr != "") {
-			_ = r.sidecar.EnsurePortForward(ctx, p.LocalSlot, p.VIP, p.DirectAddr)
+			forwards = append(forwards, *p)
 		}
 	}
+	return forwards
+}
+
+func (r *Reconciler) ensurePortForward(ctx context.Context, p ManagedPeer) bool {
+	r.effectsMu.Lock()
+	defer r.effectsMu.Unlock()
+	r.mu.Lock()
+	active := r.peerActiveLocked(p.NodeID)
+	r.mu.Unlock()
+	if active {
+		_ = r.sidecar.EnsurePortForward(ctx, p.LocalSlot, p.VIP, p.DirectAddr)
+	}
+	return active
+}
+
+func (r *Reconciler) peerActiveLocked(nodeID string) bool {
+	p := r.peers[nodeID]
+	return p != nil && p.State != StateRevoked && (r.crl == nil || !r.crl.IsRevoked(nodeID))
 }
 
 func (r *Reconciler) nextFreeSlotLocked() int {
@@ -388,7 +474,7 @@ func (r *Reconciler) nextFreeSlotLocked() int {
 	return sidecar.SlotPortBase
 }
 
-func (r *Reconciler) ensurePeerSlotLocked(ctx context.Context, cand peercenter.Candidate) *ManagedPeer {
+func (r *Reconciler) updateCandidateLocked(cand peercenter.Candidate) *ManagedPeer {
 	p, ok := r.peers[cand.NodeID]
 	if !ok {
 		p = &ManagedPeer{
@@ -399,22 +485,25 @@ func (r *Reconciler) ensurePeerSlotLocked(ctx context.Context, cand peercenter.C
 			State:     StateDiscovered,
 		}
 		r.peers[cand.NodeID] = p
+		r.peersDirty = true
 	}
-	p.VIP = cand.VIP
-	p.DirectAddr = cand.DirectAddr
-	p.LinkMode = cand.LinkMode
-	p.LatencyMs = cand.LatencyMs
-	p.LossRate = cand.LossRate
-	p.TunnelProto = cand.TunnelProto
-	p.NATType = cand.NATType
-	p.MultiHop = cand.MultiHop
-
-	_ = r.sidecar.EnsurePortForward(ctx, p.LocalSlot, p.VIP, p.DirectAddr)
+	if p.State != StateRevoked {
+		next := *p
+		next.VIP = cand.VIP
+		next.DirectAddr = cand.DirectAddr
+		next.LinkMode = cand.LinkMode
+		next.LatencyMs = cand.LatencyMs
+		next.LossRate = cand.LossRate
+		next.TunnelProto = cand.TunnelProto
+		next.NATType = cand.NATType
+		next.MultiHop = cand.MultiHop
+		next.SeenStreak++
+		r.updatePeerLocked(p, next)
+	}
 	return p
 }
 
-func (r *Reconciler) advanceOnlinePeerLocked(ctx context.Context, p *ManagedPeer) {
-	wasOffline := (p.State == StateOffline || p.State == StateDegraded)
+func (r *Reconciler) advanceOnlinePeer(ctx context.Context, p ManagedPeer) {
 	if p.State != StateMounted {
 		p.State = StateProbing
 	}
@@ -430,38 +519,39 @@ func (r *Reconciler) advanceOnlinePeerLocked(ctx context.Context, p *ManagedPeer
 		} else if !p.RegisteredHC {
 			p.State = StateProbing
 		}
-		return
-	}
-
-	p.FailStreak = 0
-	p.LastError = ""
-	p.LastHealthy = time.Now()
-	p.RemoteAlias = meta.SuggestedAlias
-	p.OSPlatform = meta.OSPlatform
-	p.HCVersion = meta.HCVersion
-	p.MountPolicy = meta.MountPolicy
-
-	if meta.MountPolicy == identity.PolicyControllerOnly {
-		return
-	}
-
-	if !p.RegisteredHC {
-		p.State = StateMounting
-		if err := r.registerWithHerdrCoreLocked(ctx, p, meta.SuggestedAlias); err != nil {
-			p.LastError = err.Error()
-			p.State = StateDegraded
-			return
+	} else {
+		p.FailStreak = 0
+		p.LastError = ""
+		p.LastHealthy = time.Now()
+		p.RemoteAlias = meta.SuggestedAlias
+		p.OSPlatform = meta.OSPlatform
+		p.HCVersion = meta.HCVersion
+		p.MountPolicy = meta.MountPolicy
+		if meta.MountPolicy != identity.PolicyControllerOnly {
+			if !p.RegisteredHC {
+				r.registerOnlinePeer(ctx, p)
+				return
+			}
+			p.State = StateMounted
 		}
-		p.RegisteredHC = true
 	}
+	r.applyPeerOutcome(p)
+}
 
-	p.State = StateMounted
-
-	// Edge-Triggered Wake Boost: clear `herdr-core` long backoff (`30s` / `needs_login` `10m`) within <2s!
-	if wasOffline && p.Alias != "" {
-		alias := p.Alias
-		go r.BoostReconnectIfNeeded(alias)
+func (r *Reconciler) applyPeerOutcome(next ManagedPeer) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.peerActiveLocked(next.NodeID) {
+		return false
 	}
+	p := r.peers[next.NodeID]
+	wasOffline := p.State == StateOffline || p.State == StateDegraded
+	r.updatePeerLocked(p, next)
+
+	if wasOffline && next.State == StateMounted && next.Alias != "" {
+		go r.BoostReconnectIfNeeded(next.Alias)
+	}
+	return true
 }
 
 // BuildViaArg strictly satisfies `herdr-core` Issue #128 / #304 cross-platform `--via` rules:
@@ -500,25 +590,51 @@ func (r *Reconciler) uniqueMachineNameLocked(rawAlias, nodeID string, existing [
 	return fmt.Sprintf("%s-%s", base, shortID)
 }
 
-func (r *Reconciler) registerWithHerdrCoreLocked(ctx context.Context, p *ManagedPeer, rawAlias string) error {
+func (r *Reconciler) registerOnlinePeer(ctx context.Context, p ManagedPeer) {
+	r.mu.Lock()
+	active := r.peerActiveLocked(p.NodeID)
+	r.mu.Unlock()
+	if !active {
+		return
+	}
+
 	existing, _ := r.hc.ListMachines(ctx)
+	machineName := p.Alias
 	// Check if already registered under `dial <nodeID>`
+	alreadyRegistered := false
 	for _, m := range existing {
 		if m.Via && strings.Contains(m.Target, p.NodeID) {
-			p.Alias = m.Name
-			return nil
+			machineName = m.Name
+			alreadyRegistered = true
+			break
 		}
 	}
-	machineName := p.Alias
-	if machineName == "" {
-		machineName = r.uniqueMachineNameLocked(rawAlias, p.NodeID, existing)
+	r.effectsMu.Lock()
+	defer r.effectsMu.Unlock()
+	r.mu.Lock()
+	active = r.peerActiveLocked(p.NodeID)
+	if active && machineName == "" {
+		machineName = r.uniqueMachineNameLocked(p.RemoteAlias, p.NodeID, existing)
 	}
-	viaCmd := r.BuildViaArg(p.NodeID)
-	if err := r.hc.AddMachineVia(ctx, machineName, viaCmd); err != nil {
-		return err
+	r.mu.Unlock()
+	if !active {
+		return
+	}
+	if !alreadyRegistered {
+		if err := r.hc.AddMachineVia(ctx, machineName, r.BuildViaArg(p.NodeID)); err != nil {
+			p.LastError = err.Error()
+			p.State = StateDegraded
+			r.applyPeerOutcome(p)
+			return
+		}
 	}
 	p.Alias = machineName
-	return nil
+	p.RegisteredHC = true
+	p.State = StateMounted
+	if !r.applyPeerOutcome(p) {
+		// Revocation raced with registration and could not see this machine name.
+		_ = r.hc.RemoveMachine(ctx, machineName)
+	}
 }
 
 // BoostReconnectIfNeeded checks `hc machine ls --json` and calls `hc machine login` if stuck in backoff.
@@ -541,21 +657,32 @@ func (r *Reconciler) BoostReconnectIfNeeded(machineName string) {
 	}
 }
 
-// purgeRevokedPeerLocked is ONLY called when a HerdRootKey-signed RevokeCert is verified.
-func (r *Reconciler) purgeRevokedPeerLocked(ctx context.Context, nodeID string) {
-	if r.onRevokePeer != nil {
-		r.onRevokePeer(nodeID)
-	}
+// markRevokedPeerLocked is only called after a signed RevokeCert is verified.
+func (r *Reconciler) markRevokedPeerLocked(nodeID string) ManagedPeer {
 	p, ok := r.peers[nodeID]
 	if !ok || p.State == StateRevoked {
+		return ManagedPeer{NodeID: nodeID}
+	}
+	previous := *p
+	p.RegisteredHC = false
+	p.State = StateRevoked
+	r.peersDirty = true
+	return previous
+}
+
+func (r *Reconciler) removeRevokedPeer(ctx context.Context, p ManagedPeer) {
+	if r.onRevokePeer != nil {
+		r.onRevokePeer(p.NodeID)
+	}
+	if p.LocalSlot <= 0 && !p.RegisteredHC {
 		return
 	}
+	r.effectsMu.Lock()
+	defer r.effectsMu.Unlock()
 	if p.LocalSlot > 0 {
 		_ = r.sidecar.RemovePortForward(ctx, p.LocalSlot)
 	}
 	if p.RegisteredHC && p.Alias != "" {
 		_ = r.hc.RemoveMachine(ctx, p.Alias)
 	}
-	p.RegisteredHC = false
-	p.State = StateRevoked
 }

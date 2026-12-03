@@ -23,6 +23,7 @@ import {
   checking,
 } from "herdr";
 import { getLang, isEn, setLang, tr } from "./shared/i18n.js";
+import { backoffMultiplier, isWindowVisible } from "./shared/perf-guard.js";
 import { withAlpha } from "./shared/utils.js";
 import {
   checkCliCollabSkills,
@@ -117,8 +118,11 @@ export default class PlusSettings extends View {
     this.previews = {};
     this.previewsOf = "";
     this.showData = false;
+    this.asked = null;
+    this.updateChecking = false;
     this.machineList = null;
     this.machineLoading = false;
+    this.lastMachineLoadAt = 0;
     this.machineError = null;
     this.machineBusy = {};
     this.machineResults = {};
@@ -138,16 +142,21 @@ export default class PlusSettings extends View {
       cx.notify();
     });
     cx.timer.every(300, (cx) => {
-      if (!this.asked) return;
-      if (updates().checking) this.asked = Date.now();
-      else if (Date.now() - this.asked >= 3000) this.asked = null;
-      cx.notify();
+      if (!this.asked || !isWindowVisible()) return;
+      const updateChecking = updates().checking;
+      const now = Date.now();
+      if (updateChecking) this.asked = now;
+      else if (now - this.asked >= 3000) this.asked = null;
+      if (updateChecking !== this.updateChecking || this.asked === null) cx.notify();
+      this.updateChecking = updateChecking;
     });
     cx.timer.every(3000, (cx) => {
-      if (this.section !== "machines") return;
+      if (this.section !== "machines" || !isWindowVisible() || this.machineLoading) return;
+      if (Date.now() - this.lastMachineLoadAt < 3000 * backoffMultiplier()) return;
       cx.spawn(async (cx) => {
+        const previous = JSON.stringify(this.machineList);
         await this.loadMachines();
-        cx.notify();
+        if (JSON.stringify(this.machineList) !== previous) cx.notify();
       });
     });
   }
@@ -994,6 +1003,7 @@ export default class PlusSettings extends View {
   async loadMachines() {
     if (this.machineLoading) return;
     this.machineLoading = true;
+    this.lastMachineLoadAt = Date.now();
     try {
       const r = await hc(["machine", "ls", "--json"]);
       if (r.code !== 0) throw new Error(r.stderr || r.stdout || tr("无法读取远程主机列表。", "Failed to load machines."));
@@ -1410,6 +1420,7 @@ export default class PlusSettings extends View {
             ? div().px(12).py(5).text_size(13).text_color(t.ansi2).child(tr("✓ 已是最新", "✓ Up to date"))
             : this.button(t, id, tr("立即检查", "Check now"), (_e, cx) => {
                 this.asked = Date.now();
+                this.updateChecking = updates().checking;
                 run("app.check_updates");
                 cx.notify();
               });

@@ -5,7 +5,7 @@ import { tr } from "./i18n.js";
 
 export const COLLAB_ROLES_KEY = "plus.collab.roles";
 export const COLLAB_SKILL_SYNCED_KEY = "plus.collab.skillSyncedAt";
-export const COLLAB_SKILL_VERSION = 3;
+export const COLLAB_SKILL_VERSION = 4;
 export const COLLAB_SKILL_VER_KEY = "plus.collab.skillVersion";
 export const COLLAB_TPL_SYNCED_KEY = "plus.collab.templatesSyncedAt";
 export const COLLAB_AUTO_REVIEW_KEY = "plus.collab.autoNotifyPlanner";
@@ -266,7 +266,7 @@ function buildDirectRoleLaunchHint(agentObj, role = "executor", { cwdHint = "", 
   const key = normalizeCliKey(agentObj?.key || baseArgv[0] || "");
   const taskFlag = key === "antigravity" ? " -i" : key === "opencode" ? " --prompt" : "";
   const cliPart = `${formatCommandLine(baseArgv)}${taskFlag}`;
-  const labelArg = ` --label role=${role} --label auto_review=planner`;
+  const labelArg = ` --no-notify --label role=${role} --label auto_review=planner`;
   if (windows) {
     return `& "$env:USERPROFILE\\.herdr\\bin\\plus-daemon.exe" spawn --bg --name <short-slug>${cwdHint}${labelArg} -- ${cliPart} "<single-line task>"`;
   }
@@ -307,7 +307,7 @@ export function buildHerdrCollabSkillMd({
     "",
     "## Critical Reliability Rules (Learned from Production Runs)",
     "1. **Theme-Matched Sub-Agent Spawning (`plus-daemon spawn` preferred, `hc run --bg` fallback)**:",
-    "   - Always prefer `plus-daemon spawn` over raw `hc run --bg`: it passes Herdr's live active light/dark terminal palette (`display.fg`/`display.bg`) via `hc connect` from millisecond 0, preventing dark-on-light contrast bugs in Codex/Claude TUIs, and automatically links `--parent $HC_TERMINAL_ID`:",
+    "   - Always prefer `plus-daemon spawn` over raw `hc run --bg`: it passes Herdr's live active light/dark terminal palette (`display.fg`/`display.bg`) via `hc connect` from millisecond 0, defaults to `--no-notify` when `auto_review=planner` is set so `herdr-core` never injects `<hc>... is blocked</hc>` notes into the Planner's input, and automatically links `--parent $HC_TERMINAL_ID`:",
     "     ```powershell",
     `     ${execCmdWin}`,
     ...(explCmdWin ? [`     # Explorer (read-only):`, `     ${explCmdWin}`] : []),
@@ -316,7 +316,7 @@ export function buildHerdrCollabSkillMd({
     "     ```sh",
     `     ${execCmdUnix}`,
     "     ```",
-    "   - If `plus-daemon` is absent on a remote host, fall back to `hc run --bg --name <slug> --cwd <repo> --label role=executor -- <cli-argv> \"<single-line task>\"`.",
+    "   - If `plus-daemon` is absent on a remote host, fall back to `hc run --bg --no-notify --name <slug> --cwd <repo> --label role=executor --label auto_review=planner -- <cli-argv> \"<single-line task>\"`.",
     "2. **Always Use Short Single-Line Launch & Follow-up Prompts (< 350 chars, ZERO line breaks)**:",
     "   - Windows `.cmd`/`.bat` CLI wrappers (`codex.cmd`, `claude.cmd`) **reject any argument containing newlines** (`can't take an argument with a line break`).",
     "   - Large inline pastes (> ~800 chars) into `hc send` can fold into an unsubmitted `[Pasted Content ...]` draft in TUI composers (returning `{\"started\":false,\"status\":\"idle\"}`).",
@@ -577,7 +577,7 @@ export function buildPlannerBootstrapTask({
     "- Reliability & Auto-Review Rules:",
     "  1. Keep every spawn task and `hc send` message **short & single-line (< 350 chars, zero newlines)**. For detailed/multi-file specs, write a scratch markdown file first and pass a 1-line pointer (`\"Read and execute <spec-path>. Stay strictly within the listed files, run <verify-cmd>, do not spawn sub-agents, and output a concise summary.\"`).",
     "  2. Do NOT tell sandboxed workers (e.g. Codex) to run `hc send` on completion — let them output a concise final summary and end their turn. Wait in a loop with **`hc wait --children any --timeout 300`** (NOT `--children all`) until all workers finish.",
-    "  3. **Instant Approval Review**: Herdr Plus runs an out-of-band Planner reviewer (`plus-daemon review`) when a child blocks while you are busy (so prompts never queue behind your turn). If `hc wait --children any` wakes you directly on a `blocked` child, inspect with `hc read --lines 40 <child>`: approve safe in-scope actions immediately via `hc keys <child> enter` (or matching option + enter), reject out-of-scope actions with `hc keys <child> esc` + `hc send`, and escalate only truly destructive actions to the human.",
+    "  3. **Instant Out-of-Band Approval Review (Zero Planner Interruption)**: Sub-agents spawned with `--no-notify --label auto_review=planner` never inject `<hc>` notes into your input; Herdr Plus runs an out-of-band reviewer (`plus-daemon review`) immediately whenever a child blocks. If `hc wait --children any` still wakes you directly on a `blocked` child, inspect with `hc read --lines 40 <child>`: approve safe in-scope actions immediately via `hc keys <child> enter` (or matching option + enter), reject out-of-scope actions with `hc keys <child> esc` + `hc send`, and escalate only truly destructive actions to the human.",
     "  4. Inspect finished results with `hc read --lines 80 <name>`. For follow-ups use `hc send --json <name> \"<short 1-line msg>\"`: if `started` is `false`, submit with `hc keys <name> enter`. Clean up accepted workers with `" + cleanupCmd + "`.",
     ...(win
       ? [
@@ -769,7 +769,9 @@ export async function spawnSubagentWorker({
   const cursorColor = disp?.cursor || normalizeHexColor(theme()?.cursor) || fgColor;
 
   const baseArgs = ["run", "--bg", "--json", "--name", workerName, "--label", `role=${role}`];
-  if (parent) baseArgs.push("--label", "auto_review=planner");
+  if (parent) {
+    baseArgs.push("--no-notify", "--label", "auto_review=planner");
+  }
   if (folder) baseArgs.push("--cwd", folder);
   if (machine) baseArgs.push("--on", machine);
   if (parent) baseArgs.push("--parent", parent);
@@ -780,7 +782,9 @@ export async function spawnSubagentWorker({
   const runViaPlusDaemon = async () => {
     const exe = daemonExePath();
     const spawnArgs = ["spawn", "--bg", "--name", workerName, "--label", `role=${role}`];
-    if (parent) spawnArgs.push("--label", "auto_review=planner");
+    if (parent) {
+      spawnArgs.push("--no-notify", "--label", "auto_review=planner");
+    }
     if (folder) spawnArgs.push("--cwd", folder);
     if (machine) spawnArgs.push("--on", machine);
     if (parent) spawnArgs.push("--parent", parent);
@@ -937,29 +941,10 @@ export async function reviewBlockedSubagentInstant(child, { force = false, coold
     }
   }
 
-  // Only fall back to sending a prompt directly to the parent Planner if plus-daemon is absent
-  // AND the parent Planner is completely idle/done (NEVER inject into a working Planner's wait queue!).
+  // Never inject review messages directly into the main Planner's TUI via `hc send`.
+  // Auto-review is strictly out-of-band (`plus-daemon review`); if plus-daemon is missing,
+  // escalate cleanly via toast notification for human confirmation.
   if (daemonMissing) {
-    if (parentLive && parent && (parentStatus === "idle" || parentStatus === "done")) {
-      const excerptPart = excerpt ? ` Prompt: "${excerpt.replace(/"/g, "'")}".` : "";
-      const msg =
-        `[Sub-agent Review Needed] "${labelName}" (${addr}) is blocked awaiting approval.${excerptPart} ` +
-        `Run \`hc read --lines 40 ${addr}\` to review safety & scope: if approved, execute via \`hc keys ${addr} enter\` (or option key + enter); ` +
-        `if unsafe/out-of-scope, reject with \`hc keys ${addr} esc\` and guide via \`hc send ${addr} "..."\`.`;
-      const sendRes = await sendMessageToTerminal(parent, msg);
-      const updated = { ...(shared(COLLAB_BLOCKED_NOTIFIED_KEY) ?? {}) };
-      updated[addr] = { sig, at: Date.now(), parent, decision: sendRes?.ok ? "forwarded" : "escalate" };
-      setShared(COLLAB_BLOCKED_NOTIFIED_KEY, updated);
-      return {
-        ...sendRes,
-        decision: sendRes?.ok ? "forwarded" : "escalate",
-        applied: false,
-        addr,
-        parent,
-        labelName,
-        excerpt,
-      };
-    }
     const updated = { ...(shared(COLLAB_BLOCKED_NOTIFIED_KEY) ?? {}) };
     updated[addr] = { sig, at: Date.now(), parent, decision: "escalate" };
     setShared(COLLAB_BLOCKED_NOTIFIED_KEY, updated);
@@ -971,7 +956,7 @@ export async function reviewBlockedSubagentInstant(child, { force = false, coold
       parent,
       labelName,
       excerpt,
-      reason: tr("未检测到 plus-daemon 且规划者忙碌，请人工确认", "plus-daemon unavailable while Planner is busy; manual confirmation needed"),
+      reason: tr("未检测到 plus-daemon，请人工确认（不会向主规划者注入消息）", "plus-daemon unavailable; manual confirmation needed (no message sent to Planner)"),
     };
   }
 

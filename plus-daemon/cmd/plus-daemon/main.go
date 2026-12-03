@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -37,23 +38,23 @@ const (
 )
 
 type DaemonStatusResponse struct {
-	Version       string                  `json:"version"`
-	DaemonRunning bool                    `json:"daemon_running"`
-	HerdJoined    bool                    `json:"herd_joined"`
-	IsOwner       bool                    `json:"is_owner"`
-	HerdID        string                  `json:"herd_id,omitempty"`
-	NetworkName   string                  `json:"network_name,omitempty"`
-	NodeID        string                  `json:"node_id,omitempty"`
-	Alias         string                  `json:"alias,omitempty"`
-	Role          string                  `json:"role,omitempty"`
-	VIP           string                  `json:"vip,omitempty"`
-	MountPolicy   string                  `json:"mount_policy,omitempty"`
-	Bootstrap     []string                `json:"bootstrap_peers,omitempty"`
-	StaticPeers   map[string]string       `json:"static_peers,omitempty"`
-	Sidecar       sidecar.Status          `json:"sidecar"`
+	Version       string                   `json:"version"`
+	DaemonRunning bool                     `json:"daemon_running"`
+	HerdJoined    bool                     `json:"herd_joined"`
+	IsOwner       bool                     `json:"is_owner"`
+	HerdID        string                   `json:"herd_id,omitempty"`
+	NetworkName   string                   `json:"network_name,omitempty"`
+	NodeID        string                   `json:"node_id,omitempty"`
+	Alias         string                   `json:"alias,omitempty"`
+	Role          string                   `json:"role,omitempty"`
+	VIP           string                   `json:"vip,omitempty"`
+	MountPolicy   string                   `json:"mount_policy,omitempty"`
+	Bootstrap     []string                 `json:"bootstrap_peers,omitempty"`
+	StaticPeers   map[string]string        `json:"static_peers,omitempty"`
+	Sidecar       sidecar.Status           `json:"sidecar"`
 	Peers         []reconciler.ManagedPeer `json:"peers"`
-	MobilePeers   []peercenter.Candidate  `json:"mobile_peers"`
-	Revoked       []identity.RevokeCert   `json:"revoked,omitempty"`
+	MobilePeers   []peercenter.Candidate   `json:"mobile_peers"`
+	Revoked       []identity.RevokeCert    `json:"revoked,omitempty"`
 }
 
 func main() {
@@ -177,7 +178,13 @@ func adminAddr() string {
 }
 
 func queryRunningDaemon(path string, method string, body io.Reader) ([]byte, error) {
-	c := &http.Client{Timeout: 1200 * time.Millisecond}
+	c := &http.Client{
+		Transport: &http.Transport{
+			DialContext:       (&net.Dialer{Timeout: 250 * time.Millisecond}).DialContext,
+			DisableKeepAlives: true,
+		},
+		Timeout: 1500 * time.Millisecond,
+	}
 	req, err := http.NewRequest(method, "http://"+adminAddr()+path, body)
 	if err != nil {
 		return nil, err
@@ -625,6 +632,76 @@ func runSessionsCmd(args []string) error {
 	}
 }
 
+type sessionListEntry struct {
+	ready     chan struct{}
+	expiresAt time.Time
+	result    sessions.ListResult
+}
+
+type sessionListCache struct {
+	mu      sync.Mutex
+	entries map[sessions.ListOptions]*sessionListEntry
+}
+
+func (c *sessionListCache) list(ctx context.Context, opts sessions.ListOptions) (sessions.ListResult, bool) {
+	const maxEntries = 8
+	for ctx.Err() == nil {
+		c.mu.Lock()
+		if entry := c.entries[opts]; entry != nil {
+			if entry.expiresAt.IsZero() {
+				c.mu.Unlock()
+				select {
+				case <-entry.ready:
+					return entry.result, true
+				case <-ctx.Done():
+					return sessions.ListResult{}, false
+				}
+			}
+			if time.Now().Before(entry.expiresAt) {
+				c.mu.Unlock()
+				return entry.result, true
+			}
+			delete(c.entries, opts)
+		}
+		if len(c.entries) >= maxEntries {
+			var oldestKey sessions.ListOptions
+			var oldestExpiry time.Time
+			var pending <-chan struct{}
+			for key, entry := range c.entries {
+				if entry.expiresAt.IsZero() {
+					pending = entry.ready
+				} else if oldestExpiry.IsZero() || entry.expiresAt.Before(oldestExpiry) {
+					oldestKey, oldestExpiry = key, entry.expiresAt
+				}
+			}
+			if oldestExpiry.IsZero() {
+				// Wait for capacity without evicting a scan that other requests may join.
+				c.mu.Unlock()
+				select {
+				case <-pending:
+					continue
+				case <-ctx.Done():
+					return sessions.ListResult{}, false
+				}
+			}
+			delete(c.entries, oldestKey)
+		}
+
+		entry := &sessionListEntry{ready: make(chan struct{})}
+		c.entries[opts] = entry
+		c.mu.Unlock()
+
+		result := sessions.ListAll(opts)
+		c.mu.Lock()
+		entry.result = result
+		entry.expiresAt = time.Now().Add(4 * time.Second)
+		close(entry.ready)
+		c.mu.Unlock()
+		return result, true
+	}
+	return sessions.ListResult{}, false
+}
+
 func runServe(stateDir string, args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	listenAddr := fs.String("listen", "127.0.0.1:17501", "Herd service listen address")
@@ -649,69 +726,82 @@ func runServe(stateDir string, args []string) error {
 	}
 	defer adminLn.Close()
 
+	type components struct {
+		cfg     *identity.HerdConfig
+		crl     *identity.RevocationStore
+		scMgr   *sidecar.Manager
+		shimSrv *shim.Server
+		rec     *reconciler.Reconciler
+	}
 	var (
-		cfg        *identity.HerdConfig
-		crl        *identity.RevocationStore
-		scMgr      *sidecar.Manager
-		shimSrv    *shim.Server
-		rec        *reconciler.Reconciler
-		triggerCh  = make(chan struct{}, 4)
-		shutdownCh = make(chan struct{})
+		compMu       sync.RWMutex // Publish and read complete component sets.
+		lifecycleMu  sync.RWMutex // Keep reload and shutdown from stopping components in use.
+		current      *components
+		triggerCh    = make(chan struct{}, 4)
+		shutdownCh   = make(chan struct{})
+		shutdownOnce sync.Once
 	)
-
-	initComponents := func() {
-		if shimSrv != nil {
-			shimSrv.Stop()
-			shimSrv = nil
-		}
-		if scMgr != nil {
-			scMgr.Stop()
-			scMgr = nil
-		}
-		loaded, lErr := identity.LoadHerdConfig(stateDir)
-		if lErr != nil || loaded == nil {
-			cfg = nil
-			scMgr = sidecar.NewManager(nil)
-			rec = nil
+	getComponents := func() *components {
+		compMu.RLock()
+		defer compMu.RUnlock()
+		return current
+	}
+	stopComponents := func(c *components) {
+		if c == nil {
 			return
 		}
-		cfg = loaded
-		crl = identity.LoadRevocationStore(filepath.Join(stateDir, "crl.json"))
-		scMgr = sidecar.NewManager(cfg)
+		if c.shimSrv != nil {
+			c.shimSrv.Stop()
+		}
+		c.scMgr.Stop()
+	}
 
-		onCRL := func(revokedIDs []string) {
-			if rec != nil {
-				rec.HandleExternalCRL(ctx, revokedIDs)
-			}
-			if shimSrv != nil {
-				for _, id := range revokedIDs {
-					shimSrv.DisconnectRevoked(id)
+	initComponents := func() {
+		lifecycleMu.Lock()
+		defer lifecycleMu.Unlock()
+		if ctx.Err() != nil {
+			return
+		}
+		stopComponents(getComponents())
+
+		cfg, err := identity.LoadHerdConfig(stateDir)
+		if err != nil {
+			cfg = nil
+		}
+		next := &components{cfg: cfg, scMgr: sidecar.NewManager(cfg)}
+		if cfg != nil {
+			next.crl = identity.LoadRevocationStore(filepath.Join(stateDir, "crl.json"))
+			onCRL := func(revokedIDs []string) {
+				lifecycleMu.RLock()
+				defer lifecycleMu.RUnlock()
+				if ctx.Err() == nil && getComponents() == next {
+					next.rec.HandleExternalCRL(ctx, revokedIDs)
 				}
 			}
+
+			next.shimSrv = shim.NewServer(cfg, next.crl, *listenAddr, onCRL)
+			probe := shim.NewProbeClient(cfg, next.crl, onCRL)
+			next.rec = reconciler.NewReconciler(stateDir, cfg, selfExe, next.scMgr, probe,
+				reconciler.ExecHCRunner{}, next.crl, next.shimSrv.DisconnectRevoked)
+			_ = next.shimSrv.Start()
+			next.rec.StartupReconcile(ctx)
 		}
 
-		shimSrv = shim.NewServer(cfg, crl, *listenAddr, onCRL)
-		_ = shimSrv.Start()
-
-		probe := shim.NewProbeClient(cfg, crl, onCRL)
-		hcRunner := reconciler.ExecHCRunner{}
-		rec = reconciler.NewReconciler(stateDir, cfg, selfExe, scMgr, probe, hcRunner, crl, func(nodeID string) {
-			if shimSrv != nil {
-				shimSrv.DisconnectRevoked(nodeID)
-			}
-		})
-		rec.StartupReconcile(ctx)
+		compMu.Lock()
+		current = next
+		compMu.Unlock()
 	}
 
 	initComponents()
 	defer func() {
-		if shimSrv != nil {
-			shimSrv.Stop()
-		}
-		if scMgr != nil {
-			scMgr.Stop()
-		}
+		stopSig()
+		lifecycleMu.Lock()
+		defer lifecycleMu.Unlock()
+		stopComponents(getComponents())
 	}()
+	if ctx.Err() != nil {
+		return nil
+	}
 
 	// Local Admin Loopback HTTP API (`127.0.0.1:17502`) for zero-subprocess UI queries
 	mux := http.NewServeMux()
@@ -734,16 +824,15 @@ func runServe(stateDir string, args []string) error {
 	}))
 
 	mux.HandleFunc("/api/status", withCORS(func(w http.ResponseWriter, _ *http.Request) {
+		c := getComponents()
 		resp := DaemonStatusResponse{
 			Version:       Version,
 			DaemonRunning: true,
 			Peers:         []reconciler.ManagedPeer{},
 			MobilePeers:   []peercenter.Candidate{},
 		}
-		if scMgr != nil {
-			resp.Sidecar = scMgr.Status()
-		}
-		if cfg != nil {
+		resp.Sidecar = c.scMgr.Status()
+		if cfg := c.cfg; cfg != nil {
 			resp.HerdJoined = true
 			resp.IsOwner = cfg.HerdRootPriv != ""
 			resp.HerdID = cfg.HerdID
@@ -755,17 +844,13 @@ func runServe(stateDir string, args []string) error {
 			resp.MountPolicy = cfg.Cert.MountPolicy
 			resp.Bootstrap = cfg.BootstrapPeers
 			resp.StaticPeers = cfg.StaticPeers
-			if crl != nil {
-				resp.Revoked = crl.List()
+			resp.Revoked = c.crl.List()
+			pList, mList := c.rec.SnapshotPeers()
+			if pList != nil {
+				resp.Peers = pList
 			}
-			if rec != nil {
-				pList, mList := rec.SnapshotPeers()
-				if pList != nil {
-					resp.Peers = pList
-				}
-				if mList != nil {
-					resp.MobilePeers = mList
-				}
+			if mList != nil {
+				resp.MobilePeers = mList
 			}
 		}
 		_ = json.NewEncoder(w).Encode(resp)
@@ -790,7 +875,7 @@ func runServe(stateDir string, args []string) error {
 
 	mux.HandleFunc("/api/wake", withCORS(func(w http.ResponseWriter, r *http.Request) {
 		alias := r.URL.Query().Get("machine")
-		if alias != "" && rec != nil {
+		if rec := getComponents().rec; alias != "" && rec != nil {
 			go rec.BoostReconnectIfNeeded(alias)
 		}
 		select {
@@ -800,17 +885,20 @@ func runServe(stateDir string, args []string) error {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 	}))
 
+	sessionCache := sessionListCache{entries: make(map[sessions.ListOptions]*sessionListEntry)}
 	mux.HandleFunc("/api/sessions/list", withCORS(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		limit, _ := strconv.Atoi(q.Get("limit"))
-		res := sessions.ListAll(sessions.ListOptions{
+		res, ok := sessionCache.list(r.Context(), sessions.ListOptions{
 			Cwd:            q.Get("cwd"),
 			Agent:          q.Get("agent"),
 			Query:          q.Get("query"),
 			IncludeArchive: q.Get("include_archived") == "1" || q.Get("include_archived") == "true",
 			Limit:          limit,
 		})
-		_ = json.NewEncoder(w).Encode(res)
+		if ok {
+			_ = json.NewEncoder(w).Encode(res)
+		}
 	}))
 
 	mux.HandleFunc("/api/sessions/read", withCORS(func(w http.ResponseWriter, r *http.Request) {
@@ -827,22 +915,30 @@ func runServe(stateDir string, args []string) error {
 
 	mux.HandleFunc("/api/shutdown", withCORS(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
-		select {
-		case <-shutdownCh:
-		default:
-			close(shutdownCh)
-		}
+		shutdownOnce.Do(func() { close(shutdownCh) })
 	}))
 
-	adminSrv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	adminSrv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       30 * time.Second,
+	}
 	go func() {
 		_ = adminSrv.Serve(adminLn)
 	}()
 
 	// Reconcile Loop: 2s active period, 5s steady period, with ±300ms random jitter
+	runTick := func() {
+		lifecycleMu.RLock()
+		defer lifecycleMu.RUnlock()
+		if rec := getComponents().rec; rec != nil && ctx.Err() == nil {
+			_ = rec.ReconcileTick(ctx)
+		}
+	}
 	nextInterval := func() time.Duration {
 		base := 2000 * time.Millisecond
-		if rec == nil || rec.IsSteady() {
+		if rec := getComponents().rec; rec == nil || rec.IsSteady() {
 			base = 5000 * time.Millisecond
 		}
 		var b [2]byte
@@ -851,9 +947,7 @@ func runServe(stateDir string, args []string) error {
 		return base + time.Duration(jitterMs)*time.Millisecond
 	}
 
-	if rec != nil {
-		_ = rec.ReconcileTick(ctx)
-	}
+	runTick()
 	timer := time.NewTimer(nextInterval())
 	defer timer.Stop()
 
@@ -864,14 +958,10 @@ func runServe(stateDir string, args []string) error {
 		case <-shutdownCh:
 			return nil
 		case <-triggerCh:
-			if rec != nil {
-				_ = rec.ReconcileTick(ctx)
-			}
+			runTick()
 			timer.Reset(nextInterval())
 		case <-timer.C:
-			if rec != nil {
-				_ = rec.ReconcileTick(ctx)
-			}
+			runTick()
 			timer.Reset(nextInterval())
 		}
 	}

@@ -1,12 +1,11 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { spaces, panes, focused, layout, exec, watchFolder, theme, window, checking, openOverlay, shared, notify } from "herdr";
+import { spaces, panes, focused, exec, watchFolder, theme, checking, openOverlay, shared, notify, props } from "herdr";
 import {
   baseName,
   bumpGitState,
   effectiveSpaceFolder,
   execPwsh,
-  findLayoutNode,
   isWindows,
   joinPath,
   openDiffTab,
@@ -19,16 +18,27 @@ import {
   withAlpha,
 } from "./shared/utils.js";
 import { tr, getLang } from "./shared/i18n.js";
+import {
+  backoffMultiplier,
+  isOnlyNoisyPaths,
+  isPanelTabVisible,
+  isWindowActive,
+  isWindowVisible,
+  lruSet,
+  recordTimerTick,
+  withBgSlot,
+} from "./shared/perf-guard.js";
 
 const scans = (globalThis[Symbol.for("herdr.plus.repoStatus.v2")] ??= new Map());
+const GIT_READ = ["--no-optional-locks", "-c", "core.fsmonitor=false"];
 
-async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, cx, current) {
+async function repoStatus(root, on, { after, visiting, urgent }, cx, isCurrent, canRefresh) {
   const repo = JSON.stringify([on, root]);
   const now = Date.now();
   for (const [k, scan] of scans) {
     if (scan.pollAt <= now || (!scan.pollAt && scan.task.is_done())) scans.delete(k);
   }
-  while (current()) {
+  while (canRefresh()) {
     let scan = scans.get(repo);
     const pending = scan && !scan.pollAt && !scan.task.is_done();
     const reusable =
@@ -36,44 +46,39 @@ async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, 
       Date.now() < scan.pollAt &&
       (scan.started >= after || (!urgent && Date.now() < scan.watchAt));
     if (!reusable && (!pending || (visiting && scan.started !== undefined && scan.started < after))) {
-      if (!allowInactive && window()?.active === false) return null;
       const next = {};
       next.task = cx.spawn(async (cx) => {
         await cx.sleep(25);
-        if (!allowInactive && window()?.active === false) return;
-        next.started = Date.now();
+        if (!canRefresh()) return;
         try {
-          next.status = await exec(
-            "git",
-            [
-              "--no-optional-locks",
-              "-c",
-              "core.fsmonitor=false",
-              "status",
-              "--porcelain=v1",
-              "-z",
-              "--no-renames",
-              "--ignored=matching",
-              "--untracked-files=all",
-            ],
-            { cwd: root, on },
-          );
+          const res = await withBgSlot(() => {
+            if (!canRefresh()) return null;
+            next.started = Date.now();
+            return exec(
+              "git",
+              [...GIT_READ, "status", "--porcelain=v1", "-z", "--no-renames", "--ignored=matching", "--untracked-files=all"],
+              { cwd: root, on, timeout: 10000 },
+            );
+          }, { priority: urgent ? "normal" : "low", maxHoldMs: 12000, label: "files.status" });
+          next.skipped = res.skipped || res.value === null;
+          next.status = res.value;
         } catch (error) {
           next.error = error;
         } finally {
           const finished = Date.now();
-          const duration = finished - next.started;
+          const duration = finished - (next.started ?? finished);
           const delay = duration < 500 ? 0 : Math.min(60000, 5 * duration);
-          next.watchAt = finished + delay;
-          next.pollAt = finished + Math.max(10000, delay);
+          const mult = backoffMultiplier();
+          next.pollAt = finished + Math.round((next.skipped ? 5000 : Math.max(10000, delay)) * mult);
+          next.watchAt = next.skipped ? next.pollAt : finished + Math.round(Math.max(delay * mult, (mult - 1) * 500));
           if (next.status?.code !== 0 && scans.get(repo) === next) scans.delete(repo);
         }
       });
       scans.set(repo, next);
       scan = next;
     }
-    while (current() && !scan.pollAt && !scan.task.is_done()) await cx.sleep(50);
-    if (!current()) return null;
+    while (!scan.pollAt && !scan.task.is_done() && isCurrent()) await cx.sleep(150);
+    if (!canRefresh()) return null;
     if (!scan.pollAt) continue;
     return scan;
   }
@@ -94,6 +99,29 @@ function location() {
 const key = () => JSON.stringify(location());
 const PER_FOLDER = 500;
 const TOTAL = 5000;
+const WINDOWS_FILE_INDEX = String.raw`
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$root = [IO.DirectoryInfo]::new((Get-Location).ProviderPath)
+$prefix = $root.FullName.TrimEnd([char[]]@('\', '/')) + '\'
+$pruned = @('.git', 'node_modules', 'target', 'dist', 'build', '.venv', '__pycache__', '.next', '.cache')
+$dirs = [Collections.Generic.Queue[IO.DirectoryInfo]]::new()
+$dirs.Enqueue($root)
+$count = 0
+:scan while ($dirs.Count -gt 0) {
+  $dir = $dirs.Dequeue()
+  try {
+    foreach ($item in $dir.EnumerateFileSystemInfos()) {
+      if ($item -is [IO.DirectoryInfo]) {
+        if ($item.Name -notin $pruned -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+          $dirs.Enqueue($item)
+        }
+      } else {
+        [Console]::WriteLine($item.FullName.Substring($prefix.Length))
+        if ((++$count) -ge 3000) { break scan }
+      }
+    }
+  } catch [UnauthorizedAccessException], [IO.IOException] {}
+}`;
 const MARK_TIPS = {
   U: { zh: "未跟踪新文件", en: "Untracked" },
   A: { zh: "已暂存新增", en: "Staged (added)" },
@@ -114,7 +142,7 @@ async function directory(path, on) {
           path.replace(/['‘’‚‛]/g, "$&$&") +
           "'",
       ],
-      { on },
+      { on, timeout: 8000 },
     );
     if (r.code !== 0) throw new Error(r.stderr || tr("无法读取该目录", "Unable to read directory"));
     const result = JSON.parse(r.stdout || "[]");
@@ -125,7 +153,7 @@ async function directory(path, on) {
     const r = await exec(
       "cmd",
       ["/d", "/c", "chcp 65001>nul & dir /b /ad . 2>nul & echo //FILES//& dir /b /a-d . 2>nul & exit /b 0"],
-      { cwd: toNativePath(path) },
+      { cwd: toNativePath(path), timeout: 8000 },
     );
     if (r.code !== 0) throw new Error(r.stderr || tr("无法读取该目录", "Unable to read directory"));
     const out = [];
@@ -148,7 +176,7 @@ async function directory(path, on) {
     'n=0; for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; name=${p##*/}; [ "$name" = .git ] && continue; if [ -d "$p" ]; then kind=d; else kind=f; fi; printf "%s\\0%s\\0" "$kind" "$name"; n=$((n+1)); [ "$n" -gt 500 ] && break; done; test -d "$1"';
   let r;
   try {
-    r = await exec("sh", ["-c", script, "files", path], { on });
+    r = await exec("sh", ["-c", script, "files", path], { on, timeout: 8000 });
   } catch (e) {
     if (on && String(e).includes("cannot start sh: program not found")) return windowsPowershellDir();
     throw e;
@@ -216,7 +244,7 @@ export default class PlusFiles extends View {
     this.searchFocused = false;
     this.searchInput = this.createSearchInput("");
     if (checking()) return;
-    this.wasVisible = this.isPanelVisible();
+    this.wasVisible = this.isPanelVisible() && isWindowVisible();
     this.refresh(cx);
     cx.timer.every(500, (cx) => this.refreshIfDue(cx));
   }
@@ -243,15 +271,19 @@ export default class PlusFiles extends View {
   }
 
   isPanelVisible() {
-    const rootNode = layout();
-    const panel = findLayoutNode(rootNode, "panel");
-    const body = findLayoutNode(rootNode, "panel-body");
-    return !panel || (!panel.hidden && (!body || body.active === "files"));
+    return isPanelTabVisible("files");
+  }
+
+  cancelWatch(context) {
+    if (!context?.watch) return;
+    const { pending } = context.watch;
+    context.watch = null;
+    pending?.cancel();
   }
 
   saveSnapshot() {
     if (!this.context?.key) return;
-    this.saved.set(this.context.key, {
+    const snapshot = {
       folders: new Set(this.folders),
       entries: new Map(this.entries),
       marks: this.marks,
@@ -261,39 +293,57 @@ export default class PlusFiles extends View {
       ignoredFiles: new Set(this.ignoredFiles),
       gitRoot: this.context.gitRoot,
       allFiles: this.allFiles,
-    });
+    };
+    lruSet(this.saved, this.context.key, snapshot, 10);
   }
 
   refreshIfDue(cx) {
-    const active = window()?.active !== false;
-    const visible = this.isPanelVisible();
+    recordTimerTick("plus-files.poll", 500);
     const context = this.context;
+    if (!this.isPanelVisible() || !isWindowVisible()) {
+      if (context && this.wasVisible) context.catchUp = true;
+      this.wasVisible = false;
+      this.cancelWatch(context);
+      return;
+    }
+    const active = isWindowActive();
     const refocused = active && this.windowActive === false;
     this.windowActive = active;
     if (!context) return;
     if (refocused && (context.dirtyAt || !context.watch)) context.catchUp = true;
-    if (!active || !visible || this.loading) return;
+    if (!active || this.loading) return;
     const now = Date.now();
-    if (context.catchUp || (context.dirtyAt && now >= context.watchAt) || now >= context.pollAt) this.refresh(cx);
+    const pollAt = context.pollAt + (backoffMultiplier() - 1) * 10000;
+    const due = context.retryAt
+      ? now >= context.retryAt
+      : context.catchUp || (context.dirtyAt && now >= context.watchAt) || now >= pollAt;
+    if (due) this.refresh(cx);
   }
 
   watch(root, context, cx) {
-    if (context.on || context.watch?.root === root) return;
-    context.watch?.pending?.cancel();
+    if (context.on || context.watch?.root === root || !this.isPanelVisible() || !isWindowVisible()) return;
+    this.cancelWatch(context);
     const watch = { root };
     context.watch = watch;
     cx.spawn(async (cx) => {
       try {
         while (this.context === context && context.watch === watch) {
+          if (!this.isPanelVisible() || !isWindowVisible()) break;
           watch.pending = watchFolder(root);
           const paths = await watch.pending;
-          if (paths.length && context.watch === watch && this.current(context)) {
-            context.dirtyAt = Date.now() + 1;
-            this.allFiles = null;
-            if (this.isPanelVisible()) this.refreshIfDue(cx);
+          watch.pending = null;
+          if (!paths.length || context.watch !== watch || !this.isPanelVisible() || !isWindowVisible()) break;
+          if (isOnlyNoisyPaths(paths, root)) {
+            await cx.sleep(Math.round(500 * backoffMultiplier()));
+            continue;
           }
+          if (!this.current(context)) break;
+          context.dirtyAt = Date.now() + 1;
+          this.allFiles = null;
+          this.refreshIfDue(cx);
+          await cx.sleep(Math.round(450 * backoffMultiplier()));
         }
-      } catch {
+      } catch {} finally {
         if (context.watch === watch) context.watch = null;
       }
     });
@@ -318,72 +368,51 @@ export default class PlusFiles extends View {
   }
 
   loadAllFiles(cx) {
-    if (!this.root || this.indexing) return;
+    if (!this.root || this.indexing || !this.isPanelVisible() || !isWindowVisible()) return;
     const context = this.context;
     const { cwd: root, on } = context;
     this.indexing = true;
     cx.spawn(async (cx) => {
       try {
         let list = [];
-        const g = await exec("git", ["ls-files", "-co", "--exclude-standard", "-z"], { cwd: root, on }).catch(() => null);
+        const g = await exec("git", ["ls-files", "-co", "--exclude-standard", "-z"], { cwd: root, on, timeout: 10000 }).catch(() => null);
+        if (!this.current(context) || !this.isPanelVisible() || !isWindowVisible()) return;
         if (g?.code === 0) {
           list = g.stdout.split("\0").filter(Boolean).slice(0, 5000);
         } else if (!on && isWindows()) {
-          const r = await exec(
-            "cmd",
-            ["/d", "/c", "chcp 65001>nul & dir /s /b /a-d . 2>nul & exit /b 0"],
-            { cwd: toNativePath(root) },
+          const r = await execPwsh(
+            ["-NoProfile", "-Command", WINDOWS_FILE_INDEX],
+            { cwd: toNativePath(root), timeout: 10000 },
           );
-          if (r.code === 0) {
-            const rootPrefix = (toSlash(root).replace(/\/+$/, "") + "/").toLowerCase();
-            for (const raw of r.stdout.split(/\r?\n/)) {
-              const s = toSlash(raw.replace(/\r$/, ""));
-              if (!s) continue;
-              const rel = s.toLowerCase().startsWith(rootPrefix) ? s.slice(rootPrefix.length) : s;
-              const lower = rel.toLowerCase();
-              if (
-                lower.startsWith(".git/") ||
-                lower.startsWith("node_modules/") ||
-                lower.startsWith("target/") ||
-                lower.startsWith("dist/") ||
-                lower.includes("/.git/") ||
-                lower.includes("/node_modules/") ||
-                lower.includes("/target/") ||
-                lower.includes("/dist/")
-              ) {
-                continue;
-              }
-              list.push(rel);
-              if (list.length >= 3000) break;
-            }
-          }
+          if (r.code === 0) list = r.stdout.split(/\r?\n/).filter(Boolean).map(toSlash);
         } else {
           const r = await exec(
             "find",
             [".", "-maxdepth", "6", "-type", "f", "-not", "-path", "*/.git/*", "-not", "-path", "*/node_modules/*"],
-            { cwd: root, on },
+            { cwd: root, on, timeout: 10000 },
           );
           if (r.code === 0) list = r.stdout.split("\n").filter(Boolean).map((p) => p.replace(/^\.\//, "")).slice(0, 3000);
         }
         if (this.current(context)) {
           this.allFiles = list;
+          this.treeRev++;
           this.saveSnapshot();
         }
-      } catch {}
-      finally {
-        if (this.current(context)) this.indexing = false;
+      } catch {} finally {
+        if (this.context === context) this.indexing = false;
         cx.notify();
       }
     });
   }
 
   refresh(cx, force = false) {
-    const { cwd, on, space } = location();
-    const next = key();
+    const loc = location();
+    const { cwd, on, space } = loc;
+    const next = JSON.stringify(loc);
     const visiting = next !== this.context?.key;
     if (visiting) {
       this.saveSnapshot();
-      this.context?.watch?.pending?.cancel();
+      this.cancelWatch(this.context);
       const saved = this.saved.get(next);
       this.context = { key: next, cwd, on, space, gitRoot: saved?.gitRoot, dirtyAt: 0 };
       this.root = cwd;
@@ -399,6 +428,7 @@ export default class PlusFiles extends View {
       this.ignoredFiles = saved ? new Set(saved.ignoredFiles) : new Set();
       this.gitRoot = saved?.gitRoot ?? null;
       this.allFiles = saved?.allFiles ?? null;
+      this.indexing = false;
       this.error = null;
       this.limited = false;
       this.loading = false;
@@ -407,58 +437,81 @@ export default class PlusFiles extends View {
     }
     const context = this.context;
     const now = Date.now();
-    if (!cwd) {
-      context.catchUp = false;
-      context.dirtyAt = 0;
-      context.pollAt = now + 10000;
-      return;
-    }
-    if (!force && !this.isPanelVisible()) {
+    const visible = () => this.isPanelVisible() && isWindowVisible();
+    if (!visible()) {
+      this.cancelWatch(context);
       context.catchUp = true;
       context.pollAt = context.watchAt = now + 10000;
       return;
     }
-    if (this.loading) return;
+    if (!cwd) {
+      context.catchUp = false;
+      context.dirtyAt = 0;
+      context.retryAt = 0;
+      context.pollAt = now + 10000;
+      return;
+    }
+    if (this.loading) {
+      if (force) {
+        context.catchUp = true;
+        context.dirtyAt = now + 1;
+      }
+      return;
+    }
     if (force || (context.catchUp && !context.dirtyAt)) context.dirtyAt = now + 1;
     const request = {
       after: visiting || force ? now + 1 : context.dirtyAt || (context.lastStatus ?? -1) + 1,
       visiting: visiting || force,
       urgent: force || visiting || context.catchUp,
-      allowInactive: force || visiting,
     };
+    const canRefresh = () => this.current(context) && visible() && (force || visiting || isWindowActive());
     context.catchUp = false;
+    context.retryAt = 0;
     context.pollAt = context.watchAt = now + 10000;
     this.loading = true;
     this.limited = false;
     cx.spawn(async (cx) => {
       try {
+        if (!canRefresh()) return;
         this.watch(cwd, context, cx);
         const dirtyAtListing = context.dirtyAt;
 
         // Phase 1: load root + expanded folders concurrently and paint immediately
         const targets = ["", ...this.folders];
         let cursor = 0;
-        const workerCount = Math.min(4, Math.max(1, targets.length));
-        await Promise.all(
+        let listingSkipped = false;
+        const workerCount = Math.min(backoffMultiplier() > 1 ? 1 : 2, targets.length);
+        const results = await Promise.allSettled(
           Array.from({ length: workerCount }, async () => {
-            while (cursor < targets.length && this.current(context)) {
+            while (!listingSkipped && cursor < targets.length && canRefresh()) {
               const p = targets[cursor++];
-              await this.loadFolder(p, context);
+              const res = await withBgSlot(
+                () => canRefresh() ? this.loadFolder(p, context) : null,
+                { priority: force || visiting ? "normal" : "low", maxHoldMs: 12000, label: "files.dirs" },
+              );
+              listingSkipped ||= res.skipped;
             }
           }),
         );
-        if (!this.current(context)) return;
+        const failed = results.find((result) => result.status === "rejected");
+        if (failed) throw failed.reason;
+        if (!canRefresh()) return;
         this.treeRev++;
         this.error = null;
         cx.notify();
+        if (listingSkipped) {
+          context.retryAt = Date.now() + Math.round(5000 * backoffMultiplier());
+          return;
+        }
 
         // Phase 2: resolve gitRoot once per context and load status + ignored entries
         if (context.gitRoot === undefined) {
-          const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
-          if (!this.current(context)) return;
-          context.gitRoot = top?.code === 0 ? toSlash(top.stdout.trim()) : null;
+          const top = await exec("git", [...GIT_READ, "rev-parse", "--show-toplevel"], { cwd, on, timeout: 6000 }).catch(() => null);
+          if (!canRefresh()) return;
+          if (top?.code === 0) context.gitRoot = toSlash(top.stdout.trim());
+          else if (/not a git repository/i.test(top?.stderr ?? "")) context.gitRoot = null;
         }
-        this.gitRoot = context.gitRoot;
+        this.gitRoot = context.gitRoot ?? null;
 
         const marks = {};
         const folderMarks = {};
@@ -472,12 +525,16 @@ export default class PlusFiles extends View {
           const gitRootLow = gitRoot.toLowerCase();
           const rootSlash = toSlash(cwd).replace(/\/+$/, "");
           const rootLow = rootSlash.toLowerCase();
-          const scan = await repoStatus(gitRoot, on, request, cx, () => this.context === context);
-          if (!scan || !this.current(context)) return;
+          const scan = await repoStatus(gitRoot, on, request, cx, () => this.context === context, canRefresh);
+          if (!scan) return;
           const { status, started, pollAt, watchAt } = scan;
-          context.lastStatus = started;
           context.pollAt = pollAt;
           context.watchAt = watchAt;
+          if (scan.skipped) {
+            context.retryAt = pollAt;
+            return;
+          }
+          context.lastStatus = started;
           covered = Math.min(dirtyAtListing, started);
           if (request.urgent && request.after > started) context.catchUp = true;
 
@@ -896,9 +953,10 @@ export default class PlusFiles extends View {
       });
     }
 
-    const visible = this.isPanelVisible();
+    const visible = this.isPanelVisible() && isWindowVisible();
     const becameVisible = visible && !this.wasVisible;
     this.wasVisible = visible;
+    if (!visible) this.cancelWatch(this.context);
 
     const bumpAt = shared("plus.git.bump") ?? 0;
     const bumped = bumpAt && bumpAt !== this.lastBumpAt;
@@ -910,9 +968,12 @@ export default class PlusFiles extends View {
       this.executeFileDiscard(disc, cx);
     }
 
-    if (key() !== this.context?.key) this.refresh(cx);
-    else if (becameVisible || (bumped && visible)) this.refresh(cx, true);
-    else this.refreshIfDue(cx);
+    const visiting = key() !== this.context?.key;
+    if (visible && (becameVisible || bumped)) this.refresh(cx, true);
+    else if (visiting) this.refresh(cx);
+    else if (visible) this.refreshIfDue(cx);
+    if (becameVisible) this.allFiles = null;
+    if (visible && (becameVisible || visiting) && this.query && !this.allFiles) this.loadAllFiles(cx);
 
     const t = theme();
     const toolBtn = (id, iconName, tip, fn) =>
@@ -937,20 +998,19 @@ export default class PlusFiles extends View {
     const remaining = rows.length - shownRows.length;
     const changedCount = this.changedList.length;
 
+    const bare = props()?.bare === true;
     return v_flex()
       .id("plus-files")
       .size_full()
       .min_h(0)
-      .rounded(10)
       .overflow_hidden()
       .bg(t.background)
-      .border_1()
-      .border_color(t.border)
+      .when(!bare, (el) => el.rounded(10).border_1().border_color(t.border))
       .text_color(t.foreground)
       .text_size(13)
       .child(
         h_flex()
-          .h(40)
+          .h(bare ? 32 : 40)
           .flex_none()
           .px(12)
           .gap(6)

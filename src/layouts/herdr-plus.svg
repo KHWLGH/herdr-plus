@@ -1,37 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 200">
-  <rect width="320" height="200" rx="8" fill="#18191d"/>
-  <!-- Sidebar -->
-  <rect x="0" y="0" width="72" height="200" fill="#1e2025"/>
-  <rect x="72" y="0" width="1" height="200" fill="#2d3038"/>
-  <rect x="8" y="10" width="38" height="7" rx="2" fill="#e2e5ec"/>
-  <rect x="8" y="28" width="56" height="10" rx="3" fill="#2b2f38"/>
-  <rect x="8" y="42" width="56" height="10" rx="3" fill="#23262e"/>
-  <rect x="8" y="56" width="56" height="10" rx="3" fill="#23262e"/>
-  <rect x="0" y="96" width="72" height="1" fill="#2d3038"/>
-  <rect x="8" y="106" width="56" height="10" rx="3" fill="#23262e"/>
-  <rect x="8" y="120" width="56" height="10" rx="3" fill="#23262e"/>
-  <!-- Top tab bar with browser-like + right after tabs -->
-  <rect x="73" y="0" width="247" height="22" fill="#1e2025"/>
-  <rect x="73" y="22" width="247" height="1" fill="#2d3038"/>
-  <rect x="78" y="4" width="38" height="14" rx="4" fill="#2c313c"/>
-  <rect x="119" y="4" width="36" height="14" rx="4" fill="#23262e"/>
-  <rect x="158" y="5" width="12" height="12" rx="3" fill="#3a7bd5"/>
-  <!-- Right Diff / Files / Changes buttons -->
-  <rect x="242" y="5" width="20" height="12" rx="3" fill="#282c34"/>
-  <rect x="265" y="5" width="20" height="12" rx="3" fill="#282c34"/>
-  <rect x="288" y="5" width="24" height="12" rx="3" fill="#282c34"/>
-  <!-- Main IDE Diff / Viewer Pane -->
-  <rect x="79" y="29" width="155" height="150" rx="6" fill="#131418" stroke="#3a7bd5" stroke-width="1"/>
-  <rect x="79" y="29" width="155" height="15" rx="6" fill="#1b1d23"/>
-  <rect x="84" y="50" width="68" height="120" rx="3" fill="#2d1d22"/>
-  <rect x="157" y="50" width="70" height="120" rx="3" fill="#1c2d24"/>
-  <!-- Right IDE Files/Changes Drawer -->
-  <rect x="240" y="29" width="74" height="150" rx="6" fill="#16171c" stroke="#2d3038" stroke-width="1"/>
-  <rect x="246" y="36" width="62" height="10" rx="3" fill="#23262e"/>
-  <rect x="246" y="52" width="52" height="6" rx="2" fill="#323640"/>
-  <rect x="246" y="63" width="58" height="6" rx="2" fill="#323640"/>
-  <rect x="246" y="74" width="46" height="6" rx="2" fill="#323640"/>
-  <!-- Status bar -->
-  <rect x="73" y="185" width="247" height="15" fill="#1e2025"/>
-  <rect x="73" y="185" width="247" height="1" fill="#2d3038"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 144 92">
+  <rect width="144" height="92" rx="8" fill="#141820"/>
+  <rect width="144" height="92" rx="8" fill="white" opacity=".06"/>
+  <path fill="#1e2430" d="M46 16V8a4 4 0 0 1 4-4h21a4 4 0 0 1 4 4v8h57a6 6 0 0 1 6 6v51a6 6 0 0 1-6 6H40a6 6 0 0 1-6-6V22a6 6 0 0 1 6-6z"/>
+  <path fill="none" stroke="#31394a" stroke-width="1" d="M88 16v63m0-31h50"/>
+  <rect x="6" y="6" width="22" height="6" rx="2.5" fill="#4f8cff" opacity=".85"/>
+  <g fill="white" opacity=".48">
+    <path d="M8 21h16v2H8zm0 7h18v2H8zm0 7h13v2H8zm0 13h16v2H8zm0 7h18v2H8zm0 7h12v2H8z"/>
+    <path d="M51 9h18v2H51zm29 0h10v2H80zm32 0h8v2h-8zm12 0h8v2h-8z"/>
+    <path d="M42 23h26v2H42zm52 0h23v2H94zm0 30h24v2H94z"/>
+  </g>
+  <path fill="white" opacity=".24" d="M43 32h35v2H43zm0 6h29v2H43zm0 6h37v2H43zm51-12h28v2H94zm0 6h21v2H94zm0 23h35v2H94zm0 6h22v2H94z"/>
+  <rect x="38" y="83" width="24" height="3" rx="1.5" fill="#3fb950" opacity=".7"/>
+  <rect x="66" y="83" width="18" height="3" rx="1.5" fill="white" opacity=".3"/>
+  <rect x="116" y="83" width="20" height="3" rx="1.5" fill="white" opacity=".25"/>
 </svg>

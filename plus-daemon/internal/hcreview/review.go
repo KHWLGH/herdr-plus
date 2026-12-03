@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/proc"
 )
 
 // Options configures a `plus-daemon review` invocation.
@@ -324,6 +326,7 @@ func runHC(ctx context.Context, args ...string) (string, string, error) {
 		return "", "", fmt.Errorf("hc not found in PATH: %w", err)
 	}
 	cmd := exec.CommandContext(ctx, hcBin, args...)
+	proc.HideWindow(cmd)
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
@@ -374,6 +377,8 @@ func localDirOrEmpty(cwd string) string {
 	return ""
 }
 
+const reviewerWaitDelay = 250 * time.Millisecond
+
 func invokeReviewerCLI(ctx context.Context, cliKey string, cwd string, prompt string, timeoutSec int) (string, error) {
 	workDir := localDirOrEmpty(cwd)
 	switch cliKey {
@@ -395,6 +400,8 @@ func invokeReviewerCLI(ctx context.Context, cliKey string, cwd string, prompt st
 			"-p", finalPrompt,
 		}
 		cmd := exec.CommandContext(ctx, bin, args...)
+		proc.HideWindow(cmd)
+		cmd.WaitDelay = reviewerWaitDelay
 		if workDir != "" {
 			cmd.Dir = workDir
 		}
@@ -422,6 +429,8 @@ func invokeReviewerCLI(ctx context.Context, cliKey string, cwd string, prompt st
 			"--output-format", "text",
 		}
 		cmd := exec.CommandContext(ctx, bin, args...)
+		proc.HideWindow(cmd)
+		cmd.WaitDelay = reviewerWaitDelay
 		if workDir != "" {
 			cmd.Dir = workDir
 		}
@@ -457,6 +466,8 @@ func invokeReviewerCLI(ctx context.Context, cliKey string, cwd string, prompt st
 			"-",
 		}
 		cmd := exec.CommandContext(ctx, bin, args...)
+		proc.HideWindow(cmd)
+		cmd.WaitDelay = reviewerWaitDelay
 		if workDir != "" {
 			cmd.Dir = workDir
 		}
@@ -548,9 +559,24 @@ func Run(ctx context.Context, opts Options) Result {
 	var verdict Verdict
 	var usedCLI string
 	var lastErr error
-	for _, cliKey := range candidates {
-		cliCtx, cliCancel := context.WithTimeout(runCtx, time.Duration(timeoutSec)*time.Second)
-		rawOut, invErr := invokeReviewerCLI(cliCtx, cliKey, child.Cwd, prompt, timeoutSec)
+	deadline, _ := runCtx.Deadline()
+	reviewDeadline := deadline.Add(-4*time.Second - reviewerWaitDelay)
+	for i, cliKey := range candidates {
+		if err := runCtx.Err(); err != nil {
+			lastErr = err
+			break
+		}
+		now := time.Now()
+		remaining := reviewDeadline.Sub(now)
+		if remaining <= 0 || (i > 0 && remaining < 5*time.Second) {
+			if lastErr == nil {
+				lastErr = context.DeadlineExceeded
+			}
+			break
+		}
+		budget := min(time.Duration(timeoutSec)*time.Second, remaining)
+		cliCtx, cliCancel := context.WithDeadline(runCtx, now.Add(budget))
+		rawOut, invErr := invokeReviewerCLI(cliCtx, cliKey, child.Cwd, prompt, max(1, int(budget/time.Second)))
 		cliCancel()
 		if invErr != nil {
 			lastErr = invErr

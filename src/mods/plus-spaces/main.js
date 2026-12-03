@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, checking } from "herdr";
+import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, layout, checking } from "herdr";
 import {
   baseName,
   createSpaceWithNewTab,
@@ -8,12 +8,22 @@ import {
   findLayoutNode,
   openEmptyTabInSpace,
   openInExplorer,
+  safeLayoutOptions,
   setSpaceFolderOverride,
   toSlash,
   withAlpha,
 } from "./shared/utils.js";
 import { tr } from "./shared/i18n.js";
 import { wakeHerdMachine } from "./shared/herd-client.js";
+import {
+  backoffMultiplier,
+  isOnlyNoisyGitDirPaths,
+  isWindowActive,
+  isWindowVisible,
+  pressureLevel,
+  recordTimerTick,
+  withBgSlot,
+} from "./shared/perf-guard.js";
 
 const narrow = () => (findLayoutNode(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
 const rowHeight = ({ tree }) => (tree ? 28 : 30);
@@ -28,7 +38,8 @@ const repoName = (common) => {
   return own === ".bare" ? baseName(clean.slice(0, -own.length - 1)) : own.replace(/\.git$/, "");
 };
 const FALLBACK = 60000;
-const AT_ONCE = 6;
+const AT_ONCE = 2;
+const GIT_READ = ["--no-optional-locks", "-c", "core.fsmonitor=false"];
 
 async function both(a, b) {
   const done = await Promise.allSettled([a, b]);
@@ -63,15 +74,17 @@ function stateLabel(st) {
 
 export default class PlusSpaces extends View {
   init(_props, cx) {
+    const initialSp = spaces();
     this.git = {};
     this.checked = {};
     this.unsure = new Set();
+    this.deferredGit = new Set();
     this.pending = new Set();
     this.busy = {};
     this.ready = {};
     this.at = {};
     this.watching = new Map();
-    this.shown = new Set(spaces().map((s) => s.id));
+    this.shown = new Set(initialSp.map((s) => s.id));
     this.born = {};
     this.pressed = null;
     this.over = null;
@@ -79,12 +92,13 @@ export default class PlusSpaces extends View {
     this.scroll = ScrollHandle.new();
     this.activeAt = -1;
     this.machines = [];
+    this.refreshingMachines = false;
+    this.machinesJson = "";
     this.reconnecting = {};
     this.folded = new Set();
     this.knownSpaces = new Map();
     this.recoveringKeys = new Set();
     this.pendingSwapSpaces = new Map();
-    const initialSp = spaces();
     const initialPs = panes();
     const initialColors = shared("space.colors") ?? {};
     initialSp.forEach((s, idx) => {
@@ -107,7 +121,7 @@ export default class PlusSpaces extends View {
     if (checking()) return;
     this.refreshMachines(cx);
     cx.timer.every(15000, (cx) => this.refreshMachines(cx));
-    cx.timer.every(250, (cx) => this.checkNew(cx));
+    cx.timer.every(1000, (cx) => this.checkNew(cx));
   }
 
   openNewSpaceModal(machine = null) {
@@ -120,7 +134,7 @@ export default class PlusSpaces extends View {
     });
   }
 
-  syncRetainedSpaces(sp, ps, cx) {
+  syncRetainedSpaces(sp, ps, machList, cx) {
     const now = Date.now();
     const herdSummary = shared("plus.herd.summary") ?? null;
     const selfHerdAlias = herdSummary?.alias ? `hp-${herdSummary.alias}` : null;
@@ -179,7 +193,6 @@ export default class PlusSpaces extends View {
     }
 
     // Detect vanished spaces (e.g. user typed `exit` / Ctrl+D in the last terminal)
-    const machList = machines();
     const isMachineReady = (mName) => {
       const m = machList.find((x) => (x.name ?? null) === (mName ?? null));
       return m ? m.layout === "ready" : mName === null;
@@ -243,17 +256,20 @@ export default class PlusSpaces extends View {
   }
 
   checkNew(cx) {
+    recordTimerTick("plus-spaces.check", 1000);
+    if (!isWindowVisible()) return;
     const now = Date.now();
     const sp = spaces();
     const ps = panes();
-    this.syncRetainedSpaces(sp, ps, cx);
+    const ms = machines();
+    this.syncRetainedSpaces(sp, ps, ms, cx);
     for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;
-    const due = this.due(now, sp, ps);
+    const due = this.due(now, sp, ps, ms);
     if (due.size) this.refreshGit(due, cx);
-    if (sp.some((s) => !this.shown.has(s.id)) || this.orderingDue(now)) cx.notify();
+    if (sp.some((s) => !this.shown.has(s.id)) || this.orderingDue(now, ms)) cx.notify();
   }
 
-  due(now, sp, ps) {
+  due(now, sp, ps, ms) {
     const at = {};
     for (const s of sp) at[s.id] = where(s, ps);
     const keys = new Set(Object.values(at).filter((k) => JSON.parse(k)[1]));
@@ -262,6 +278,7 @@ export default class PlusSpaces extends View {
         delete this.git[k];
         delete this.checked[k];
         this.unsure.delete(k);
+        this.deferredGit.delete(k);
       }
     }
     const repos = new Set(Object.values(this.git).filter(Boolean).map((g) => g.repo));
@@ -283,15 +300,18 @@ export default class PlusSpaces extends View {
       if (this.busy[p.pane] && !busy[p.pane]) this.sameRepo(at[spaceOf[p.tab].id], keys).forEach((k) => due.add(k));
     }
     this.busy = busy;
-    for (const m of machines()) {
+    for (const m of ms) {
       const ready = m.layout === "ready";
       if (ready && this.ready[m.name] === false) for (const k of keys) if (JSON.parse(k)[0] === m.name) due.add(k);
       this.ready[m.name] = ready;
     }
-    if (window()?.active) {
+    if (isWindowActive() && pressureLevel() < 2) {
+      const mult = backoffMultiplier();
+      const effectiveFallback = Math.round(FALLBACK * mult);
       for (const k of keys) {
-        const asks = this.git[k] || this.unsure.has(k);
-        if (asks && !this.folded.has(JSON.parse(k)[0]) && now - (this.checked[k] ?? 0) > FALLBACK) due.add(k);
+        if (!this.git[k] && !this.unsure.has(k)) continue;
+        const delay = this.deferredGit.has(k) ? Math.round(5000 * mult) : effectiveFallback;
+        if (!this.folded.has(JSON.parse(k)[0]) && now - (this.checked[k] ?? 0) > delay) due.add(k);
       }
     }
     return due;
@@ -303,12 +323,24 @@ export default class PlusSpaces extends View {
   }
 
   refreshMachines(cx) {
+    if (this.refreshingMachines || !isWindowVisible()) return;
+    this.refreshingMachines = true;
     cx.spawn(async (cx) => {
       try {
-        const r = await hc(["machine", "ls", "--json"]);
-        if (r.code === 0) this.machines = (JSON.parse(r.stdout).machines ?? []).filter((m) => !m.temporary);
-      } catch {}
-      cx.notify();
+        if (!isWindowVisible()) return;
+        const { value: r } = await withBgSlot(() => hc(["machine", "ls", "--json"]), {
+          priority: "low", maxHoldMs: 10000, label: "spaces.machines",
+        });
+        if (r?.code !== 0) return;
+        const nextMachines = (JSON.parse(r.stdout).machines ?? []).filter((m) => !m.temporary);
+        const nextJson = JSON.stringify(nextMachines);
+        if (nextJson === this.machinesJson) return;
+        this.machines = nextMachines;
+        this.machinesJson = nextJson;
+        cx.notify();
+      } catch {} finally {
+        this.refreshingMachines = false;
+      }
     });
   }
 
@@ -370,7 +402,20 @@ export default class PlusSpaces extends View {
         let next = 0;
         await Promise.all(
           Array.from({ length: Math.min(AT_ONCE, keys.length) }, async () => {
-            while (next < keys.length) await this.check(keys[next++], cx);
+            while (next < keys.length) {
+              const key = keys[next++];
+              const canCheck = isWindowVisible();
+              if (canCheck) {
+                const res = await withBgSlot(() => this.check(key, cx), {
+                  priority: "low", maxHoldMs: 12000, label: "spaces.git",
+                });
+                if (!res.skipped) continue;
+              }
+              this.checked[key] = Date.now();
+              this.git[key] ??= null;
+              this.unsure.add(key);
+              this.deferredGit.add(key);
+            }
           }),
         );
       }
@@ -381,15 +426,24 @@ export default class PlusSpaces extends View {
 
   async check(key, cx) {
     const [on, cwd] = JSON.parse(key);
+    if (!cwd) return;
     this.checked[key] = Date.now();
     this.unsure.delete(key);
+    this.deferredGit.delete(key);
+    const git = (args) => exec("git", [...GIT_READ, ...args], { cwd, on, timeout: 6000 });
     try {
-      const [r, common] = await both(
-        exec("git", ["rev-parse", "--path-format=absolute", "--show-toplevel"], { cwd, on }),
-        exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on }),
-      );
-      if (r.code !== 0 || common.code !== 0) {
-        if (!/not a git repository/i.test(r.code !== 0 ? r.stderr : common.stderr)) {
+      let result = await git(["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"]);
+      let paths = result.stdout.replace(/\r?\n$/, "").split(/\r?\n/);
+      if (paths.length !== 2 && !/not a git repository/i.test(result.stderr) && isWindowVisible()) {
+        const [top, common] = await both(
+          git(["rev-parse", "--path-format=absolute", "--show-toplevel"]),
+          git(["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+        );
+        result = top.code === 0 ? common : top;
+        paths = [top.stdout.replace(/\r?\n$/, ""), common.stdout.replace(/\r?\n$/, "")];
+      }
+      if (result.code !== 0) {
+        if (!/not a git repository/i.test(result.stderr)) {
           this.unsure.add(key);
           this.git[key] ??= null;
         } else {
@@ -397,11 +451,16 @@ export default class PlusSpaces extends View {
         }
         return;
       }
-      const top = toSlash(r.stdout.replace(/\r?\n$/, ""));
-      const repo = toSlash(common.stdout.replace(/\r?\n$/, ""));
+      if (!isWindowVisible()) {
+        this.git[key] ??= null;
+        this.unsure.add(key);
+        this.deferredGit.add(key);
+        return;
+      }
+      const [top, repo] = paths.map(toSlash);
       const [branch, counts] = await both(
-        exec("git", ["symbolic-ref", "-q", "HEAD"], { cwd, on }),
-        exec("git", ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"], { cwd, on }),
+        git(["symbolic-ref", "-q", "HEAD"]),
+        git(["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]),
       );
       const name = repoName(repo);
       const [ahead, behind] = counts.code === 0 ? counts.stdout.trim().split(/\s+/).map(Number) : [0, 0];
@@ -429,12 +488,20 @@ export default class PlusSpaces extends View {
       let current = pending;
       try {
         for (;;) {
-          await current;
+          const paths = await current;
           if (this.watching.get(repo) !== current) return;
-          const mine = JSON.stringify([null, repo]);
-          const keys = Object.keys(this.git).filter((k) => this.git[k]?.repo === mine);
-          if (!keys.length) break;
-          this.refreshGit(keys, cx);
+          if (!paths.length) break;
+          const visible = isWindowVisible();
+          const noisy = isOnlyNoisyGitDirPaths(paths.filter((path) => !/\.lock$/i.test(path)), repo);
+          if (!noisy) {
+            const mine = JSON.stringify([null, repo]);
+            const keys = Object.keys(this.git).filter((k) => this.git[k]?.repo === mine);
+            if (!keys.length) break;
+            if (visible) this.refreshGit(keys, cx);
+            else for (const key of keys) this.deferredGit.add(key);
+          }
+          await cx.sleep(visible ? Math.round((noisy ? 600 : 700) * backoffMultiplier()) : 1500);
+          if (this.watching.get(repo) !== current) return;
           current = watchFolder(repo);
           this.watching.set(repo, current);
         }
@@ -447,23 +514,22 @@ export default class PlusSpaces extends View {
     openOverlay({ mod: "plus-menu", kind: "popup", width: 256, height: 420, props: { tab: "space", target: { id: w.id } } });
   }
 
-  orderingDue(now) {
+  orderingDue(now, ms) {
     return (
       this.ordering &&
       now - this.ordering.at >= 1000 &&
-      this.ordering.machines.every((name) => machines().some((m) => m.name === name && m.layout === "ready"))
+      this.ordering.machines.every((name) => ms.some((m) => m.name === name && m.layout === "ready"))
     );
   }
 
-  ordered() {
+  ordered(allSpaces, ps, ms) {
     const herdSummary = shared("plus.herd.summary") ?? null;
     const selfHerdAlias = herdSummary?.alias ? `hp-${herdSummary.alias}` : null;
     // Anti-Recursion Guard: drop any second-degree nested remote projection (`machine` containing `/`)
     // or accidental self-mounted alias so full-mesh peers always project a clean 1-hop star graph.
-    const sp = spaces().filter(
+    const sp = allSpaces.filter(
       (s) => !s.machine || (!String(s.machine).includes("/") && s.machine !== selfHerdAlias),
     );
-    const ps = panes();
     const ready = (w) => this.shown.has(w.id) || where(w, ps) in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
     for (const w of sp) if (!this.shown.has(w.id) && ready(w)) this.shown.add(w.id);
     const list = sp.map((w, i) => ({ w, i, g: this.git[where(w, ps)] ?? null }));
@@ -481,10 +547,10 @@ export default class PlusSpaces extends View {
     }
     const order = sp.map((w) => w.id);
     const target = out.map((r) => r.w.id);
-    const key = JSON.stringify([order, target, machines()]);
+    const key = JSON.stringify([order, target, ms]);
     if (order.every((id, i) => id === target[i])) {
       this.ordering = null;
-    } else if (this.ordering?.key !== key || this.orderingDue(Date.now())) {
+    } else if (this.ordering?.key !== key || this.orderingDue(Date.now(), ms)) {
       const moved = new Set();
       this.ordering = { key, at: Date.now(), machines: [] };
       for (let i = 0; i < out.length; i++) {
@@ -499,18 +565,21 @@ export default class PlusSpaces extends View {
     return out.filter((r) => this.shown.has(r.w.id));
   }
 
-  grouped(t, collapsed) {
-    const rows = this.ordered();
-    const draw = (r) => (collapsed ? this.compact(r, t) : this.row(r, t));
+  grouped(t, collapsed, { sp, ps, colors }) {
+    const ms = machines();
+    const rows = this.ordered(sp, ps, ms);
+    const fromIndex = this.pressed === null ? -1 : sp.findIndex((s) => s.id === this.pressed);
+    const rowContext = { ps, colors, fromIndex };
+    const draw = (r) => (collapsed ? this.compact(r, t) : this.row(r, t, rowContext));
     this.activeAt = -1;
     let before = 0;
     const remote = [...new Set([...rows.map((r) => r.w.machine).filter(Boolean), ...this.machines.map((m) => m.name), ...Object.keys(this.reconnecting)])].sort();
     const loading = (m) => {
-      const layoutState = machines().find((k) => k.name === m)?.layout;
+      const layoutState = ms.find((k) => k.name === m)?.layout;
       return (
         layoutState === "loading" ||
         (!layoutState && this.machines.some((k) => k.name === m && k.state === "connected")) ||
-        spaces().some((s) => (s.machine ?? null) === m && !this.shown.has(s.id))
+        sp.some((s) => (s.machine ?? null) === m && !this.shown.has(s.id))
       );
     };
     const loadingRow = (m) =>
@@ -756,12 +825,10 @@ export default class PlusSpaces extends View {
       .when(g.behind > 0, (el) => el.child(div().flex_none().text_color(t.ansi1).child(`\u2193${g.behind}`)));
   }
 
-  row({ w, i, g, tree }, t) {
+  row({ w, i, g, tree }, t, { ps, colors, fromIndex }) {
     const on = w.active;
     const hovered = this.hoveredRow === w.id;
-    const folder = effectiveSpaceFolder(w, panes());
-    const fromIndex = this.pressed === null ? -1 : spaces().findIndex((s) => s.id === this.pressed);
-    const colors = shared("space.colors") ?? {};
+    const folder = effectiveSpaceFolder(w, ps);
     const color = colors[w.id] ?? "ansi6";
     const fill = color.startsWith("#") ? color : (MARK[color] ?? t[color]);
     const quickBtn = (id, iconName, tip, fn) =>
@@ -845,7 +912,17 @@ export default class PlusSpaces extends View {
           .gap(8)
           .items_center()
           .when(Boolean(tree), (el) => el.pl(22).child(svg("mods/plus-spaces/assets/branch.svg").size(13).flex_none().text_color(t.dim)))
-          .when(!tree, (el) =>
+          .when(!tree && safeLayoutOptions().space_marks === "color", (el) =>
+            el.child(
+              h_flex()
+                .size(18)
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .child(div().size(8).rounded_full().bg(fill)),
+            ),
+          )
+          .when(!tree && safeLayoutOptions().space_marks !== "color", (el) =>
             el.child(
               h_flex()
                 .size(18)
@@ -896,9 +973,11 @@ export default class PlusSpaces extends View {
     const collapsed = narrow();
     const palette = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
     const sp = spaces();
+    const ps = panes();
+    const colors = shared("space.colors") ?? {};
     const ids = new Set(sp.map((p) => p.id));
-    const kept = Object.fromEntries(Object.entries(shared("space.colors") ?? {}).filter(([id]) => ids.has(id)));
-    let changed = Object.keys(kept).length !== Object.keys(shared("space.colors") ?? {}).length;
+    const kept = Object.fromEntries(Object.entries(colors).filter(([id]) => ids.has(id)));
+    let changed = Object.keys(kept).length !== Object.keys(colors).length;
     for (const p of sp) {
       if (kept[p.id] || p.name === "~") continue;
       const uses = (c) => Object.values(kept).filter((v) => v === c).length;
@@ -906,7 +985,7 @@ export default class PlusSpaces extends View {
       changed = true;
     }
     if (changed) setShared("space.colors", kept);
-    const list = this.grouped(t, collapsed);
+    const list = this.grouped(t, collapsed, { sp, ps, colors: kept });
     const active = sp.find((p) => p.active)?.id;
     if (active !== this.revealed || this.activeAt !== this.revealedAt) {
       this.revealed = active;
@@ -954,7 +1033,10 @@ export default class PlusSpaces extends View {
           .overflow_y_scrollbar()
           .mode("always")
           .track_scroll(this.scroll)
-          .on_size_change((_size, cx) => {
+          .on_size_change((size, cx) => {
+            const height = size?.height ?? 0;
+            if (Math.abs(height - (this.lastListHeight ?? 0)) <= 2) return;
+            this.lastListHeight = height;
             if (this.activeAt >= 0) {
               this.scroll.scroll_to_item(this.activeAt);
               cx.notify();

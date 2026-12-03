@@ -1,7 +1,15 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { panes, props, run, theme, layout, spaces } from "herdr";
-import { closePaneKeepSpace, effectiveSpaceFolder, NEW_TAB_ICON, openInExplorer, shortPath, withAlpha } from "./shared/utils.js";
+import {
+  closePaneKeepSpace,
+  effectiveSpaceFolder,
+  NEW_TAB_ICON,
+  openInExplorer,
+  programThemeInk,
+  shortPath,
+  withAlpha,
+} from "./shared/utils.js";
 import { tr } from "./shared/i18n.js";
 
 function paneFrame(node) {
@@ -29,10 +37,6 @@ export default class PlusPane extends View {
     this.hovered = false;
   }
 
-  me() {
-    return panes().find((p) => p.pane === props()?.pane);
-  }
-
   btn(t, id, iconName, tip, onClick) {
     return div()
       .id(id)
@@ -51,9 +55,15 @@ export default class PlusPane extends View {
   }
 
   render() {
-    const t = theme();
-    const p = this.me();
+    const pane = props()?.pane;
+    const all = panes();
+    const p = all.find((x) => x.pane === pane);
     if (!p) return div();
+
+    const base = theme();
+    const background = p.program_background;
+    const t = background ? programThemeInk(base, background) : base;
+
     const MOD_TITLES = {
       "plus-viewer": tr("文档预览", "Viewer"),
       "plus-diff": "Git",
@@ -66,42 +76,79 @@ export default class PlusPane extends View {
     const isEmptyPane = p.mod === "plus-empty";
     const ownerSpace = spaces().find((s) => (s.tabs ?? []).some((tb) => tb.id === p.tab));
     const modTitle = p.mod ? (MOD_TITLES[p.mod] ?? p.mod.replace(/^plus-/, "")) : null;
+    // Ignore bare terminal address like "t16" as a title
+    const liveTitle = p.title && p.title !== p.terminal && !/^t\d+$/.test(p.title) ? p.title : null;
     const name = isEmptyPane
       ? tr("新标签页", "New Tab")
       : (p.name ||
         ((p.program?.agent || p.program?.shell) && p.program.name) ||
         modTitle ||
-        p.title ||
+        liveTitle ||
         p.program?.name ||
         tr("终端", "Terminal"));
     const pic = isEmptyPane
       ? svg(`mods/plus-pane/assets/${NEW_TAB_ICON}.svg`).size(13.5).flex_none().text_color(t.accent)
-      : icon(p.program, 14, t.dim);
+      : icon(p.program, 14, p.focused ? t.foreground : t.dim);
     const st = p.status;
-    const pane = p.pane;
-    const bottom = paneFrame(layout())?.header?.position === "bottom";
-    const cwd = p.cwd || effectiveSpaceFolder(ownerSpace, panes()) || "";
+    const frame = paneFrame(layout());
+    const bottom = frame?.header?.position === "bottom";
+    const sheetHeader = Boolean(frame?.header?.program_background);
+    const cwd = p.cwd || effectiveSpaceFolder(ownerSpace, all) || "";
     const machine = ownerSpace?.machine ?? null;
+    const cwdLabel = p.branch ? `${shortPath(cwd)} · ${p.branch}` : shortPath(cwd);
 
     return h_flex()
       .id(`pane-head-${pane}`)
       .size_full()
-      .px(10)
-      .gap(7)
+      .px(sheetHeader ? 14 : 10)
+      .gap(8)
       .items_center()
-      .bg(t.background)
-      .when(bottom, (el) => el.border_t(1))
-      .when(!bottom, (el) => el.border_b(1))
-      .border_color(t.border)
-      .text_size(12)
+      .when(!background, (el) => el.bg(t.background))
+      .when(!sheetHeader && bottom, (el) => el.border_t(1).border_color(t.border))
+      .when(!sheetHeader && !bottom, (el) => el.border_b(1).border_color(t.border))
+      .text_size(12.5)
       .on_hover((hovered, cx) => {
         this.hovered = hovered;
         cx.notify();
       })
       .on_click(() => run("pane.focus", { pane }))
-      .when(Boolean(pic), (el) => el.child(pic))
-      .child(div().flex_none().truncate().max_w(260).font_medium().text_color(t.foreground).child(name))
-      .child(div().flex_1().min_w(0).truncate().text_color(t.dim).tooltip(cwd).child(shortPath(cwd)))
+      .when(Boolean(pic), (el) => el.child(div().flex_none().opacity(p.focused || background ? 1 : 0.65).child(pic)))
+      .child(
+        div()
+          .flex_none()
+          .truncate()
+          .max_w(260)
+          .font_medium()
+          .text_color(p.focused ? t.foreground : t.muted)
+          .child(name),
+      )
+      .when(Boolean(p.zoomed), (el) =>
+        el.child(
+          h_flex()
+            .id(`ph-zoomed-${pane}`)
+            .flex_none()
+            .h(20)
+            .px(7)
+            .gap(5)
+            .items_center()
+            .rounded(6)
+            .bg(withAlpha(t.accent, "24"))
+            .text_size(11)
+            .font_medium()
+            .text_color(t.accent)
+            .cursor_pointer()
+            .hover((s) => s.bg(withAlpha(t.accent, "38")))
+            .tooltip(tr("还原显示全部分屏", "Show all panes"))
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              run("pane.zoom", { pane });
+            })
+            .child(svg("mods/plus-pane/assets/unzoom.svg").size(12))
+            .child(tr(`已放大 · ${all.filter((o) => o.tab === p.tab).length} 分屏`, `Zoomed · ${all.filter((o) => o.tab === p.tab).length} panes`)),
+        ),
+      )
+      .child(div().flex_1().min_w(0).truncate().text_color(t.dim).tooltip(cwd).child(cwdLabel))
       .when(st === "working", (el) =>
         el.child(svg("mods/plus-pane/assets/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)),
       )

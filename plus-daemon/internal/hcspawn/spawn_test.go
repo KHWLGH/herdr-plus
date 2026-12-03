@@ -91,4 +91,19 @@ func TestParseArgsAndBuildRunParams(t *testing.T) {
 	if !ok || lm["role"] != "executor" || lm["herdr.display_mode"] != "light" || lm["herdr.display_bg"] != "#ffffff" {
 		t.Fatalf("unexpected labels: %#v", params["labels"])
 	}
+	if noNotify, _ := params["no_notify"].(bool); !noNotify {
+		t.Fatalf("expected no_notify=true by default for executor sub-agent, got %#v", params["no_notify"])
+	}
+
+	// Explicit --notify opts back into herdr-core parent notes
+	notifyOpts, err := ParseArgs([]string{
+		"--bg", "--notify", "--label", "role=executor", "--label", "auto_review=planner", "--", "codex", "hi",
+	})
+	if err != nil {
+		t.Fatalf("ParseArgs(--notify) error: %v", err)
+	}
+	notifyParams := BuildRunParams(notifyOpts, disp)
+	if _, hasNoNotify := notifyParams["no_notify"]; hasNoNotify {
+		t.Fatalf("expected --notify to omit no_notify, got %#v", notifyParams["no_notify"])
+	}
 }

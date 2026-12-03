@@ -1,17 +1,29 @@
 import { View, div, svg, image } from "gpui-kit";
-import { h_flex, ScrollHandle } from "gpui-base";
+import { Button, h_flex, Scrollbar, ScrollHandle } from "gpui-base";
 import { agents, spaces, panes, terminals, run, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand, notify, checking } from "herdr";
 import {
   closePaneKeepSpace,
   closeTabKeepSpace,
+  DEFAULT_SIDEBAR_WIDTH,
   findLayoutNode,
+  hideSidebarSheet,
+  inkOnHex,
   isEmptyModTab,
+  mixHex,
   NEW_TAB_ICON,
   openDiffTab,
   openSessionsTab,
   openSubagentsTab,
   processPendingNewTabSpaces,
+  rememberSidebarWidth,
+  resizeSidebarSheet,
+  showSidebarSheet,
+  sidebarButtonMode,
+  sidebarExpanded,
+  sidebarRailWidth,
+  sidebarWidthKey,
   syncActiveDisplayTheme,
+  toggleSidebarSheet,
   withAlpha,
 } from "./shared/utils.js";
 import {
@@ -21,8 +33,21 @@ import {
   reviewBlockedSubagentInstant,
 } from "./shared/cli-collab.js";
 import { tr } from "./shared/i18n.js";
+import { pressureLevel, recordTimerTick } from "./shared/perf-guard.js";
 
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
+const MAX_CONCURRENT_REVIEWS = 1;
+const TAB_HEIGHT = 35;
+
+function isLiveSubagent(terminal) {
+  return terminal.state === "live" && (
+    Boolean(terminal.parent) ||
+    terminal.template === "executor" ||
+    terminal.template === "explorer" ||
+    terminal.labels?.role === "executor" ||
+    terminal.labels?.role === "explorer"
+  );
+}
 
 function label(tab, lead) {
   if (lead?.mod === "plus-empty") return tr("新标签页", "New Tab");
@@ -41,10 +66,15 @@ export default class PlusTabs extends View {
     this.middlePressed = null;
     this.hoveredTab = null;
     this.scroll = ScrollHandle.new();
+    this.rowWidth = null;
+    this.sidebarMode = undefined;
+    this.lastScrollWidth = 0;
+    this.tabWidths = new Map();
     this.lastForceCloseAt = shared("plus.tabs.forceClose")?.at ?? 0;
     this.handledPendingNewTabTokens = new Set();
     this.blockedSince = new Map();
     this.notifyingBlocked = new Set();
+    this._skipBlockedTick = false;
     try { this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}"); } catch { this.panels = {}; }
     if (!this.panels || typeof this.panels !== "object" || Array.isArray(this.panels)) this.panels = {};
     this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
@@ -115,27 +145,34 @@ export default class PlusTabs extends View {
   }
 
   checkBlockedSubagents(cx) {
+    recordTimerTick("plus-tabs.blocked", 2000);
     if (checking()) return;
+    if (pressureLevel() >= 2) {
+      this._skipBlockedTick = !this._skipBlockedTick;
+      if (this._skipBlockedTick) return;
+    }
+    const allTerms = terminals();
+    const liveSubagents = allTerms.filter(isLiveSubagent);
+    if (this.blockedSince.size === 0 && liveSubagents.length === 0) return;
+    const allAgents = agents();
+    const statusByAddr = new Map(allAgents.map((a) => [a.address, a.status]));
+    if (
+      this.blockedSince.size === 0 &&
+      !liveSubagents.some((t) => (statusByAddr.get(t.address) ?? t.status) === "blocked")
+    ) {
+      return;
+    }
     if (!isAutoPlannerReviewEnabled()) {
       this.blockedSince.clear();
       return;
     }
-    const allTerms = terminals();
-    const allAgents = agents();
     const liveSet = new Set(allTerms.filter((t) => t.state === "live").map((t) => t.address));
-    const statusByAddr = new Map(allAgents.map((a) => [a.address, a.status]));
     const now = Date.now();
     const blockedNow = new Set();
+    let candidate = null;
+    let oldest = Infinity;
 
-    for (const tm of allTerms) {
-      if (tm.state !== "live") continue;
-      const isSubagent =
-        Boolean(tm.parent) ||
-        tm.template === "executor" ||
-        tm.template === "explorer" ||
-        tm.labels?.role === "executor" ||
-        tm.labels?.role === "explorer";
-      if (!isSubagent) continue;
+    for (const tm of liveSubagents) {
       const st = statusByAddr.get(tm.address) ?? tm.status;
       if (st !== "blocked") continue;
       blockedNow.add(tm.address);
@@ -143,9 +180,16 @@ export default class PlusTabs extends View {
         this.blockedSince.set(tm.address, now);
         continue;
       }
-      const elapsed = now - this.blockedSince.get(tm.address);
-      if (elapsed < 2000 || this.notifyingBlocked.has(tm.address)) continue;
+      const since = this.blockedSince.get(tm.address);
+      if (now - since < 2000 || since >= oldest || this.notifyingBlocked.size >= MAX_CONCURRENT_REVIEWS) continue;
+      oldest = since;
+      candidate = tm;
+    }
 
+    if (candidate) {
+      const tm = candidate;
+      // Give the next slot to the prompt that has waited longest since its last attempt.
+      this.blockedSince.set(tm.address, now);
       this.notifyingBlocked.add(tm.address);
       const snapshot = { address: tm.address, name: tm.name, template: tm.template, parent: tm.parent ?? null };
       cx.spawn(async () => {
@@ -165,13 +209,6 @@ export default class PlusTabs extends View {
               body: res.reason || tr("已拒绝该操作并引导修正", "Rejected unsafe/out-of-scope action"),
               level: "warning",
               timeout: 3600,
-            });
-          } else if (res.decision === "forwarded") {
-            notify({
-              title: tr(`已交由空闲规划者审核：「${res.labelName}」`, `Sent "${res.labelName}" to idle Planner`),
-              body: tr("规划者审核通过后将执行", "Planner will review and approve"),
-              level: "info",
-              timeout: 2800,
             });
           } else if (res.decision === "escalate") {
             notify({
@@ -213,14 +250,42 @@ export default class PlusTabs extends View {
     }
   }
 
+  syncSidebar(sidebar) {
+    const previous = this.sidebarMode;
+    const mode = (this.sidebarMode = sidebarButtonMode());
+    if (!sidebar) return;
+
+    const width = sidebar.size?.px ?? DEFAULT_SIDEBAR_WIDTH;
+    if (mode === "hide" && !sidebarExpanded(width) && (previous === "rail" || sidebar.hidden)) {
+      if (previous === "rail" && !sidebar.hidden) hideSidebarSheet();
+      const remembered = shared(sidebarWidthKey());
+      resizeSidebarSheet(sidebarExpanded(remembered) ? remembered : DEFAULT_SIDEBAR_WIDTH);
+    } else if (mode === "rail" && previous === "hide" && sidebar.hidden) {
+      if (sidebarExpanded(width)) setShared(sidebarWidthKey(), width);
+      resizeSidebarSheet(sidebarRailWidth());
+      showSidebarSheet();
+    }
+  }
+
   render() {
     const t = theme();
     const allSpaces = spaces();
     const allPanes = panes();
+    const root = layout();
+    const sidebar = findLayoutNode(root, "sidebar");
+    const w = window();
+
     if (!checking()) {
       syncActiveDisplayTheme(t);
       processPendingNewTabSpaces(allSpaces, allPanes, this.handledPendingNewTabTokens);
+      rememberSidebarWidth(root, sidebar);
+      this.syncSidebar(sidebar);
+      const leftMargin = findLayoutNode(root, "sheet-left-margin");
+      if (leftMargin && Boolean(leftMargin.hidden) === Boolean(sidebar?.hidden)) {
+        run(sidebar?.hidden ? "layout.show" : "layout.hide", { id: "sheet-left-margin" });
+      }
     }
+
     const space = allSpaces.find((p) => p.active);
     const rawTabs = space?.tabs ?? [];
 
@@ -235,6 +300,10 @@ export default class PlusTabs extends View {
     const pinnedTabs = rawTabs.filter((tab) => pinnedSet.has(tab.id));
     const normalTabs = rawTabs.filter((tab) => !pinnedSet.has(tab.id));
     const shown = [...pinnedTabs, ...normalTabs];
+    const shownIds = new Set(shown.map((tab) => tab.id));
+    for (const id of this.tabWidths.keys()) {
+      if (!shownIds.has(id)) this.tabWidths.delete(id);
+    }
 
     const active = shown.findIndex((tab) => tab.active);
     const selected = shown[active]?.id;
@@ -244,17 +313,44 @@ export default class PlusTabs extends View {
       if (active >= 0) this.scroll.scroll_to_item(active);
     }
 
+    const zoom = settings().zoom || 1;
+    const lightsPadding =
+      w?.platform === "macos" && w.titlebar === "none" && !w.fullscreen && root?.traffic_lights
+        ? Math.max(0, (root.traffic_lights[0] + 64) / zoom - (sidebar?.hidden ? 0 : sidebar?.size?.px ?? 0))
+        : 0;
+    const rowWidth = (this.rowWidth ?? Infinity) / zoom;
+    const windows = w?.platform === "windows";
+    const captions = w?.buttons ? 3 * (windows ? 28 : 22) + 2 * 8 + 16 : 0;
+    const restoreW = sidebar?.hidden ? 30 : 0;
+    const compact = rowWidth - Math.max(11, lightsPadding) - 12 - captions - restoreW - 28 < 90;
+    const leftPad = Math.max(compact ? 4 : 11, lightsPadding);
+    const rightPad = compact ? 4 : 10;
+    const showPanelLabels = !Number.isFinite(rowWidth) || rowWidth >= 680;
+
+    // Sheet-connected active tab adopts a fullscreen program's painted background
+    const onSheet = allPanes.filter((p) => p.tab === selected);
+    const sheetColor = (onSheet.find((p) => p.zoomed) ?? (onSheet.length === 1 ? onSheet[0] : null))?.program_background ?? null;
+    const sheetInk = sheetColor && inkOnHex(sheetColor);
+    const closeInk = sheetColor && mixHex(sheetColor, sheetInk, 0.78);
+    const foot = (side) =>
+      svg(`mods/plus-tabs/assets/foot-${side}.svg`)
+        .size(9)
+        .absolute()
+        .bottom(0)
+        .text_color(sheetColor ?? t.background);
+
     const stop = (_e, cx) => cx.stop_propagation();
-    const button = (id, labelEl, action, tip = null) =>
+    const button = (id, labelEl, action, tip = null, round = false, size = round ? 22 : 28) =>
       div()
         .id(id)
-        .size(26)
+        .size(size)
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .rounded(6)
-        .text_color(t.dim)
+        .rounded(round ? size / 2 : 6)
+        .when(round, (el) => el.bg(t.raised))
+        .text_color(t.muted)
         .cursor_pointer()
         .when(Boolean(tip), (el) => el.tooltip(tip))
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -275,23 +371,22 @@ export default class PlusTabs extends View {
       const name = label(c, lead);
       const isSoleNewTab = rawTabs.length === 1 && isEmptyModTab(c, allPanes);
       const showClose = (c.active || this.hoveredTab === c.id) && !isPinned && !isSoleNewTab;
+      const programSheet = c.active && Boolean(sheetColor);
+      const ink = c.active ? (sheetInk ?? t.foreground) : t.muted;
 
-      return h_flex()
+      const tabEl = h_flex()
         .id(`tab-${c.id}`)
-        .h(29)
-        .px(isPinned ? 8 : 10)
+        .h(TAB_HEIGHT)
+        .px(isPinned ? 9 : 12)
         .gap(6)
-        .rounded(7)
+        .rounded_t(9)
         .items_center()
         .flex_none()
-        .text_size(12.6)
+        .text_size(12.5)
         .cursor_pointer()
-        .when(i <= active, (el) => el.on_size_change((_size, cx) => { this.scroll.scroll_to_item(active); cx.notify(); }))
-        .border(1)
-        .border_color(c.active ? t.border : t.chrome)
-        .bg(c.active ? t.raised : t.chrome)
-        .text_color(c.active ? t.foreground : t.muted)
-        .hover((s) => s.bg(t.hover))
+        .when(c.active, (el) => el.bg(sheetColor ?? t.background).font_medium())
+        .when(!programSheet, (el) => el.hover((s) => s.bg(t.hover)))
+        .text_color(ink)
         .on_hover((on, cx) => {
           const next = on ? c.id : this.hoveredTab === c.id ? null : this.hoveredTab;
           if (next !== this.hoveredTab) {
@@ -338,7 +433,12 @@ export default class PlusTabs extends View {
           el.child(svg("mods/plus-tabs/assets/pin.svg").size(11).flex_none().text_color(t.accent)),
         )
         .when(Boolean(program?.icon), (el) =>
-          el.child(program.tint ? svg(program.icon).size(13.5).text_color(t.muted) : image(program.icon).size(13.5)),
+          el.child(
+            div()
+              .flex_none()
+              .opacity(c.active ? 1 : 0.65)
+              .child(program.tint ? svg(program.icon).size(13.5).text_color(ink) : image(program.icon).size(13.5)),
+          ),
         )
         .when(Boolean(modName), (el) =>
           el.child(
@@ -357,10 +457,13 @@ export default class PlusTabs extends View {
             )
               .size(13.5)
               .flex_none()
-              .text_color(t.accent),
+              .text_color(c.active ? t.accent : t.muted),
           ),
         )
-        .child(div().max_w(isPinned ? 120 : 170).truncate().child(c.zoomed ? tr(`${name} [放大]`, `${name} [Zoomed]`) : name))
+        .child(div().min_w(0).max_w(isPinned ? 120 : 170).truncate().child(name))
+        .when(Boolean(c.zoomed), (el) =>
+          el.child(svg("mods/plus-tabs/assets/unzoom.svg").size(12).flex_none().text_color(t.accent)),
+        )
         .when(c.status === "working", (el) =>
           el.child(svg("mods/plus-tabs/assets/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)),
         )
@@ -373,8 +476,8 @@ export default class PlusTabs extends View {
               .id(`close-${c.id}`)
               .p(2)
               .rounded(4)
-              .text_color(t.dim)
-              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .text_color(closeInk ?? t.dim)
+              .hover((s) => s.bg(t.hover).text_color(ink))
               .on_mouse_down("left", stop)
               .on_click((_e, cx) => {
                 cx.stop_propagation();
@@ -383,15 +486,27 @@ export default class PlusTabs extends View {
               .child(svg("mods/plus-tabs/assets/close.svg").size(11.5)),
           ),
         );
-    };
 
-    const root = layout();
-    const sidebar = findLayoutNode(root, "sidebar");
-    const w = window();
-    const lightsPadding =
-      w?.platform === "macos" && w.titlebar === "none" && !w.fullscreen && root?.traffic_lights
-        ? Math.max(10, (root.traffic_lights[0] + 64) / (settings().zoom || 1) - (sidebar?.hidden ? 0 : sidebar?.size?.px ?? 0))
-        : 10;
+      return h_flex()
+        .id(`tab-slot-${c.id}`)
+        .relative()
+        .h(TAB_HEIGHT)
+        .items_start()
+        .flex_none()
+        .when(c.active && !compact, (el) => el.px(9))
+        .on_size_change((size, cx) => {
+          const width = size?.width ?? 0;
+          if (Math.abs(width - (this.tabWidths.get(c.id) ?? 0)) <= 1) return;
+          this.tabWidths.set(c.id, width);
+          if (i <= active) {
+            this.scroll.scroll_to_item(active);
+            cx.notify();
+          }
+        })
+        .child(tabEl)
+        .when(c.active && !compact, (el) => el.child(foot("left").left(0)))
+        .when(c.active && !compact, (el) => el.child(foot("right").right(0)));
+    };
 
     const panel = findLayoutNode(root, "panel");
     const body = findLayoutNode(root, "panel-body");
@@ -401,31 +516,24 @@ export default class PlusTabs extends View {
 
     const changeCount = (shared("plus.changes.counts") ?? {})[space?.id] ?? 0;
     const allTerms = terminals();
-    const liveSubCount = allTerms.filter(
-      (tm) =>
-        tm.state === "live" &&
-        (Boolean(tm.parent) ||
-          tm.template === "executor" ||
-          tm.template === "explorer" ||
-          tm.labels?.role === "executor" ||
-          tm.labels?.role === "explorer"),
-    ).length;
+    const liveSubCount = allTerms.filter(isLiveSubagent).length;
 
     const panelButton = (id, labelText, iconName, badgeCount = 0) => {
       const on = panel && !panel.hidden && body?.active === id;
       return h_flex()
         .id(`panel-${id}`)
-        .h(26)
-        .px(8)
+        .h(27)
+        .px(showPanelLabels ? 8 : 7)
         .gap(5)
         .flex_none()
         .items_center()
-        .rounded(6)
+        .rounded(7)
         .cursor_pointer()
         .text_size(12)
+        .when(!showPanelLabels, (el) => el.tooltip(labelText))
         .bg(on ? t.selected : t.chrome)
         .text_color(on ? t.foreground : t.muted)
-        .hover((s) => s.bg(t.hover))
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_mouse_down("left", stop)
         .on_click(() => {
           if (on) run("layout.hide", { id: "panel" });
@@ -435,7 +543,7 @@ export default class PlusTabs extends View {
           }
         })
         .child(svg(`mods/plus-tabs/assets/${iconName}.svg`).size(13.5))
-        .child(labelText)
+        .when(showPanelLabels, (el) => el.child(labelText))
         .when(badgeCount > 0, (el) =>
           el.child(
             div()
@@ -459,17 +567,26 @@ export default class PlusTabs extends View {
     const subTabActive = shown.some((tb) => tb.active && allPanes.some((p) => p.tab === tb.id && p.mod === "plus-subagents"));
     const subPanelOn = Boolean(panel && !panel.hidden && body?.active === "subagents");
     const subOn = subPanelOn || subTabActive;
+    const captionSize = compact ? 20 : windows ? 28 : 22;
 
     return h_flex()
+      .id("plus-sheet-tab-row")
+      .relative()
       .size_full()
       .min_w(0)
-      .px(10)
-      .pl(lightsPadding)
+      .pl(leftPad)
+      .pr(rightPad)
       .gap(4)
-      .items_center()
+      .items_end()
       .bg(t.chrome)
-      .border_b(1)
-      .border_color(t.border)
+      .on_size_change(({ width }, cx) => {
+        if (Math.abs((width ?? 0) - (this.rowWidth ?? 0)) <= 2) return;
+        this.rowWidth = width;
+        cx.notify();
+      })
+      .on_window_mouse_move((e) => {
+        if (e.pressed_button !== "left") this.pressed = null;
+      })
       .on_mouse_up("left", () => {
         this.pressed = null;
       })
@@ -477,24 +594,47 @@ export default class PlusTabs extends View {
         this.middlePressed = null;
       })
       .on_scroll_wheel((e) => this.wheel(e))
+      .when(Boolean(sidebar?.hidden), (el) =>
+        el.child(
+          h_flex()
+            .h(TAB_HEIGHT)
+            .flex_none()
+            .items_center()
+            .child(
+              Button.new("restore-sidebar")
+                .size(28)
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(6)
+                .text_color(t.muted)
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .focus((s) => s.bg(t.selected))
+                .tooltip(tr("展开侧栏", "Show sidebar"))
+                .on_mouse_down("left", stop)
+                .on_click(toggleSidebarSheet)
+                .child(svg("mods/plus-tabs/assets/sidebar.svg").size(15)),
+            ),
+        ),
+      )
       .child(
-        h_flex()
-          .flex_1()
+        div()
+          .relative()
+          .flex_initial()
           .min_w(0)
           .h_full()
-          .items_center()
-          .gap(4)
           .child(
             h_flex()
               .id("tab-scroll")
-              .flex_initial()
-              .min_w(0)
               .h_full()
-              .items_center()
-              .gap(3)
+              .items_end()
               .overflow_x_scroll()
               .track_scroll(this.scroll)
-              .on_size_change((_size, cx) => {
+              .on_size_change((size, cx) => {
+                const width = size?.width ?? 0;
+                if (Math.abs(width - this.lastScrollWidth) <= 1) return;
+                this.lastScrollWidth = width;
                 if (active >= 0) {
                   this.scroll.scroll_to_item(active);
                   cx.notify();
@@ -502,10 +642,20 @@ export default class PlusTabs extends View {
               })
               .children(shown.map(item)),
           )
+          .when(shown.length > 0, (el) =>
+            el.child(Scrollbar.horizontal("tab-scroll").viewport_from_layout().absolute().top(6).left(0).right(0).h(9)),
+          ),
+      )
+      .child(
+        div()
+          .h(TAB_HEIGHT)
+          .flex_none()
+          .flex()
+          .items_center()
           .child(
             div()
               .id("tab-new")
-              .size(27)
+              .size(28)
               .flex_none()
               .flex()
               .items_center()
@@ -528,167 +678,180 @@ export default class PlusTabs extends View {
                 });
               })
               .child(svg("mods/plus-tabs/assets/plus.svg").size(14.5)),
-          )
-          .child(div().flex_1().h_full()),
-      )
-      .when(enabled.includes("files"), (el) => el.child(panelButton("files", tr("文件", "Files"), "file")))
-      .child(
-        h_flex()
-          .id("panel-sessions")
-          .h(26)
-          .px(8)
-          .gap(5)
-          .flex_none()
-          .items_center()
-          .rounded(6)
-          .cursor_pointer()
-          .text_size(12)
-          .bg(sessOn ? t.selected : t.chrome)
-          .text_color(sessOn ? t.foreground : t.muted)
-          .hover((s) => s.bg(t.hover))
-          .tooltip(
-            tr(
-              "切换右侧对话历史面板（Claude / Codex / Antigravity / Pi / OpenCode）· Ctrl+点击打开全屏双栏视图",
-              "Toggle Agent Sessions sidebar · Ctrl+Click for full dual-pane tab",
-            ),
-          )
-          .on_mouse_down("left", stop)
-          .on_click((e) => {
-            if (e?.modifiers?.control || e?.modifiers?.shift) {
-              openSessionsTab(space?.id);
-              return;
-            }
-            if (sessPanelOn) {
-              run("layout.hide", { id: "panel" });
-            } else if (sessTabActive) {
-              const activeSessTab = shown.find(
-                (tb) => tb.active && allPanes.some((p) => p.tab === tb.id && p.mod === "plus-sessions"),
-              );
-              if (activeSessTab) {
-                closeTabKeepSpace(activeSessTab.id, { skipConfirm: true });
-              }
-              run("layout.select", { stack: "panel-body", child: "sessions" });
-              run("layout.show", { id: "panel" });
-            } else {
-              run("layout.select", { stack: "panel-body", child: "sessions" });
-              run("layout.show", { id: "panel" });
-            }
-          })
-          .child(svg("mods/plus-tabs/assets/messages.svg").size(13.5))
-          .child(tr("对话", "Sessions")),
-      )
-      .child(
-        h_flex()
-          .id("panel-subagents")
-          .h(26)
-          .px(8)
-          .gap(5)
-          .flex_none()
-          .items_center()
-          .rounded(6)
-          .cursor_pointer()
-          .text_size(12)
-          .bg(subOn ? t.selected : t.chrome)
-          .text_color(subOn ? t.foreground : t.muted)
-          .hover((s) => s.bg(t.hover))
-          .tooltip(
-            tr(
-              "切换右侧子智能体与协同管理面板 (Ctrl+Shift+A) · Ctrl+点击打开全屏双栏视图",
-              "Toggle Sub-agents & Collaboration sidebar (Ctrl+Shift+A) · Ctrl+Click for full dual-pane tab",
-            ),
-          )
-          .on_mouse_down("left", stop)
-          .on_click((e) => {
-            if (e?.modifiers?.control || e?.modifiers?.shift) {
-              openSubagentsTab(space?.id);
-              return;
-            }
-            if (subPanelOn) {
-              run("layout.hide", { id: "panel" });
-            } else if (subTabActive) {
-              const activeSubTab = shown.find(
-                (tb) => tb.active && allPanes.some((p) => p.tab === tb.id && p.mod === "plus-subagents"),
-              );
-              if (activeSubTab) {
-                closeTabKeepSpace(activeSubTab.id, { skipConfirm: true });
-              }
-              run("layout.select", { stack: "panel-body", child: "subagents" });
-              run("layout.show", { id: "panel" });
-            } else {
-              run("layout.select", { stack: "panel-body", child: "subagents" });
-              run("layout.show", { id: "panel" });
-            }
-          })
-          .child(svg("mods/plus-tabs/assets/layers.svg").size(13.5))
-          .child(tr("协同", "Sub-agents"))
-          .when(liveSubCount > 0, (el) =>
-            el.child(
-              div()
-                .px(5)
-                .rounded(8)
-                .bg(withAlpha(t.accent, "28"))
-                .text_size(10)
-                .font_semibold()
-                .text_color(t.accent)
-                .child(String(liveSubCount)),
-            ),
           ),
       )
+      .child(div().flex_1().h_full())
       .child(
         h_flex()
-          .id("panel-git")
-          .h(26)
-          .px(8)
-          .gap(5)
+          .h(TAB_HEIGHT)
           .flex_none()
           .items_center()
-          .rounded(6)
-          .cursor_pointer()
-          .text_size(12)
-          .bg(gitOn ? t.selected : t.chrome)
-          .text_color(gitOn ? t.foreground : t.muted)
-          .hover((s) => s.bg(t.hover))
-          .tooltip(tr("切换右侧 Git 面板（变更与提交树）· Ctrl+点击打开全屏双栏视图", "Toggle Git sidebar (changes & commit graph) · Ctrl+Click for full diff tab"))
-          .on_mouse_down("left", stop)
-          .on_click((e) => {
-            if (e?.modifiers?.control || e?.modifiers?.shift) {
-              openDiffTab(space?.id);
-              return;
-            }
-            if (gitPanelOn) {
-              run("layout.hide", { id: "panel" });
-            } else if (diffActive) {
-              const activeDiffTab = shown.find((tb) => tb.active && allPanes.some((p) => p.tab === tb.id && p.mod === "plus-diff"));
-              if (activeDiffTab) {
-                closeTabKeepSpace(activeDiffTab.id, { skipConfirm: true });
-              }
-              run("layout.select", { stack: "panel-body", child: "changes" });
-              run("layout.show", { id: "panel" });
-            } else {
-              run("layout.select", { stack: "panel-body", child: "changes" });
-              run("layout.show", { id: "panel" });
-            }
-          })
-          .child(svg("mods/plus-tabs/assets/git-branch.svg").size(13.5))
-          .child("Git")
-          .when(changeCount > 0, (el) =>
+          .gap(3)
+          .when(enabled.includes("files"), (el) => el.child(panelButton("files", tr("文件", "Files"), "file")))
+          .child(
+            h_flex()
+              .id("panel-sessions")
+              .h(27)
+              .px(showPanelLabels ? 8 : 7)
+              .gap(5)
+              .flex_none()
+              .items_center()
+              .rounded(7)
+              .cursor_pointer()
+              .text_size(12)
+              .bg(sessOn ? t.selected : t.chrome)
+              .text_color(sessOn ? t.foreground : t.muted)
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .tooltip(
+                tr(
+                  "切换右侧对话历史面板（Claude / Codex / Antigravity / Pi / OpenCode）· Ctrl+点击打开全屏双栏视图",
+                  "Toggle Agent Sessions sidebar · Ctrl+Click for full dual-pane tab",
+                ),
+              )
+              .on_mouse_down("left", stop)
+              .on_click((e) => {
+                if (e?.modifiers?.control || e?.modifiers?.shift) {
+                  openSessionsTab(space?.id);
+                  return;
+                }
+                if (sessPanelOn) {
+                  run("layout.hide", { id: "panel" });
+                } else if (sessTabActive) {
+                  const activeSessTab = shown.find(
+                    (tb) => tb.active && allPanes.some((p) => p.tab === tb.id && p.mod === "plus-sessions"),
+                  );
+                  if (activeSessTab) {
+                    closeTabKeepSpace(activeSessTab.id, { skipConfirm: true });
+                  }
+                  run("layout.select", { stack: "panel-body", child: "sessions" });
+                  run("layout.show", { id: "panel" });
+                } else {
+                  run("layout.select", { stack: "panel-body", child: "sessions" });
+                  run("layout.show", { id: "panel" });
+                }
+              })
+              .child(svg("mods/plus-tabs/assets/messages.svg").size(13.5))
+              .when(showPanelLabels, (el) => el.child(tr("对话", "Sessions"))),
+          )
+          .child(
+            h_flex()
+              .id("panel-subagents")
+              .h(27)
+              .px(showPanelLabels ? 8 : 7)
+              .gap(5)
+              .flex_none()
+              .items_center()
+              .rounded(7)
+              .cursor_pointer()
+              .text_size(12)
+              .bg(subOn ? t.selected : t.chrome)
+              .text_color(subOn ? t.foreground : t.muted)
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .tooltip(
+                tr(
+                  "切换右侧子智能体与协同管理面板 (Ctrl+Shift+A) · Ctrl+点击打开全屏双栏视图",
+                  "Toggle Sub-agents & Collaboration sidebar (Ctrl+Shift+A) · Ctrl+Click for full dual-pane tab",
+                ),
+              )
+              .on_mouse_down("left", stop)
+              .on_click((e) => {
+                if (e?.modifiers?.control || e?.modifiers?.shift) {
+                  openSubagentsTab(space?.id);
+                  return;
+                }
+                if (subPanelOn) {
+                  run("layout.hide", { id: "panel" });
+                } else if (subTabActive) {
+                  const activeSubTab = shown.find(
+                    (tb) => tb.active && allPanes.some((p) => p.tab === tb.id && p.mod === "plus-subagents"),
+                  );
+                  if (activeSubTab) {
+                    closeTabKeepSpace(activeSubTab.id, { skipConfirm: true });
+                  }
+                  run("layout.select", { stack: "panel-body", child: "subagents" });
+                  run("layout.show", { id: "panel" });
+                } else {
+                  run("layout.select", { stack: "panel-body", child: "subagents" });
+                  run("layout.show", { id: "panel" });
+                }
+              })
+              .child(svg("mods/plus-tabs/assets/layers.svg").size(13.5))
+              .when(showPanelLabels, (el) => el.child(tr("协同", "Sub-agents")))
+              .when(liveSubCount > 0, (el) =>
+                el.child(
+                  div()
+                    .px(5)
+                    .rounded(8)
+                    .bg(withAlpha(t.accent, "28"))
+                    .text_size(10)
+                    .font_semibold()
+                    .text_color(t.accent)
+                    .child(String(liveSubCount)),
+                ),
+              ),
+          )
+          .child(
+            h_flex()
+              .id("panel-git")
+              .h(27)
+              .px(showPanelLabels ? 8 : 7)
+              .gap(5)
+              .flex_none()
+              .items_center()
+              .rounded(7)
+              .cursor_pointer()
+              .text_size(12)
+              .bg(gitOn ? t.selected : t.chrome)
+              .text_color(gitOn ? t.foreground : t.muted)
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .tooltip(tr("切换右侧 Git 面板（变更与提交树）· Ctrl+点击打开全屏双栏视图", "Toggle Git sidebar (changes & commit graph) · Ctrl+Click for full diff tab"))
+              .on_mouse_down("left", stop)
+              .on_click((e) => {
+                if (e?.modifiers?.control || e?.modifiers?.shift) {
+                  openDiffTab(space?.id);
+                  return;
+                }
+                if (gitPanelOn) {
+                  run("layout.hide", { id: "panel" });
+                } else if (diffActive) {
+                  const activeDiffTab = shown.find((tb) => tb.active && allPanes.some((p) => p.tab === tb.id && p.mod === "plus-diff"));
+                  if (activeDiffTab) {
+                    closeTabKeepSpace(activeDiffTab.id, { skipConfirm: true });
+                  }
+                  run("layout.select", { stack: "panel-body", child: "changes" });
+                  run("layout.show", { id: "panel" });
+                } else {
+                  run("layout.select", { stack: "panel-body", child: "changes" });
+                  run("layout.show", { id: "panel" });
+                }
+              })
+              .child(svg("mods/plus-tabs/assets/git-branch.svg").size(13.5))
+              .when(showPanelLabels, (el) => el.child("Git"))
+              .when(changeCount > 0, (el) =>
+                el.child(
+                  div()
+                    .px(5)
+                    .rounded(8)
+                    .bg(withAlpha(t.accent, "28"))
+                    .text_size(10)
+                    .font_semibold()
+                    .text_color(t.accent)
+                    .child(String(changeCount)),
+                ),
+              ),
+          )
+          .when(w?.buttons, (el) =>
             el.child(
-              div()
-                .px(5)
-                .rounded(8)
-                .bg(withAlpha(t.accent, "28"))
-                .text_size(10)
-                .font_semibold()
-                .text_color(t.accent)
-                .child(String(changeCount)),
+              h_flex()
+                .ml(compact ? 0 : 10)
+                .gap(compact ? 4 : 6)
+                .flex_none()
+                .items_center()
+                .child(button("minimize", windows ? svg("mods/plus-tabs/assets/win-min.svg").size(16) : "−", () => run("window.minimize"), tr("最小化", "Minimize"), !windows, captionSize))
+                .child(button("maximize", windows ? svg(`mods/plus-tabs/assets/${w.maximized ? "win-restore" : "win-max"}.svg`).size(16) : "□", () => run("window.maximize"), w.maximized ? tr("向下还原", "Restore") : tr("最大化", "Maximize"), !windows, captionSize))
+                .child(button("close-window", windows ? svg("mods/plus-tabs/assets/win-close.svg").size(16) : svg("mods/plus-tabs/assets/close.svg").size(13), () => run("window.close"), tr("关闭窗口", "Close Window"), !windows, captionSize)),
             ),
           ),
-      )
-      .when(w?.buttons, (el) =>
-        el
-          .child(button("minimize", w.platform === "windows" ? svg("mods/plus-tabs/assets/win-min.svg").size(16) : "−", () => run("window.minimize"), tr("最小化", "Minimize")))
-          .child(button("maximize", w.platform === "windows" ? svg(`mods/plus-tabs/assets/${w.maximized ? "win-restore" : "win-max"}.svg`).size(16) : "□", () => run("window.maximize"), w.maximized ? tr("向下还原", "Restore") : tr("最大化", "Maximize")))
-          .child(button("close-window", w.platform === "windows" ? svg("mods/plus-tabs/assets/win-close.svg").size(16) : svg("mods/plus-tabs/assets/close.svg").size(13), () => run("window.close"), tr("关闭窗口", "Close Window"))),
       );
   }
 }

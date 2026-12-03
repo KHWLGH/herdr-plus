@@ -31,6 +31,7 @@ import {
   wakeHerdMachine,
 } from "./shared/herd-client.js";
 import { renderQRCodeSVG } from "./shared/qrcode.js";
+import { backoffMultiplier, isWindowVisible } from "./shared/perf-guard.js";
 
 const I = (name) => `mods/plus-machine-add/assets/${name}.svg`;
 const shellArg = (target) =>
@@ -112,6 +113,9 @@ export default class PlusMachineAdd extends View {
 
     // Herd state
     this.herdStatus = null;
+    this.lastHerdRefreshAt = 0;
+    this.lastHerdSubprocessAt = 0;
+    this.herdRefreshId = 0;
     this.herdBusy = false;
     this.herdError = null;
     this.installingSidecar = false;
@@ -160,25 +164,46 @@ export default class PlusMachineAdd extends View {
 
     if (checking()) return;
 
+    this.refreshing = true;
     cx.spawn(async (cx) => {
-      await Promise.all([
-        this.refreshHerd(cx),
-        (async () => {
-          this.hosts = await parseConfig(await readTextFile(`${home()}/.ssh/config`).catch(() => null));
-          await this.refreshSSH();
-        })(),
-      ]);
-      cx.notify();
+      try {
+        await Promise.all([
+          this.refreshHerd(cx),
+          (async () => {
+            this.hosts = await parseConfig(await readTextFile(`${home()}/.ssh/config`).catch(() => null));
+            await this.refreshSSH();
+          })(),
+        ]);
+        cx.notify();
+      } finally {
+        this.refreshing = false;
+      }
     });
 
     cx.timer.every(2500, (cx) => {
-      if (this.refreshing) return;
+      if (!isWindowVisible() || this.refreshing) return;
+      const herdTab = this.tab === "herd";
+      if (herdTab) {
+        if (this.herdBusy || this.installingSidecar) return;
+        if (this.herdStatus && !this.herdStatus.daemon_running &&
+            Date.now() - this.lastHerdRefreshAt < 10000 * backoffMultiplier()) return;
+      } else if (!this.pending.size && !this.added.length) {
+        return;
+      }
       this.refreshing = true;
       cx.spawn(async (cx) => {
         try {
-          if (this.tab === "herd") await this.refreshHerd(cx);
-          else if (this.pending.size || this.added.length) await this.refreshSSH();
-          cx.notify();
+          if (!isWindowVisible() || (this.tab === "herd") !== herdTab) return;
+          if (herdTab) {
+            const previous = JSON.stringify(this.herdStatus);
+            await this.refreshHerd(cx, { background: true });
+            if (JSON.stringify(this.herdStatus) !== previous) cx.notify();
+          } else {
+            const snapshot = () => JSON.stringify([this.added, this.state, [...this.pending], this.macs, this.typed]);
+            const previous = snapshot();
+            await this.refreshSSH();
+            if (snapshot() !== previous) cx.notify();
+          }
         } finally {
           this.refreshing = false;
         }
@@ -190,10 +215,23 @@ export default class PlusMachineAdd extends View {
   // One-Herd Actions
   // =========================================================================
 
-  async refreshHerd(cx) {
-    this.herdStatus = await getHerdStatus();
-    if (this.herdStatus?.herd_joined && this.herdStatus?.is_owner && !this.inviteURI && this.showInviteCard) {
-      await this.generateInvite(this.inviteRole, cx);
+  async refreshHerd(cx, { background = false } = {}) {
+    const id = ++this.herdRefreshId;
+    const now = Date.now();
+    this.lastHerdRefreshAt = now;
+    const allowSubprocess = !background ||
+      (!this.herdStatus?.daemon_running && now - this.lastHerdSubprocessAt >= 90000);
+    if (allowSubprocess) this.lastHerdSubprocessAt = now;
+    const status = await getHerdStatus({ allowSubprocess });
+    if (id !== this.herdRefreshId) return;
+    const previous = this.herdStatus;
+    if (status) this.herdStatus = status;
+    else if (previous?.daemon_running) this.herdStatus = { ...previous, daemon_running: false };
+
+    const wasOwner = previous?.herd_joined && previous?.is_owner;
+    if ((!background || !wasOwner) && this.herdStatus?.herd_joined && this.herdStatus?.is_owner &&
+        !this.inviteURI && this.showInviteCard) {
+      await this.generateInvite(this.inviteRole, background ? undefined : cx);
     }
   }
 

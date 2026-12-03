@@ -204,7 +204,36 @@ func parseFlexibleMillis(v any) int64 {
 	return 0
 }
 
+type agentBinaryEntry struct {
+	installed bool
+	expiresAt time.Time
+}
+
+var agentBinaryCache = struct {
+	sync.RWMutex
+	entries map[string]agentBinaryEntry
+}{entries: make(map[string]agentBinaryEntry)}
+
 func checkAgentBinary(bin string) bool {
+	agentBinaryCache.RLock()
+	entry := agentBinaryCache.entries[bin]
+	agentBinaryCache.RUnlock()
+	if time.Now().Before(entry.expiresAt) {
+		return entry.installed
+	}
+
+	agentBinaryCache.Lock()
+	defer agentBinaryCache.Unlock()
+	entry = agentBinaryCache.entries[bin]
+	if time.Now().Before(entry.expiresAt) {
+		return entry.installed
+	}
+	installed := findAgentBinary(bin)
+	agentBinaryCache.entries[bin] = agentBinaryEntry{installed, time.Now().Add(60 * time.Second)}
+	return installed
+}
+
+func findAgentBinary(bin string) bool {
 	if _, err := exec.LookPath(bin); err == nil {
 		return true
 	}
@@ -800,19 +829,27 @@ func scanAntigravitySessions(homeDir string) []SessionSummary {
 		filepath.Join(homeDir, ".gemini", "antigravity-cli"),
 		filepath.Join(homeDir, ".gemini", "antigravity"),
 	}
+	type agyHint struct {
+		workspace string
+		display   string
+		ts        int64
+	}
+	type conversation struct {
+		id             string
+		annotationPath string
+		transcriptPath string
+		mtime          time.Time
+		size           int64
+		hint           agyHint
+	}
 	seen := make(map[string]bool)
-	var out []SessionSummary
+	var candidates []conversation
 
 	for _, root := range roots {
 		if st, err := os.Stat(root); err != nil || !st.IsDir() {
 			continue
 		}
 
-		type agyHint struct {
-			workspace string
-			display   string
-			ts        int64
-		}
 		hints := make(map[string]agyHint)
 		if hf, err := os.Open(filepath.Join(root, "history.jsonl")); err == nil {
 			sc := bufio.NewScanner(hf)
@@ -869,83 +906,97 @@ func scanAntigravitySessions(homeDir string) []SessionSummary {
 				transcriptPath = ""
 			}
 			seen[id] = true
-			mtime := tInfo.ModTime().UnixMilli()
-			h := hints[id]
-			if h.ts > mtime {
-				mtime = h.ts
-			}
+			candidates = append(candidates, conversation{
+				id:             id,
+				annotationPath: filepath.Join(root, "annotations", id+".pbtxt"),
+				transcriptPath: transcriptPath,
+				mtime:          tInfo.ModTime(),
+				size:           tInfo.Size(),
+				hint:           hints[id],
+			})
+		}
+	}
 
-			sum := SessionSummary{
-				ID:        id,
-				Agent:     AgentAntigravity,
-				Cwd:       h.workspace,
-				FilePath:  transcriptPath,
-				CreatedAt: mtime,
-				UpdatedAt: mtime,
-				SizeBytes: tInfo.Size(),
-			}
+	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].mtime.After(candidates[j].mtime) })
+	const maxConversations = 300
+	var out []SessionSummary
+	for _, cand := range candidates[:min(len(candidates), maxConversations)] {
+		id, transcriptPath, h := cand.id, cand.transcriptPath, cand.hint
+		mtime := cand.mtime.UnixMilli()
+		if h.ts > mtime {
+			mtime = h.ts
+		}
 
-			// Read annotations/<id>.pbtxt if present
-			if annRaw, err := os.ReadFile(filepath.Join(root, "annotations", id+".pbtxt")); err == nil {
-				annStr := string(annRaw)
-				if m := pbtxtTitleRe.FindStringSubmatch(annStr); len(m) == 2 {
-					sum.Title = firstLineTitle(unescapePbtxtString(m[1]), "")
-				}
-				sum.Archived = strings.Contains(annStr, "archived:true") || strings.Contains(annStr, "archived: true")
-				sum.Pinned = strings.Contains(annStr, "pinned:true") || strings.Contains(annStr, "pinned: true")
-				sum.Starred = strings.Contains(annStr, "starred:true") || strings.Contains(annStr, "starred: true")
-			}
+		sum := SessionSummary{
+			ID:        id,
+			Agent:     AgentAntigravity,
+			Cwd:       h.workspace,
+			FilePath:  transcriptPath,
+			CreatedAt: mtime,
+			UpdatedAt: mtime,
+			SizeBytes: cand.size,
+		}
 
-			var firstUser string
-			if transcriptPath != "" {
-				if tf, err := os.Open(transcriptPath); err == nil {
-					sc := bufio.NewScanner(io.LimitReader(tf, 96*1024))
-					sc.Buffer(make([]byte, 32*1024), 512*1024)
-					lines := 0
-					for sc.Scan() {
-						lines++
-						b := sc.Bytes()
-						var step struct {
-							Source    string `json:"source"`
-							Type      string `json:"type"`
-							CreatedAt any    `json:"created_at"`
-							Model     string `json:"model"`
-							Content   string `json:"content"`
+		// Read annotations/<id>.pbtxt if present
+		if annRaw, err := os.ReadFile(cand.annotationPath); err == nil {
+			annStr := string(annRaw)
+			if m := pbtxtTitleRe.FindStringSubmatch(annStr); len(m) == 2 {
+				sum.Title = firstLineTitle(unescapePbtxtString(m[1]), "")
+			}
+			sum.Archived = strings.Contains(annStr, "archived:true") || strings.Contains(annStr, "archived: true")
+			sum.Pinned = strings.Contains(annStr, "pinned:true") || strings.Contains(annStr, "pinned: true")
+			sum.Starred = strings.Contains(annStr, "starred:true") || strings.Contains(annStr, "starred: true")
+		}
+
+		var firstUser string
+		if transcriptPath != "" {
+			if tf, err := os.Open(transcriptPath); err == nil {
+				sc := bufio.NewScanner(io.LimitReader(tf, 96*1024))
+				sc.Buffer(make([]byte, 32*1024), 512*1024)
+				lines := 0
+				for sc.Scan() {
+					lines++
+					b := sc.Bytes()
+					var step struct {
+						Source    string `json:"source"`
+						Type      string `json:"type"`
+						CreatedAt any    `json:"created_at"`
+						Model     string `json:"model"`
+						Content   string `json:"content"`
+					}
+					if json.Unmarshal(b, &step) == nil {
+						if ts := parseFlexibleMillis(step.CreatedAt); ts > 0 && lines == 1 {
+							sum.CreatedAt = ts
 						}
-						if json.Unmarshal(b, &step) == nil {
-							if ts := parseFlexibleMillis(step.CreatedAt); ts > 0 && lines == 1 {
-								sum.CreatedAt = ts
-							}
-							if step.Model != "" && sum.Model == "" {
-								sum.Model = step.Model
-							}
-							isUser := strings.Contains(strings.ToLower(step.Source), "user") || strings.EqualFold(step.Type, "user_input")
-							isModel := (strings.EqualFold(step.Source, "model") || strings.EqualFold(step.Source, "assistant")) && !strings.EqualFold(step.Type, "generic")
-							if isUser || isModel {
-								sum.MessageCount++
-							}
-							if isUser && firstUser == "" && step.Content != "" {
-								firstUser = cleanPromptText(step.Content)
-							}
+						if step.Model != "" && sum.Model == "" {
+							sum.Model = step.Model
 						}
-						if lines >= 25 && firstUser != "" && sum.Model != "" {
-							break
+						isUser := strings.Contains(strings.ToLower(step.Source), "user") || strings.EqualFold(step.Type, "user_input")
+						isModel := (strings.EqualFold(step.Source, "model") || strings.EqualFold(step.Source, "assistant")) && !strings.EqualFold(step.Type, "generic")
+						if isUser || isModel {
+							sum.MessageCount++
+						}
+						if isUser && firstUser == "" && step.Content != "" {
+							firstUser = cleanPromptText(step.Content)
 						}
 					}
-					tf.Close()
+					if lines >= 25 && firstUser != "" && sum.Model != "" {
+						break
+					}
 				}
+				tf.Close()
 			}
-
-			if firstUser == "" && h.display != "" {
-				firstUser = cleanPromptText(h.display)
-			}
-			sum.Preview = firstUser
-			if sum.Title == "" {
-				sum.Title = firstLineTitle(firstUser, "Antigravity "+shortID(id))
-			}
-			sum.Project = baseProjectName(sum.Cwd)
-			out = append(out, sum)
 		}
+
+		if firstUser == "" && h.display != "" {
+			firstUser = cleanPromptText(h.display)
+		}
+		sum.Preview = firstUser
+		if sum.Title == "" {
+			sum.Title = firstLineTitle(firstUser, "Antigravity "+shortID(id))
+		}
+		sum.Project = baseProjectName(sum.Cwd)
+		out = append(out, sum)
 	}
 	return out
 }

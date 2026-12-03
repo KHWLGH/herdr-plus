@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/proc"
 )
 
 // DisplayInfo stores the active Herdr terminal palette exported by Herdr Plus.
@@ -33,6 +35,7 @@ type Options struct {
 	Parent        string
 	NoParent      bool
 	NoNotify      bool
+	ForceNotify   bool
 	OutliveParent bool
 	Rm            bool
 	Keep          bool
@@ -316,6 +319,10 @@ func ParseArgs(args []string) (Options, error) {
 			opts.NoParent = true
 		case a == "--no-notify":
 			opts.NoNotify = true
+			opts.ForceNotify = false
+		case a == "--notify":
+			opts.ForceNotify = true
+			opts.NoNotify = false
 		case a == "--outlive-parent":
 			opts.OutliveParent = true
 		case a == "--rm":
@@ -414,7 +421,10 @@ func BuildRunParams(opts Options, disp DisplayInfo) map[string]any {
 	if opts.Caller != "" {
 		params["caller"] = opts.Caller
 	}
-	if opts.NoNotify {
+	autoReview := strings.EqualFold(strings.TrimSpace(opts.Labels["auto_review"]), "planner")
+	role := strings.ToLower(strings.TrimSpace(opts.Labels["role"]))
+	managedSubagent := autoReview || role == "executor" || role == "explorer"
+	if opts.NoNotify || (managedSubagent && !opts.ForceNotify) {
 		params["no_notify"] = true
 	}
 	if opts.OutliveParent {
@@ -514,6 +524,7 @@ func Run(ctx context.Context, stateDir string, opts Options) (map[string]any, er
 		return nil, fmt.Errorf("hc not found in PATH: %w", err)
 	}
 	cmd := exec.CommandContext(runCtx, hcBin, "connect")
+	proc.HideWindow(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
