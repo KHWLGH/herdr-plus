@@ -61,13 +61,13 @@ export default class PlusPane extends View {
       "plus-changes": "Git",
       "plus-sessions": tr("对话管理", "Sessions"),
       "plus-subagents": tr("协同管理", "Sub-agents"),
-      "plus-empty": tr("工作区概览", "Workspace"),
+      "plus-empty": tr("新标签页", "New Tab"),
     };
     const isEmptyPane = p.mod === "plus-empty";
     const ownerSpace = spaces().find((s) => (s.tabs ?? []).some((tb) => tb.id === p.tab));
     const modTitle = p.mod ? (MOD_TITLES[p.mod] ?? p.mod.replace(/^plus-/, "")) : null;
     const name = isEmptyPane
-      ? (ownerSpace?.name || tr("工作区", "Workspace"))
+      ? tr("新标签页", "New Tab")
       : (p.name ||
         ((p.program?.agent || p.program?.shell) && p.program.name) ||
         modTitle ||
@@ -120,6 +120,9 @@ export default class PlusPane extends View {
         ),
       )
       .when(st === "done", (el) => el.child(div().size(7).flex_none().rounded(4).bg(t.done)))
+      .when(this.hovered && isEmptyPane && (ownerSpace?.tabs?.length ?? 0) > 1, (el) =>
+        el.child(this.btn(t, `ph-x-${pane}`, "close", tr("关闭标签页", "Close tab"), () => closePaneKeepSpace(pane))),
+      )
       .when(this.hovered && !isEmptyPane, (el) =>
         el
           .when(Boolean(cwd) && !machine, (x) =>

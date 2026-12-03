@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { agents, spaces, panes, terminals, run, hc, theme, settings, props, closeOverlay, openOverlay, shared, setShared, checking } from "herdr";
-import { closeTabKeepSpace, realTabsOfSpace } from "./shared/utils.js";
+import { closeTabKeepSpace, openNewTabInSpace } from "./shared/utils.js";
 import { tr } from "./shared/i18n.js";
 
 const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
@@ -82,16 +82,15 @@ export default class PlusPicker extends View {
       addrs.forEach(walk);
       return n;
     };
-    const allPanes = panes();
     const groups = spaces().map((w) => {
-      const realTabs = realTabsOfSpace(w, allPanes);
-      const ctxs = realTabs
+      const tabs = w.tabs ?? [];
+      const ctxs = tabs
         .map((ctx) => {
           const mine = all.filter((a) => a.tab === ctx.id);
           return { w, ctx, mine, team: teamOf(mine.map((a) => a.address)) };
         })
         .filter((c) => !f || [w.name, c.ctx.name, ...c.mine.map((a) => a.program?.name ?? "")].join(" ").toLowerCase().includes(f));
-      const isEmpty = realTabs.length === 0 && (!f || w.name.toLowerCase().includes(f));
+      const isEmpty = tabs.length === 0 && (!f || w.name.toLowerCase().includes(f));
       return { w, ctxs, isEmpty };
     });
     const busy = groups.filter((p) => p.w.status && (p.ctxs.length || p.isEmpty));
@@ -129,7 +128,11 @@ export default class PlusPicker extends View {
     this.close();
     if (r.kind === "ctx") run("tab.select", { id: r.ctx.id });
     else if (r.kind === "empty-space") run("space.select", { id: r.w.id });
-    else if (r.kind === "new") run("tab.new");
+    else if (r.kind === "new") {
+      const activeSpace = spaces().find((s) => s.active);
+      if (activeSpace) openNewTabInSpace(activeSpace, panes());
+      else run("tab.new");
+    }
     else if (r.kind === "space") {
       if (r.machine) run("space.new", { machine: r.machine });
       else openOverlay({ mod: "plus-space-new", kind: "dialog", width: 620, height: 540 });

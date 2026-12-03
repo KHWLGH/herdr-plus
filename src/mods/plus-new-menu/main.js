@@ -1,7 +1,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { theme, spaces, panes, knownAgents, run, closeOverlay, props, window, keys, shared, setShared, checking } from "herdr";
-import { effectiveSpaceFolder } from "./shared/utils.js";
+import { effectiveSpaceFolder, openNewTabInSpace } from "./shared/utils.js";
 import { tr } from "./shared/i18n.js";
 import { launchPlannerTab } from "./shared/cli-collab.js";
 
@@ -104,7 +104,7 @@ export default class PlusNewMenu extends View {
     return v_flex()
       .min_h(0)
       .w_full()
-      .h(Math.min(480, 138 + Math.max(1, choices.length + (this.failed || this.agents.length === 0 ? 1 : 0)) * 30))
+      .h(Math.min(510, 168 + Math.max(1, choices.length + (this.failed || this.agents.length === 0 ? 1 : 0)) * 30))
       .bg(t.popover)
       .p(5)
       .text_size(12.8)
@@ -116,6 +116,11 @@ export default class PlusNewMenu extends View {
           return;
         }
         if (e.modifiers.control || e.modifiers.platform || e.modifiers.alt) return;
+        if (e.key === "n" || e.key === "N") {
+          closeOverlay(props().overlay);
+          openNewTabInSpace(space, ps);
+          return;
+        }
         if (e.key === "h" || e.key === "H") {
           closeOverlay(props().overlay);
           run("mod.open", { name: "plus-sessions" });
@@ -140,6 +145,15 @@ export default class PlusNewMenu extends View {
         closeOverlay(props().overlay);
         run("tab.new", { name: agent.name, space: space?.id, ...(folder ? { folder } : {}), argv: agent.run });
       })
+      .child(
+        this.row(
+          "new-tab-page",
+          svg("mods/plus-new-menu/assets/plus.svg").size(14).text_color(t.accent),
+          tr("新标签页", "New Tab"),
+          () => openNewTabInSpace(space, ps),
+          "N",
+        ),
+      )
       .child(
         this.row(
           "terminal",

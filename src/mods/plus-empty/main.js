@@ -15,11 +15,10 @@ import {
   checking,
 } from "herdr";
 import {
-  closeWorkspaceExplicitly,
   effectiveSpaceFolder,
+  isEmptyModTab,
   openInExplorer,
   shortPath,
-  withAlpha,
 } from "./shared/utils.js";
 import { getLang, tr } from "./shared/i18n.js";
 import { agentDef, buildResumeArgv, listAllSessions } from "./shared/session-client.js";
@@ -168,21 +167,32 @@ export default class PlusEmpty extends View {
     });
   }
 
+  resolveSelfTabId(space) {
+    if (!space) return null;
+    const ps = panes();
+    const activeTab = (space.tabs ?? []).find((tb) => tb.active);
+    if (activeTab && isEmptyModTab(activeTab, ps)) return activeTab.id;
+    return null;
+  }
+
   launchSingle(keyOverride = null) {
     const space = this.resolveSpace();
     if (!space) return;
     const folder = this.resolveFolder(space);
     const chosenKey = keyOverride ?? this.launchKey;
     const task = this.taskInput.value().trim();
+    const selfTabId = this.resolveSelfTabId(space);
 
     if (chosenKey === "terminal") {
       run("tab.new", { space: space.id, ...(folder ? { folder } : {}) });
+      if (selfTabId) run("tab.close", { id: selfTabId, confirmed: true });
       return;
     }
 
     const ag = findInstalledAgent(this.agents, chosenKey);
     if (!ag) {
       run("tab.new", { space: space.id, ...(folder ? { folder } : {}) });
+      if (selfTabId) run("tab.close", { id: selfTabId, confirmed: true });
       return;
     }
     const { argv } = buildInteractiveLaunch(ag, { role: "executor", task });
@@ -192,6 +202,7 @@ export default class PlusEmpty extends View {
       ...(folder ? { folder } : {}),
       argv,
     });
+    if (selfTabId) run("tab.close", { id: selfTabId, confirmed: true });
   }
 
   launchCollab(cx) {
@@ -201,17 +212,21 @@ export default class PlusEmpty extends View {
     const folder = this.resolveFolder(space);
     const machine = space.machine ?? null;
     const userTask = this.taskInput.value().trim();
+    const selfTabId = this.resolveSelfTabId(space);
     this.launching = true;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        await launchPlannerTab({
+        const res = await launchPlannerTab({
           spaceId: space.id,
           folder,
           machine,
           userTask,
           installedAgents: this.agents,
         });
+        if (res?.ok && selfTabId) {
+          run("tab.close", { id: selfTabId, confirmed: true });
+        }
       } finally {
         this.launching = false;
         cx.notify();
@@ -255,12 +270,14 @@ export default class PlusEmpty extends View {
     const folder = s.cwd || this.resolveFolder(space);
     const argv = buildResumeArgv(s);
     const title = (s.title || agentDef(s.agent).name || "Session").slice(0, 32);
+    const selfTabId = this.resolveSelfTabId(space);
     run("tab.new", {
       name: title,
       space: space.id,
       ...(folder ? { folder } : {}),
       argv,
     });
+    if (selfTabId) run("tab.close", { id: selfTabId, confirmed: true });
   }
 
   renderCollabFooter(t, roles) {
@@ -401,23 +418,6 @@ export default class PlusEmpty extends View {
     const selectedSingleAgent =
       this.launchKey !== "terminal" ? findInstalledAgent(this.agents, this.launchKey) : null;
     const showInput = this.mode === "collab" || Boolean(selectedSingleAgent);
-
-    const ghostAction = (id, iconName, labelText, onClick, { danger = false } = {}) =>
-      h_flex()
-        .id(id)
-        .h(28)
-        .px(9)
-        .gap(6)
-        .flex_none()
-        .items_center()
-        .rounded(7)
-        .text_size(12)
-        .text_color(t.muted)
-        .cursor_pointer()
-        .hover((s) => s.bg(danger ? withAlpha(t.ansi1, "16") : t.hover).text_color(danger ? t.ansi1 : t.foreground))
-        .on_click(onClick)
-        .child(svg(I(iconName)).size(13).flex_none())
-        .child(div().whitespace_nowrap().child(labelText));
 
     const segItem = (id, active, labelText, onClick) =>
       div()
@@ -584,15 +584,6 @@ export default class PlusEmpty extends View {
                             ),
                           ),
                       ),
-                  )
-                  .child(
-                    ghostAction(
-                      "pe-close-workspace",
-                      "x",
-                      tr("关闭工作区", "Close Workspace"),
-                      () => space && closeWorkspaceExplicitly(space.id),
-                      { danger: true },
-                    ),
                   ),
               )
               // 2. Single Clean Native Composer Card (Herdr / Codex style)

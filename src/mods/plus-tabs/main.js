@@ -4,13 +4,11 @@ import { spaces, panes, terminals, run, openOverlay, theme, window, shared, setS
 import {
   closePaneKeepSpace,
   closeTabKeepSpace,
-  emptyTabsOfSpace,
   findLayoutNode,
   isEmptyModTab,
   openDiffTab,
   openSessionsTab,
   openSubagentsTab,
-  realTabsOfSpace,
   withAlpha,
 } from "./shared/utils.js";
 import { tr } from "./shared/i18n.js";
@@ -18,6 +16,7 @@ import { tr } from "./shared/i18n.js";
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
 
 function label(tab, lead) {
+  if (lead?.mod === "plus-empty") return tr("新标签页", "New Tab");
   const prog = lead?.program?.name;
   const base = tab.named ? tab.name : prog ?? tr("终端", "Terminal");
   if (!lead?.program?.agent) return base;
@@ -33,7 +32,6 @@ export default class PlusTabs extends View {
     this.middlePressed = null;
     this.hoveredTab = null;
     this.scroll = ScrollHandle.new();
-    this.closingEmpty = new Set();
     this.lastForceCloseAt = shared("plus.tabs.forceClose")?.at ?? 0;
     try { this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}"); } catch { this.panels = {}; }
     if (!this.panels || typeof this.panels !== "object" || Array.isArray(this.panels)) this.panels = {};
@@ -104,33 +102,17 @@ export default class PlusTabs extends View {
     const space = spaces().find((p) => p.active);
     const allPanes = panes();
     const rawTabs = space?.tabs ?? [];
-    const realTabs = realTabsOfSpace(space, allPanes);
-    const emptyTabs = emptyTabsOfSpace(space, allPanes);
 
-    // Handle confirmed close of a busy tab (preserving workspace if it was the last real tab)
+    // Handle confirmed close of a busy tab (preserving workspace if it was the last tab)
     const forceClose = shared("plus.tabs.forceClose");
     if (forceClose?.tabId && forceClose.at && forceClose.at > this.lastForceCloseAt) {
       this.lastForceCloseAt = forceClose.at;
       closeTabKeepSpace(forceClose.tabId, { skipConfirm: true });
     }
 
-    // Automatically clean up sentinel `plus-empty` tab once any real tab exists in this space
-    const rawIds = new Set(rawTabs.map((tb) => tb.id));
-    for (const id of [...this.closingEmpty]) {
-      if (!rawIds.has(id)) this.closingEmpty.delete(id);
-    }
-    if (realTabs.length >= 1 && emptyTabs.length >= 1) {
-      for (const et of emptyTabs) {
-        if (!this.closingEmpty.has(et.id)) {
-          this.closingEmpty.add(et.id);
-          run("tab.close", { id: et.id, confirmed: true });
-        }
-      }
-    }
-
     const pinnedSet = new Set(shared("plus.tabs.pinned") ?? []);
-    const pinnedTabs = realTabs.filter((tab) => pinnedSet.has(tab.id));
-    const normalTabs = realTabs.filter((tab) => !pinnedSet.has(tab.id));
+    const pinnedTabs = rawTabs.filter((tab) => pinnedSet.has(tab.id));
+    const normalTabs = rawTabs.filter((tab) => !pinnedSet.has(tab.id));
     const shown = [...pinnedTabs, ...normalTabs];
 
     const active = shown.findIndex((tab) => tab.active);
@@ -170,7 +152,8 @@ export default class PlusTabs extends View {
       const program = lead?.program;
       const modName = !program?.icon && lead?.mod ? lead.mod : null;
       const name = label(c, lead);
-      const showClose = (c.active || this.hoveredTab === c.id) && !isPinned;
+      const isSoleNewTab = rawTabs.length === 1 && isEmptyModTab(c, allPanes);
+      const showClose = (c.active || this.hoveredTab === c.id) && !isPinned && !isSoleNewTab;
 
       return h_flex()
         .id(`tab-${c.id}`)
@@ -246,7 +229,9 @@ export default class PlusTabs extends View {
                     ? "messages"
                     : modName === "plus-subagents"
                       ? "layers"
-                      : "file-text"
+                      : modName === "plus-empty"
+                        ? "plus"
+                        : "file-text"
               }.svg`,
             )
               .size(13.5)
@@ -296,7 +281,13 @@ export default class PlusTabs extends View {
     const changeCount = (shared("plus.changes.counts") ?? {})[space?.id] ?? 0;
     const allTerms = terminals();
     const liveSubCount = allTerms.filter(
-      (tm) => tm.state === "live" && (Boolean(tm.parent) || tm.template === "executor" || tm.template === "explorer"),
+      (tm) =>
+        tm.state === "live" &&
+        (Boolean(tm.parent) ||
+          tm.template === "executor" ||
+          tm.template === "explorer" ||
+          tm.labels?.role === "executor" ||
+          tm.labels?.role === "explorer"),
     ).length;
 
     const panelButton = (id, labelText, iconName, badgeCount = 0) => {
@@ -411,7 +402,7 @@ export default class PlusTabs extends View {
                   mod: "plus-new-menu",
                   kind: "popup",
                   width: 264,
-                  height: 490,
+                  height: 520,
                   at,
                 });
               })

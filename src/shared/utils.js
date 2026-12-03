@@ -236,7 +236,7 @@ export function openEmptyTabInSpace(space, allPanes) {
   const ps = allPanes ?? panes();
   const folder = preserveSpaceMetadataBeforeEmpty(space, ps);
   run("tab.new", {
-    name: tr("概览", "Home"),
+    name: tr("新标签页", "New Tab"),
     space: space.id,
     mod: EMPTY_MOD,
     props: {
@@ -246,6 +246,8 @@ export function openEmptyTabInSpace(space, allPanes) {
     },
   });
 }
+
+export const openNewTabInSpace = openEmptyTabInSpace;
 
 export function closeTabKeepSpace(tabId = null, { skipConfirm = false } = {}) {
   const sp = spaces();
@@ -267,16 +269,23 @@ export function closeTabKeepSpace(tabId = null, { skipConfirm = false } = {}) {
   }
   if (!space || !tab) return;
 
+  const allTabs = space.tabs ?? [];
+  const isSoleTab = allTabs.length <= 1 && allTabs[0]?.id === tab.id;
+
   if (isEmptyModTab(tab, ps)) {
-    notify({
-      title: tr("当前已处于空工作区界面", "Workspace has no open tabs"),
-      body: tr(
-        "如需关闭工作区，请使用左侧工作区右键菜单或界面右上角「关闭工作区」按钮",
-        "Use the workspace context menu or the Close Workspace button to close this workspace",
-      ),
-      level: "info",
-      timeout: 2400,
-    });
+    if (isSoleTab) {
+      notify({
+        title: tr("当前已是最后一个新标签页", "This is the last New Tab"),
+        body: tr(
+          "如需关闭工作区，请在左侧工作区栏右键选择「关闭工作区」",
+          "To close this workspace, right-click it in the left sidebar and choose Close Workspace",
+        ),
+        level: "info",
+        timeout: 2400,
+      });
+      return;
+    }
+    run("tab.close", { id: tab.id, confirmed: true });
     return;
   }
 
@@ -291,8 +300,6 @@ export function closeTabKeepSpace(tabId = null, { skipConfirm = false } = {}) {
     return;
   }
 
-  const realTabs = realTabsOfSpace(space, ps);
-  const isLastReal = realTabs.length <= 1 && realTabs[0]?.id === tab.id;
   const busy = !skipConfirm && isTabBusy(tab.id, ps);
 
   if (busy) {
@@ -314,8 +321,8 @@ export function closeTabKeepSpace(tabId = null, { skipConfirm = false } = {}) {
     return;
   }
 
-  if (isLastReal && emptyTabsOfSpace(space, ps).length === 0) {
-    openEmptyTabInSpace(space, ps);
+  if (isSoleTab) {
+    openNewTabInSpace(space, ps);
   }
   run("tab.close", { id: tab.id, confirmed: true });
 }
@@ -326,18 +333,6 @@ export function closePaneKeepSpace(paneId = null) {
   if (!targetId) return;
   const paneObj = ps.find((p) => p.pane === targetId);
   if (!paneObj) return;
-  if (paneObj.mod === EMPTY_MOD) {
-    notify({
-      title: tr("当前已处于空工作区界面", "Workspace has no open tabs"),
-      body: tr(
-        "如需关闭工作区，请使用左侧工作区右键菜单或界面右上角「关闭工作区」按钮",
-        "Use the workspace context menu or the Close Workspace button to close this workspace",
-      ),
-      level: "info",
-      timeout: 2400,
-    });
-    return;
-  }
   const tabPanes = ps.filter((p) => p.tab === paneObj.tab);
   if (tabPanes.length <= 1) {
     closeTabKeepSpace(paneObj.tab);

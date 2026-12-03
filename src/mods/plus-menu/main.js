@@ -12,6 +12,7 @@ import {
   openExternalTerminal,
   openInAntigravity,
   openInExplorer,
+  openNewTabInSpace,
   openSubagentPeek,
   openViewerTabOrPane,
   sendToActiveAgent,
@@ -118,7 +119,8 @@ function buildItems(p, git) {
           },
         },
         { label: tr("重命名标签", "Rename Tab"), cmd: "tab.rename", args: { id: tg.id }, icon: "square-pen" },
-        { label: tr("新建标签", "New Tab"), cmd: "tab.new", args: { space: tg.space, ...(folder ? { folder } : {}) }, icon: "plus" },
+        { label: tr("新标签页", "New Tab"), icon: "plus", fn: () => openNewTabInSpace(space, ps) },
+        { label: tr("新建终端标签", "New Terminal Tab"), cmd: "tab.new", args: { space: tg.space, ...(folder ? { folder } : {}) }, icon: "terminal" },
         { sep: true },
         {
           label: tr("关闭标签", "Close Tab"),
