@@ -14,7 +14,7 @@ import {
   notify,
   checking,
 } from "herdr";
-import { withAlpha } from "./shared/utils.js";
+import { createSpaceWithNewTab, withAlpha } from "./shared/utils.js";
 import { tr } from "./shared/i18n.js";
 import {
   createHerdInvite,
@@ -1123,7 +1123,7 @@ export default class PlusMachineAdd extends View {
                   .cursor_pointer()
                   .on_click(() => {
                     this.close();
-                    run("space.new", { machine: p.alias });
+                    createSpaceWithNewTab({ machine: p.alias });
                   })
                   .child(tr("新建工作区", "New Space")),
               ),

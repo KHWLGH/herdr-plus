@@ -199,6 +199,8 @@ export function confirmIfNeeded({ busy, title, detail, confirmText = tr("确认�
 }
 
 export const EMPTY_MOD = "plus-empty";
+export const NEW_TAB_ICON = "compass";
+export const PENDING_NEW_TAB_SPACES_KEY = "plus.spaces.pendingNewTab";
 
 export function isEmptyModTab(tab, allPanes) {
   if (!tab) return false;
@@ -248,6 +250,118 @@ export function openEmptyTabInSpace(space, allPanes) {
 }
 
 export const openNewTabInSpace = openEmptyTabInSpace;
+
+export function createSpaceWithNewTab({ name = null, folder = null, machine = undefined, focus = undefined } = {}) {
+  const sp = spaces();
+  const ps = panes();
+  const activeSpace = sp.find((s) => s.active) ?? null;
+  const targetMachine = machine !== undefined ? (machine || null) : (activeSpace?.machine ?? null);
+  const resolvedFolder =
+    folder || (!targetMachine && activeSpace ? effectiveSpaceFolder(activeSpace, ps) : "") || null;
+  const resolvedName = name && name !== "~" ? name : null;
+  const now = Date.now();
+  const token = `snt-${now}-${Math.random().toString(36).slice(2, 8)}`;
+  const prevQueue = Array.isArray(shared(PENDING_NEW_TAB_SPACES_KEY)) ? shared(PENDING_NEW_TAB_SPACES_KEY) : [];
+  const nextQueue = prevQueue.filter((item) => item?.token && now - Number(item.createdAt ?? 0) < 15000);
+  nextQueue.push({
+    token,
+    beforeIds: sp.map((s) => s.id),
+    name: resolvedName,
+    folder: resolvedFolder,
+    machine: targetMachine,
+    createdAt: now,
+  });
+  setShared(PENDING_NEW_TAB_SPACES_KEY, nextQueue);
+  run("space.new", {
+    ...(resolvedName ? { name: resolvedName } : {}),
+    ...(resolvedFolder ? { folder: resolvedFolder } : {}),
+    machine: targetMachine ?? "",
+    ...(focus !== undefined ? { focus } : {}),
+  });
+}
+
+export function processPendingNewTabSpaces(allSpaces, allPanes, handledTokens = null) {
+  const rawQueue = shared(PENDING_NEW_TAB_SPACES_KEY);
+  if (!Array.isArray(rawQueue) || rawQueue.length === 0) return false;
+
+  const sp = allSpaces ?? spaces();
+  const ps = allPanes ?? panes();
+  const now = Date.now();
+  const nextQueue = [];
+  const claimedSpaceIds = new Set();
+  let changed = false;
+
+  for (const item of rawQueue) {
+    if (!item?.token || now - Number(item.createdAt ?? 0) > 15000) {
+      changed = true;
+      continue;
+    }
+    if (handledTokens?.has(item.token)) {
+      changed = true;
+      continue;
+    }
+    const beforeSet = new Set(Array.isArray(item.beforeIds) ? item.beforeIds : []);
+    const created = sp.find(
+      (s) =>
+        !beforeSet.has(s.id) &&
+        !claimedSpaceIds.has(s.id) &&
+        (s.machine ?? null) === (item.machine ?? null),
+    );
+    if (!created || (created.tabs?.length ?? 0) === 0) {
+      nextQueue.push(item);
+      continue;
+    }
+
+    claimedSpaceIds.add(created.id);
+    handledTokens?.add(item.token);
+    changed = true;
+
+    const resolvedFolder = item.folder || effectiveSpaceFolder(created, ps);
+    if (resolvedFolder && !created.machine) {
+      setSpaceFolderOverride(created.id, resolvedFolder);
+    }
+    const resolvedName =
+      item.name && item.name !== "~"
+        ? item.name
+        : created.name && created.name !== "~"
+          ? created.name
+          : resolvedFolder
+            ? baseName(resolvedFolder)
+            : created.name;
+    let renamed = Boolean(created.named);
+    if (resolvedName && resolvedName !== "~" && (!created.named || created.name !== resolvedName)) {
+      run("space.rename", { id: created.id, name: resolvedName });
+      renamed = true;
+    }
+
+    const initialTabs = [...(created.tabs ?? [])];
+    const nonEmptyTabs = initialTabs.filter((tb) => !isEmptyModTab(tb, ps));
+    if (nonEmptyTabs.length > 0) {
+      openNewTabInSpace(
+        {
+          ...created,
+          named: renamed,
+          name: resolvedName || created.name,
+          folder: resolvedFolder || created.folder,
+        },
+        ps,
+      );
+      for (const initTab of nonEmptyTabs) {
+        run("tab.close", { id: initTab.id, confirmed: true });
+      }
+    }
+  }
+
+  if (handledTokens && handledTokens.size > 64) {
+    const keep = [...handledTokens].slice(-32);
+    handledTokens.clear();
+    for (const k of keep) handledTokens.add(k);
+  }
+  if (changed) {
+    setShared(PENDING_NEW_TAB_SPACES_KEY, nextQueue);
+  }
+  return changed;
+}
 
 export function closeTabKeepSpace(tabId = null, { skipConfirm = false } = {}) {
   const sp = spaces();

@@ -1,7 +1,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar } from "gpui-base";
 import { run, props, closeOverlay, theme, spaces, panes, terminals, exec, home, appHome, readTextFile, checking } from "herdr";
-import { effectiveSpaceFolder, execPwsh } from "./shared/utils.js";
+import { baseName, createSpaceWithNewTab, effectiveSpaceFolder, execPwsh } from "./shared/utils.js";
 import { tr } from "./shared/i18n.js";
 
 function place(s, all = panes()) {
@@ -233,7 +233,11 @@ export default class PlusWorktree extends View {
     const r = await git(this.repo.top, add, this.on, 600_000);
     if (!r.ok) return r.err || tr("git worktree add 执行失败。", "git worktree add failed.");
     const p = props();
-    run("space.new", { folder: path, machine: this.on ?? "", tab: p.tab, argv: p.argv });
+    if (p.argv) {
+      run("space.new", { folder: path, machine: this.on ?? "", tab: p.tab, argv: p.argv });
+    } else {
+      createSpaceWithNewTab({ folder: path, name: baseName(path), machine: this.on ?? null });
+    }
     return "";
   }
 
@@ -247,7 +251,7 @@ export default class PlusWorktree extends View {
     this.close();
     const s = spaceOf(c.path, this.list, this.on, spaces(), panes());
     if (s) run("space.select", { id: s.id });
-    else run("space.new", { folder: c.path, machine: this.on ?? "" });
+    else createSpaceWithNewTab({ folder: c.path, name: baseName(c.path), machine: this.on ?? null });
   }
 
   async remove(cx) {

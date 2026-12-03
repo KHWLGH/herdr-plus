@@ -18,11 +18,13 @@ import {
 } from "herdr";
 import {
   baseName,
+  createSpaceWithNewTab,
   dirName,
   effectiveSpaceFolder,
   execPwsh,
   isWindows,
   joinPath,
+  NEW_TAB_ICON,
   setSpaceFolderOverride,
   shortPath,
   toNativePath,
@@ -68,7 +70,7 @@ export default class PlusSpaceNew extends View {
     this.at = 0;
     this.items = [];
     this.agents = (shared("new-menu.agents")?.[""] ?? []).filter((a) => a.installed);
-    this.launchKey = shared("plus.defaultSpaceAgent") ?? "terminal";
+    this.launchKey = shared("plus.spaceNew.launchKey") ?? "new-tab";
     this.loading = true;
     this.picking = false;
     this.error = null;
@@ -214,15 +216,34 @@ export default class PlusSpaceNew extends View {
       return;
     }
 
-    const agent = this.agents.find((a) => a.key === this.launchKey);
+    const agent =
+      this.launchKey !== "new-tab" && this.launchKey !== "terminal"
+        ? this.agents.find((a) => a.key === this.launchKey)
+        : null;
     const task = agent ? this.taskInput.value().trim() : "";
     const launch = agent ? buildInteractiveLaunch(agent, { role: "executor", task }) : null;
+    const spaceName = item.name || baseName(folder);
     closeOverlay(p.overlay);
-    run("space.new", {
-      folder,
-      name: item.name || baseName(folder),
-      ...(launch ? { argv: launch.argv } : {}),
-    });
+    if (launch) {
+      run("space.new", {
+        folder,
+        name: spaceName,
+        machine: "",
+        argv: launch.argv,
+      });
+    } else if (this.launchKey === "terminal") {
+      run("space.new", {
+        folder,
+        name: spaceName,
+        machine: "",
+      });
+    } else {
+      createSpaceWithNewTab({
+        folder,
+        name: spaceName,
+        machine: null,
+      });
+    }
   }
 
   browseFolder(cx) {
@@ -279,10 +300,14 @@ export default class PlusSpaceNew extends View {
     if (this.at >= list.length) this.at = Math.max(0, list.length - 1);
     const targetSpace = isRebind ? spaces().find((s) => s.id === p.spaceId) : null;
     const launchChoices = [
+      { key: "new-tab", name: tr("新标签页", "New Tab"), icon: `mods/plus-space-new/assets/${NEW_TAB_ICON}.svg`, tint: true },
       { key: "terminal", name: tr("终端", "Terminal"), icon: "mods/plus-space-new/assets/terminal.svg", tint: true },
       ...this.agents.slice(0, 5),
     ];
-    const selectedAgent = this.agents.find((a) => a.key === this.launchKey);
+    const selectedAgent =
+      this.launchKey !== "new-tab" && this.launchKey !== "terminal"
+        ? this.agents.find((a) => a.key === this.launchKey)
+        : null;
 
     return v_flex()
       .id("plus-space-new")
@@ -550,7 +575,7 @@ export default class PlusSpaceNew extends View {
                         .hover((s) => s.bg(t.hover))
                         .on_click((_e, cx) => {
                           this.launchKey = a.key;
-                          setShared("plus.defaultSpaceAgent", a.key);
+                          setShared("plus.spaceNew.launchKey", a.key);
                           cx.notify();
                         })
                         .when(Boolean(a.icon), (x) =>

@@ -23,6 +23,7 @@ import {
   closePaneKeepSpace,
   closeTabKeepSpace,
   closeWorkspaceExplicitly,
+  createSpaceWithNewTab,
   findLayoutNode,
   openDiffTab,
   openSessionsTab,
@@ -474,6 +475,10 @@ export default class PlusPalette extends View {
     }
     if (e.name === "pane.close") {
       closePaneKeepSpace();
+      return;
+    }
+    if (e.name === "space.new") {
+      createSpaceWithNewTab();
       return;
     }
     if (e.name === "space.close") {

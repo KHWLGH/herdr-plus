@@ -3,6 +3,7 @@ import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, checking } from "herdr";
 import {
   baseName,
+  createSpaceWithNewTab,
   effectiveSpaceFolder,
   findLayoutNode,
   openEmptyTabInSpace,
@@ -646,7 +647,7 @@ export default class PlusSpaces extends View {
                   .hover((s) => s.bg(t.hover).text_color(t.foreground))
                   .on_click((_e, cx) => {
                     cx.stop_propagation();
-                    if (m) run("space.new", { machine: m });
+                    if (m) createSpaceWithNewTab({ machine: m });
                     else this.openNewSpaceModal(null);
                   })
                   .child("+"),
@@ -666,7 +667,7 @@ export default class PlusSpaces extends View {
         .text_size(12)
         .text_color(t.dim)
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .on_click(() => (m ? run("space.new", { machine: m }) : this.openNewSpaceModal(null)))
+        .on_click(() => (m ? createSpaceWithNewTab({ machine: m }) : this.openNewSpaceModal(null)))
         .when(collapsed, (el) =>
           el
             .w(RAIL_CELL)

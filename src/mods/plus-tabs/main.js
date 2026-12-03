@@ -6,9 +6,11 @@ import {
   closeTabKeepSpace,
   findLayoutNode,
   isEmptyModTab,
+  NEW_TAB_ICON,
   openDiffTab,
   openSessionsTab,
   openSubagentsTab,
+  processPendingNewTabSpaces,
   withAlpha,
 } from "./shared/utils.js";
 import { tr } from "./shared/i18n.js";
@@ -33,6 +35,7 @@ export default class PlusTabs extends View {
     this.hoveredTab = null;
     this.scroll = ScrollHandle.new();
     this.lastForceCloseAt = shared("plus.tabs.forceClose")?.at ?? 0;
+    this.handledPendingNewTabTokens = new Set();
     try { this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}"); } catch { this.panels = {}; }
     if (!this.panels || typeof this.panels !== "object" || Array.isArray(this.panels)) this.panels = {};
     this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
@@ -99,8 +102,12 @@ export default class PlusTabs extends View {
 
   render() {
     const t = theme();
-    const space = spaces().find((p) => p.active);
+    const allSpaces = spaces();
     const allPanes = panes();
+    if (!checking()) {
+      processPendingNewTabSpaces(allSpaces, allPanes, this.handledPendingNewTabTokens);
+    }
+    const space = allSpaces.find((p) => p.active);
     const rawTabs = space?.tabs ?? [];
 
     // Handle confirmed close of a busy tab (preserving workspace if it was the last tab)
@@ -230,7 +237,7 @@ export default class PlusTabs extends View {
                     : modName === "plus-subagents"
                       ? "layers"
                       : modName === "plus-empty"
-                        ? "plus"
+                        ? NEW_TAB_ICON
                         : "file-text"
               }.svg`,
             )

@@ -1,7 +1,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { panes, props, run, theme, layout, spaces } from "herdr";
-import { closePaneKeepSpace, effectiveSpaceFolder, openInExplorer, shortPath, withAlpha } from "./shared/utils.js";
+import { closePaneKeepSpace, effectiveSpaceFolder, NEW_TAB_ICON, openInExplorer, shortPath, withAlpha } from "./shared/utils.js";
 import { tr } from "./shared/i18n.js";
 
 function paneFrame(node) {
@@ -74,7 +74,9 @@ export default class PlusPane extends View {
         p.title ||
         p.program?.name ||
         tr("终端", "Terminal"));
-    const pic = icon(p.program, 14, t.dim);
+    const pic = isEmptyPane
+      ? svg(`mods/plus-pane/assets/${NEW_TAB_ICON}.svg`).size(13.5).flex_none().text_color(t.accent)
+      : icon(p.program, 14, t.dim);
     const st = p.status;
     const pane = p.pane;
     const bottom = paneFrame(layout())?.header?.position === "bottom";

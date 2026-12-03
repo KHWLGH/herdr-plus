@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { agents, spaces, panes, terminals, run, hc, theme, settings, props, closeOverlay, openOverlay, shared, setShared, checking } from "herdr";
-import { closeTabKeepSpace, openNewTabInSpace } from "./shared/utils.js";
+import { closeTabKeepSpace, createSpaceWithNewTab, NEW_TAB_ICON, openNewTabInSpace } from "./shared/utils.js";
 import { tr } from "./shared/i18n.js";
 
 const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
@@ -134,7 +134,7 @@ export default class PlusPicker extends View {
       else run("tab.new");
     }
     else if (r.kind === "space") {
-      if (r.machine) run("space.new", { machine: r.machine });
+      if (r.machine) createSpaceWithNewTab({ machine: r.machine });
       else openOverlay({ mod: "plus-space-new", kind: "dialog", width: 620, height: 540 });
     }
   }
@@ -248,7 +248,11 @@ export default class PlusPicker extends View {
           .when(on, (el) => el.bg(t.hover))
           .hover((s) => s.bg(t.hover))
           .on_click(() => this.go(r))
-          .child(div().w(12).child("+"))
+          .child(
+            r.kind === "new"
+              ? svg(`mods/plus-picker/assets/${NEW_TAB_ICON}.svg`).size(13).flex_none().text_color(t.accent)
+              : div().w(12).child("+"),
+          )
           .child(label);
       }
       const who = r.mine.map((a) => a.program?.name ?? tr("智能体", "Agent")).join(" · ");

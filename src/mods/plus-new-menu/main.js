@@ -1,7 +1,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { theme, spaces, panes, knownAgents, run, closeOverlay, props, window, keys, shared, setShared, checking } from "herdr";
-import { effectiveSpaceFolder, openNewTabInSpace } from "./shared/utils.js";
+import { effectiveSpaceFolder, NEW_TAB_ICON, openNewTabInSpace } from "./shared/utils.js";
 import { tr } from "./shared/i18n.js";
 import { launchPlannerTab } from "./shared/cli-collab.js";
 
@@ -148,7 +148,7 @@ export default class PlusNewMenu extends View {
       .child(
         this.row(
           "new-tab-page",
-          svg("mods/plus-new-menu/assets/plus.svg").size(14).text_color(t.accent),
+          svg(`mods/plus-new-menu/assets/${NEW_TAB_ICON}.svg`).size(14).text_color(t.accent),
           tr("新标签页", "New Tab"),
           () => openNewTabInSpace(space, ps),
           "N",
