@@ -18,7 +18,7 @@ import {
   COLLAB_BLOCKED_NOTIFIED_KEY,
   ensureCollabSkillsUpToDate,
   isAutoPlannerReviewEnabled,
-  notifyPlannerForBlockedSubagent,
+  reviewBlockedSubagentInstant,
 } from "./shared/cli-collab.js";
 import { tr } from "./shared/i18n.js";
 
@@ -128,7 +128,14 @@ export default class PlusTabs extends View {
     const blockedNow = new Set();
 
     for (const tm of allTerms) {
-      if (tm.state !== "live" || !tm.parent || !liveSet.has(tm.parent)) continue;
+      if (tm.state !== "live") continue;
+      const isSubagent =
+        Boolean(tm.parent) ||
+        tm.template === "executor" ||
+        tm.template === "explorer" ||
+        tm.labels?.role === "executor" ||
+        tm.labels?.role === "explorer";
+      if (!isSubagent) continue;
       const st = statusByAddr.get(tm.address) ?? tm.status;
       if (st !== "blocked") continue;
       blockedNow.add(tm.address);
@@ -137,22 +144,41 @@ export default class PlusTabs extends View {
         continue;
       }
       const elapsed = now - this.blockedSince.get(tm.address);
-      if (elapsed < 2500 || this.notifyingBlocked.has(tm.address)) continue;
+      if (elapsed < 2000 || this.notifyingBlocked.has(tm.address)) continue;
 
       this.notifyingBlocked.add(tm.address);
-      const snapshot = { address: tm.address, name: tm.name, template: tm.template, parent: tm.parent };
+      const snapshot = { address: tm.address, name: tm.name, template: tm.template, parent: tm.parent ?? null };
       cx.spawn(async () => {
         try {
-          const res = await notifyPlannerForBlockedSubagent(snapshot);
-          if (res?.ok) {
+          const res = await reviewBlockedSubagentInstant(snapshot);
+          if (!res || res.skipped || res.decision === "skipped") return;
+          if (res.decision === "approve" && res.applied) {
             notify({
-              title: tr("已通知规划者审核", "Notified Planner to review"),
-              body: tr(
-                `子智能体「${res.labelName}」需要审核确认，已发送至规划者`,
-                `Sub-agent "${res.labelName}" needs approval; sent to Planner for review`,
-              ),
+              title: tr(`规划者审核通过：「${res.labelName}」`, `Planner approved "${res.labelName}"`),
+              body: res.reason || tr("已自动放行继续执行", "Approved and resumed execution"),
+              level: "success",
+              timeout: 3200,
+            });
+          } else if (res.decision === "reject" && res.applied) {
+            notify({
+              title: tr(`规划者审核拒绝：「${res.labelName}」`, `Planner rejected "${res.labelName}"`),
+              body: res.reason || tr("已拒绝该操作并引导修正", "Rejected unsafe/out-of-scope action"),
+              level: "warning",
+              timeout: 3600,
+            });
+          } else if (res.decision === "forwarded") {
+            notify({
+              title: tr(`已交由空闲规划者审核：「${res.labelName}」`, `Sent "${res.labelName}" to idle Planner`),
+              body: tr("规划者审核通过后将执行", "Planner will review and approve"),
               level: "info",
               timeout: 2800,
+            });
+          } else if (res.decision === "escalate") {
+            notify({
+              title: tr(`子智能体「${res.labelName}」需人工确认`, `Manual review needed for "${res.labelName}"`),
+              body: res.reason || tr("涉及高风险或无法自动审核，请透视确认", "High-risk or unclear prompt — please inspect"),
+              level: "warning",
+              timeout: 4500,
             });
           }
         } finally {

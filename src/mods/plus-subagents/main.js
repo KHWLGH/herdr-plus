@@ -35,7 +35,7 @@ import {
   getCollabRoles,
   isAutoPlannerReviewEnabled,
   launchPlannerTab,
-  notifyPlannerForBlockedSubagent,
+  reviewBlockedSubagentInstant,
   sendMessageToTerminal,
   setAutoPlannerReviewEnabled,
   setCollabRoles,
@@ -836,15 +836,15 @@ export default class PlusSubagents extends View {
               "sa-auto-review",
               "shield",
               isAutoPlannerReviewEnabled()
-                ? tr("需审查时自动通知规划者审核：已开启（点击关闭）", "Auto-notify Planner on approval prompts: ON (click to disable)")
-                : tr("需审查时自动通知规划者审核：已关闭（点击开启）", "Auto-notify Planner on approval prompts: OFF (click to enable)"),
+                ? tr("子体待审时自动带外即时审核（不占规划者队列）：已开启（点击关闭）", "Instant out-of-band Planner review on approval prompts: ON (click to disable)")
+                : tr("子体待审时自动带外即时审核（不占规划者队列）：已关闭（点击开启）", "Instant out-of-band Planner review on approval prompts: OFF (click to enable)"),
               (_e, cx) => {
                 const next = !isAutoPlannerReviewEnabled();
                 setAutoPlannerReviewEnabled(next);
                 notify({
                   title: next
-                    ? tr("已开启：子体待审时自动通知规划者", "Enabled: Auto-notify Planner for review")
-                    : tr("已关闭：子体待审自动通知规划者", "Disabled: Auto-notify Planner for review"),
+                    ? tr("已开启：子体待审时自动即时审核", "Enabled: Instant auto-review for blocked sub-agents")
+                    : tr("已关闭：子体待审自动即时审核", "Disabled: Instant auto-review for blocked sub-agents"),
                   level: "info",
                   timeout: 2000,
                 });
@@ -1278,25 +1278,45 @@ export default class PlusSubagents extends View {
                   ),
                 ),
               )
-              .when(live && node.status === "blocked" && Boolean(node.parent), (el) =>
-                el.child(
-                  actBtn("sa-act-planner-review", "shield", tr("通知规划者审核", "Ask Planner"), (_e, cx) => {
-                    cx.spawn(async (cx) => {
-                      const res = await notifyPlannerForBlockedSubagent(node, { force: true });
-                      notify({
-                        title: res?.ok
-                          ? tr("已通知规划者审核", "Notified Planner")
-                          : tr("通知规划者失败", "Failed to notify Planner"),
-                        body: res?.ok
-                          ? tr("规划者审核通过后将自动执行", "Planner will review and approve execution")
-                          : String(res?.error || res?.reason || ""),
-                        level: res?.ok ? "success" : "warning",
-                        timeout: 2400,
+              .when(
+                live &&
+                  node.status === "blocked" &&
+                  (Boolean(node.parent) ||
+                    node.template === "executor" ||
+                    node.template === "explorer" ||
+                    node.labels?.role === "executor" ||
+                    node.labels?.role === "explorer"),
+                (el) =>
+                  el.child(
+                    actBtn("sa-act-planner-review", "shield", tr("规划者立即审核", "Planner Review"), (_e, cx) => {
+                      cx.spawn(async (cx) => {
+                        const res = await reviewBlockedSubagentInstant(node, { force: true });
+                        if (res?.decision === "approve" && res?.applied) {
+                          notify({
+                            title: tr("规划者审核通过并已放行", "Planner approved & executed"),
+                            body: res.reason || tr("子智能体已恢复执行", "Sub-agent resumed execution"),
+                            level: "success",
+                            timeout: 3000,
+                          });
+                        } else if (res?.decision === "reject" && res?.applied) {
+                          notify({
+                            title: tr("规划者审核已拒绝", "Planner rejected"),
+                            body: res.reason || tr("已拒绝并引导修正", "Rejected and steered sub-agent"),
+                            level: "warning",
+                            timeout: 3400,
+                          });
+                        } else {
+                          notify({
+                            title: tr("需要人工确认", "Manual confirmation needed"),
+                            body: String(res?.reason || res?.error || ""),
+                            level: "warning",
+                            timeout: 3600,
+                          });
+                        }
+                        cx.timer.after(600, (cx) => this.refreshScreen(node.address, cx));
                       });
-                      cx.timer.after(600, (cx) => this.refreshScreen(node.address, cx));
-                    });
-                  }),
-                ),
+                    }),
+                  ),
               )
               .when(live && node.status === "blocked", (el) =>
                 el.child(

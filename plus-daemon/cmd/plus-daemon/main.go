@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/hcreview"
 	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/hcspawn"
 	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/herd/identity"
 	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/herd/peercenter"
@@ -125,6 +126,12 @@ func main() {
 			os.Exit(1)
 		}
 
+	case "review":
+		if err := runReviewCmd(args); err != nil {
+			writeJSONOrErr(err)
+			os.Exit(1)
+		}
+
 	default:
 		printUsage()
 		os.Exit(1)
@@ -148,7 +155,8 @@ Usage:
   plus-daemon sessions list [--cwd <dir>] [--agent <id>] [--query <q>] [--include-archived] [--limit 200]
   plus-daemon sessions read --agent <id> --id <session_id> [--path <file>]
   plus-daemon sessions delete --agent <id> --id <session_id> [--path <file>]
-  plus-daemon spawn [--name <name>] [--cwd <dir>] [--on <machine>] [--parent <t>|--no-parent] [--label k=v] [--fg #hex] [--bg #hex] -- <argv...>`)
+  plus-daemon spawn [--name <name>] [--cwd <dir>] [--on <machine>] [--parent <t>|--no-parent] [--label k=v] [--fg #hex] [--bg #hex] -- <argv...>
+  plus-daemon review --terminal <t> [--parent <p>] [--planner-cli <agy|claude|codex>] [--dry-run] [--force] [--timeout 45]`)
 }
 
 func writeJSON(v any) {
@@ -889,6 +897,16 @@ func runSpawnCmd(stateDir string, args []string) error {
 		out["name"] = name
 	}
 	writeJSON(out)
+	return nil
+}
+
+func runReviewCmd(args []string) error {
+	opts, err := hcreview.ParseArgs(args)
+	if err != nil {
+		return err
+	}
+	res := hcreview.Run(context.Background(), opts)
+	writeJSON(res)
 	return nil
 }
 

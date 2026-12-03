@@ -23,7 +23,7 @@ import {
   toSlash,
 } from "./shared/utils.js";
 import { tr } from "./shared/i18n.js";
-import { notifyPlannerForBlockedSubagent } from "./shared/cli-collab.js";
+import { reviewBlockedSubagentInstant } from "./shared/cli-collab.js";
 
 function place(s, ps) {
   return effectiveSpaceFolder(s, ps);
@@ -244,26 +244,38 @@ function buildItems(p, git) {
               },
             ]
           : []),
-        ...(live && isBlocked && parentAddr
+        ...(live && isBlocked
           ? [
               {
-                label: tr("通知规划者审核", "Ask Planner to Review"),
+                label: tr("规划者立即审核", "Planner Instant Review"),
                 icon: "shield",
                 fn: () => {
-                  notifyPlannerForBlockedSubagent(
+                  reviewBlockedSubagentInstant(
                     { address: addr, name: termObj?.name, template: termObj?.template, parent: parentAddr },
                     { force: true },
                   ).then((res) => {
-                    notify({
-                      title: res?.ok
-                        ? tr("已通知规划者审核", "Notified Planner")
-                        : tr("通知规划者失败", "Failed to notify Planner"),
-                      body: res?.ok
-                        ? tr("规划者审核通过后将自动执行", "Planner will review and approve execution")
-                        : String(res?.error || res?.reason || ""),
-                      level: res?.ok ? "success" : "warning",
-                      timeout: 2400,
-                    });
+                    if (res?.decision === "approve" && res?.applied) {
+                      notify({
+                        title: tr("规划者审核通过并已放行", "Planner approved & executed"),
+                        body: res.reason || tr("子智能体已恢复执行", "Sub-agent resumed execution"),
+                        level: "success",
+                        timeout: 3000,
+                      });
+                    } else if (res?.decision === "reject" && res?.applied) {
+                      notify({
+                        title: tr("规划者审核已拒绝", "Planner rejected"),
+                        body: res.reason || tr("已拒绝并引导修正", "Rejected and steered sub-agent"),
+                        level: "warning",
+                        timeout: 3400,
+                      });
+                    } else {
+                      notify({
+                        title: tr("需要人工确认", "Manual confirmation needed"),
+                        body: String(res?.reason || res?.error || ""),
+                        level: "warning",
+                        timeout: 3600,
+                      });
+                    }
                   });
                 },
               },

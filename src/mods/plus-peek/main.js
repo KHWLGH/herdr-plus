@@ -16,7 +16,7 @@ import {
   checking,
 } from "herdr";
 import { openSubagentPeek, resolvePeekBackdrop, shortPath, withAlpha } from "./shared/utils.js";
-import { notifyPlannerForBlockedSubagent } from "./shared/cli-collab.js";
+import { reviewBlockedSubagentInstant } from "./shared/cli-collab.js";
 import { tr } from "./shared/i18n.js";
 
 const I = (name) => `mods/plus-peek/assets/${name}.svg`;
@@ -349,39 +349,58 @@ export default class PlusPeek extends View {
             .flex_none()
             .gap(5)
             .items_center()
-            .when(status === "blocked" && Boolean(term?.parent), (row) =>
-              row.child(
-                this.actionPill(
-                  t,
-                  "pk-ask-planner",
-                  "shield",
-                  tr("通知规划者审核", "Ask Planner"),
-                  (_e, cx) => {
-                    if (this.busyAction) return;
-                    this.busyAction = true;
-                    cx.notify();
-                    cx.spawn(async (cx) => {
-                      try {
-                        const res = await notifyPlannerForBlockedSubagent(term, { force: true });
-                        notify({
-                          title: res?.ok
-                            ? tr("已通知规划者审核", "Notified Planner")
-                            : tr("通知规划者失败", "Failed to notify Planner"),
-                          body: res?.ok
-                            ? tr("规划者将检查并审核通过后执行", "Planner will review and approve execution")
-                            : String(res?.error || res?.reason || ""),
-                          level: res?.ok ? "success" : "warning",
-                          timeout: 2400,
-                        });
-                      } finally {
-                        this.busyAction = false;
-                        cx.notify();
-                      }
-                    });
-                  },
-                  { tip: tr("将当前待确认提示发送给规划者审核，审核通过后自动执行", "Send this approval prompt to the Planner to review and approve") },
+            .when(
+              status === "blocked" &&
+                (Boolean(term?.parent) ||
+                  term?.template === "executor" ||
+                  term?.template === "explorer" ||
+                  term?.labels?.role === "executor" ||
+                  term?.labels?.role === "explorer"),
+              (row) =>
+                row.child(
+                  this.actionPill(
+                    t,
+                    "pk-ask-planner",
+                    "shield",
+                    this.busyAction ? tr("审核中…", "Reviewing…") : tr("规划者立即审核", "Planner Review"),
+                    (_e, cx) => {
+                      if (this.busyAction) return;
+                      this.busyAction = true;
+                      cx.notify();
+                      cx.spawn(async (cx) => {
+                        try {
+                          const res = await reviewBlockedSubagentInstant(term, { force: true });
+                          if (res?.decision === "approve" && res?.applied) {
+                            notify({
+                              title: tr("规划者审核通过并已放行", "Planner approved & executed"),
+                              body: res.reason || tr("子智能体已恢复执行", "Sub-agent resumed execution"),
+                              level: "success",
+                              timeout: 3000,
+                            });
+                          } else if (res?.decision === "reject" && res?.applied) {
+                            notify({
+                              title: tr("规划者审核已拒绝", "Planner rejected"),
+                              body: res.reason || tr("已拒绝并引导子智能体修正", "Rejected and steered sub-agent"),
+                              level: "warning",
+                              timeout: 3400,
+                            });
+                          } else {
+                            notify({
+                              title: tr("需要人工确认", "Manual confirmation needed"),
+                              body: String(res?.reason || res?.error || ""),
+                              level: "warning",
+                              timeout: 3800,
+                            });
+                          }
+                        } finally {
+                          this.busyAction = false;
+                          cx.notify();
+                        }
+                      });
+                    },
+                    { tip: tr("带外调用规划者 CLI 立即审核（不进入规划者等待队列），通过后自动执行", "Run instant out-of-band Planner CLI review (bypasses Planner wait queue) and execute if approved") },
+                  ),
                 ),
-              ),
             )
             .when(status === "blocked", (row) =>
               row.child(

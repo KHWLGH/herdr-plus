@@ -5,11 +5,12 @@ import { tr } from "./i18n.js";
 
 export const COLLAB_ROLES_KEY = "plus.collab.roles";
 export const COLLAB_SKILL_SYNCED_KEY = "plus.collab.skillSyncedAt";
-export const COLLAB_SKILL_VERSION = 2;
+export const COLLAB_SKILL_VERSION = 3;
 export const COLLAB_SKILL_VER_KEY = "plus.collab.skillVersion";
 export const COLLAB_TPL_SYNCED_KEY = "plus.collab.templatesSyncedAt";
 export const COLLAB_AUTO_REVIEW_KEY = "plus.collab.autoNotifyPlanner";
 export const COLLAB_BLOCKED_NOTIFIED_KEY = "plus.collab.blockedNotified";
+export const COLLAB_REVIEW_HISTORY_KEY = "plus.collab.reviewHistory";
 
 export function isAutoPlannerReviewEnabled() {
   return shared(COLLAB_AUTO_REVIEW_KEY) !== false;
@@ -324,12 +325,13 @@ export function buildHerdrCollabSkillMd({
     "3. **Do NOT Require Sandboxed Workers to Run `hc send` on Completion**:",
     "   - Sandboxed CLIs (such as Codex workspace-write sandbox) cannot access `hc.exe` outside the repo and will stall on an approval dialog (`status: blocked`) if told to run `hc send`.",
     "   - Instead, tell workers to output a concise final summary directly in their response and end their turn. `hc wait --children any` automatically wakes up when a child transitions to `done`, `blocked`, or `error`, and you inspect output with `hc read --lines 80 <name>`.",
-    "4. **Event-Driven Wait Loop (`--children any`) & Planner Approval Review Protocol**:",
-    "   - **Always wait with `--children any` in a loop** (NOT `--children all`) until all workers finish, so you react **immediately** whenever ANY child hits `blocked` while sibling workers keep running:",
+    "4. **Event-Driven Wait Loop (`--children any`) & Instant Out-of-Band Approval Review**:",
+    "   - **Always wait with `--children any` in a loop** (NOT `--children all`) until all workers finish, so you react **immediately** whenever ANY child hits `blocked`, `done`, or `error` while sibling workers keep running:",
     "     ```powershell",
     "     hc wait --children any --timeout 300",
     "     ```",
-    "   - **When any child reports `blocked` (or Herdr Plus sends `[Sub-agent Review Needed]`)**:",
+    "   - When you are busy (`working`), Herdr Plus automatically runs an **out-of-band Planner Review (`plus-daemon review`)** using your configured Planner CLI (never queueing prompts behind your active turn) and immediately sends approval/rejection keys via `hc keys` so sub-agents never stall.",
+    "   - If `hc wait --children any` wakes you directly on a `blocked` child:",
     "     1. Inspect the exact confirmation/approval dialog via `hc read --lines 40 <child>`.",
     "     2. **Review** whether the requested command, file edit, or workspace trust prompt is safe and within the assigned task scope:",
     "        - **Approved**: immediately confirm it so the sub-agent resumes execution automatically — e.g. `hc keys <child> enter` (or the matching menu option + enter, such as `hc keys <child> 1 enter` or `hc keys <child> y enter`), then confirm it returned to `working` via `hc read --lines 20 <child>`.",
@@ -575,7 +577,7 @@ export function buildPlannerBootstrapTask({
     "- Reliability & Auto-Review Rules:",
     "  1. Keep every spawn task and `hc send` message **short & single-line (< 350 chars, zero newlines)**. For detailed/multi-file specs, write a scratch markdown file first and pass a 1-line pointer (`\"Read and execute <spec-path>. Stay strictly within the listed files, run <verify-cmd>, do not spawn sub-agents, and output a concise summary.\"`).",
     "  2. Do NOT tell sandboxed workers (e.g. Codex) to run `hc send` on completion — let them output a concise final summary and end their turn. Wait in a loop with **`hc wait --children any --timeout 300`** (NOT `--children all`) until all workers finish.",
-    "  3. **Planner Approval Review**: whenever ANY child reports `blocked` (or you receive `[Sub-agent Review Needed]`), immediately inspect its dialog via `hc read --lines 40 <child>`. Review safety & task scope: if approved, confirm immediately with `hc keys <child> enter` (or the matching option + enter, e.g. `hc keys <child> 1 enter`) so it executes; if unsafe/out-of-scope, reject with `hc keys <child> esc` and steer via `hc send <child> \"...\"`. Only escalate irreversible out-of-scope actions to the human.",
+    "  3. **Instant Approval Review**: Herdr Plus runs an out-of-band Planner reviewer (`plus-daemon review`) when a child blocks while you are busy (so prompts never queue behind your turn). If `hc wait --children any` wakes you directly on a `blocked` child, inspect with `hc read --lines 40 <child>`: approve safe in-scope actions immediately via `hc keys <child> enter` (or matching option + enter), reject out-of-scope actions with `hc keys <child> esc` + `hc send`, and escalate only truly destructive actions to the human.",
     "  4. Inspect finished results with `hc read --lines 80 <name>`. For follow-ups use `hc send --json <name> \"<short 1-line msg>\"`: if `started` is `false`, submit with `hc keys <name> enter`. Clean up accepted workers with `" + cleanupCmd + "`.",
     ...(win
       ? [
@@ -852,22 +854,32 @@ function compactBlockedExcerpt(screenRaw, maxChars = 140) {
   return tail.length > maxChars ? tail.slice(tail.length - maxChars) : tail;
 }
 
-export async function notifyPlannerForBlockedSubagent(child, { force = false, cooldownMs = 60000 } = {}) {
+function recordReviewHistory(entry) {
+  const prev = Array.isArray(shared(COLLAB_REVIEW_HISTORY_KEY)) ? shared(COLLAB_REVIEW_HISTORY_KEY) : [];
+  const next = [entry, ...prev].slice(0, 20);
+  setShared(COLLAB_REVIEW_HISTORY_KEY, next);
+}
+
+/**
+ * Performs an immediate out-of-band Planner CLI review (`plus-daemon review`) for a blocked sub-agent.
+ * Unlike typing into a busy Planner's TUI via `hc send` (which gets trapped in the Planner's wait queue),
+ * this invokes the Planner's configured CLI in fast non-interactive read-only mode in parallel, immediately
+ * approving/rejecting the blocked sub-agent via `hc keys` without interrupting or queueing behind the Planner.
+ */
+export async function reviewBlockedSubagentInstant(child, { force = false, cooldownMs = 90000 } = {}) {
   const addr = child?.address;
-  const parent = child?.parent;
-  if (!addr || !parent) {
-    return { ok: false, skipped: true, reason: "missing-parent" };
+  const parent = child?.parent ?? null;
+  if (!addr) {
+    return { ok: false, skipped: true, reason: "missing-terminal" };
   }
+
   const allTerms = terminals();
   const allAgents = agents();
-  const parentTerm = allTerms.find((t) => t.address === parent);
-  if (!parentTerm || parentTerm.state !== "live") {
-    return { ok: false, skipped: true, reason: "parent-not-live" };
-  }
-  const parentStatus = allAgents.find((a) => a.address === parent)?.status ?? parentTerm.status ?? null;
-  if (!force && parentStatus === "blocked") {
-    return { ok: false, skipped: true, reason: "parent-blocked" };
-  }
+  const parentTerm = parent ? allTerms.find((t) => t.address === parent) : null;
+  const parentLive = Boolean(parentTerm && parentTerm.state === "live");
+  const parentStatus = parentLive
+    ? (allAgents.find((a) => a.address === parent)?.status ?? parentTerm.status ?? null)
+    : null;
 
   let excerpt = "";
   try {
@@ -886,19 +898,133 @@ export async function notifyPlannerForBlockedSubagent(child, { force = false, co
   }
 
   const labelName = child.name || child.template || addr;
-  const excerptPart = excerpt ? ` Prompt: "${excerpt.replace(/"/g, "'")}".` : "";
-  const msg =
-    `[Sub-agent Review Needed] "${labelName}" (${addr}) is blocked awaiting approval.${excerptPart} ` +
-    `Run \`hc read --lines 40 ${addr}\` to review safety & scope: if approved, execute via \`hc keys ${addr} enter\` (or option key + enter); ` +
-    `if unsafe/out-of-scope, reject with \`hc keys ${addr} esc\` and guide via \`hc send ${addr} "..."\`.`;
+  const roles = getCollabRoles();
+  const plannerCli = normalizeCliKey(parentTerm?.program?.key || roles.planner || "antigravity");
 
-  const sendRes = await sendMessageToTerminal(parent, msg);
-  if (sendRes?.ok) {
-    prevMap[addr] = { sig, at: now, parent };
-    setShared(COLLAB_BLOCKED_NOTIFIED_KEY, prevMap);
+  // Mark as reviewing so concurrent ticks don't re-trigger on the same prompt
+  prevMap[addr] = { sig, at: now, parent, decision: "reviewing" };
+  setShared(COLLAB_BLOCKED_NOTIFIED_KEY, prevMap);
+
+  const exe = daemonExePath();
+  const args = ["review", "--terminal", addr, "--timeout", "45"];
+  if (parentLive && parent) args.push("--parent", parent);
+  if (plannerCli) args.push("--planner-cli", plannerCli);
+  if (force) args.push("--force");
+
+  let daemonRes = null;
+  let daemonMissing = false;
+  try {
+    const r = await exec(exe, args, { timeout: 65000 });
+    const raw = (r.stdout || r.stderr || "").trim();
+    if (raw) {
+      try {
+        daemonRes = JSON.parse(raw);
+      } catch {}
+    }
+    if (!daemonRes && r.code !== 0) {
+      if (/enoent|not found|cannot find|cannot start/i.test(raw)) {
+        daemonMissing = true;
+      } else {
+        daemonRes = { ok: false, decision: "escalate", applied: false, reason: raw || `plus-daemon exited ${r.code}` };
+      }
+    }
+  } catch (e) {
+    const msg = String(e?.message ?? e);
+    if (/enoent|not found|cannot find|cannot start/i.test(msg)) {
+      daemonMissing = true;
+    } else {
+      daemonRes = { ok: false, decision: "escalate", applied: false, reason: msg };
+    }
   }
-  return { ...sendRes, addr, parent, labelName, excerpt };
+
+  // Only fall back to sending a prompt directly to the parent Planner if plus-daemon is absent
+  // AND the parent Planner is completely idle/done (NEVER inject into a working Planner's wait queue!).
+  if (daemonMissing) {
+    if (parentLive && parent && (parentStatus === "idle" || parentStatus === "done")) {
+      const excerptPart = excerpt ? ` Prompt: "${excerpt.replace(/"/g, "'")}".` : "";
+      const msg =
+        `[Sub-agent Review Needed] "${labelName}" (${addr}) is blocked awaiting approval.${excerptPart} ` +
+        `Run \`hc read --lines 40 ${addr}\` to review safety & scope: if approved, execute via \`hc keys ${addr} enter\` (or option key + enter); ` +
+        `if unsafe/out-of-scope, reject with \`hc keys ${addr} esc\` and guide via \`hc send ${addr} "..."\`.`;
+      const sendRes = await sendMessageToTerminal(parent, msg);
+      const updated = { ...(shared(COLLAB_BLOCKED_NOTIFIED_KEY) ?? {}) };
+      updated[addr] = { sig, at: Date.now(), parent, decision: sendRes?.ok ? "forwarded" : "escalate" };
+      setShared(COLLAB_BLOCKED_NOTIFIED_KEY, updated);
+      return {
+        ...sendRes,
+        decision: sendRes?.ok ? "forwarded" : "escalate",
+        applied: false,
+        addr,
+        parent,
+        labelName,
+        excerpt,
+      };
+    }
+    const updated = { ...(shared(COLLAB_BLOCKED_NOTIFIED_KEY) ?? {}) };
+    updated[addr] = { sig, at: Date.now(), parent, decision: "escalate" };
+    setShared(COLLAB_BLOCKED_NOTIFIED_KEY, updated);
+    return {
+      ok: true,
+      decision: "escalate",
+      applied: false,
+      addr,
+      parent,
+      labelName,
+      excerpt,
+      reason: tr("未检测到 plus-daemon 且规划者忙碌，请人工确认", "plus-daemon unavailable while Planner is busy; manual confirmation needed"),
+    };
+  }
+
+  const finalDecision = daemonRes?.decision || "escalate";
+  const updated = { ...(shared(COLLAB_BLOCKED_NOTIFIED_KEY) ?? {}) };
+  if (finalDecision === "approve" && daemonRes?.applied && daemonRes?.after_status && daemonRes.after_status !== "blocked") {
+    // Unblocked cleanly: clear entry so any subsequent future prompt can be reviewed immediately
+    delete updated[addr];
+  } else {
+    updated[addr] = {
+      sig,
+      at: Date.now(),
+      parent,
+      decision: finalDecision,
+      reason: daemonRes?.reason || "",
+      reviewerCli: daemonRes?.reviewer_cli || plannerCli,
+    };
+  }
+  setShared(COLLAB_BLOCKED_NOTIFIED_KEY, updated);
+
+  if (finalDecision !== "skipped") {
+    recordReviewHistory({
+      at: Date.now(),
+      terminal: addr,
+      name: labelName,
+      parent,
+      reviewerCli: daemonRes?.reviewer_cli || plannerCli,
+      decision: finalDecision,
+      applied: Boolean(daemonRes?.applied),
+      keys: daemonRes?.keys ?? [],
+      reason: daemonRes?.reason || "",
+      afterStatus: daemonRes?.after_status || "",
+      elapsedMs: daemonRes?.elapsed_ms ?? 0,
+    });
+  }
+
+  return {
+    ok: Boolean(daemonRes?.ok),
+    decision: finalDecision,
+    applied: Boolean(daemonRes?.applied),
+    keys: daemonRes?.keys ?? [],
+    reason: daemonRes?.reason || "",
+    guidance: daemonRes?.guidance || "",
+    reviewerCli: daemonRes?.reviewer_cli || plannerCli,
+    afterStatus: daemonRes?.after_status || "",
+    addr,
+    parent,
+    labelName,
+    excerpt,
+  };
 }
+
+export const notifyPlannerForBlockedSubagent = reviewBlockedSubagentInstant;
 
 export async function ensureCollabSkillsUpToDate() {
   if (Number(shared(COLLAB_SKILL_VER_KEY) ?? 0) >= COLLAB_SKILL_VERSION) return false;
