@@ -55,6 +55,8 @@ export default class PlusNewMenu extends View {
     const t = theme();
     return h_flex()
       .id(id)
+      .w_full()
+      .min_w(0)
       .h(30)
       .px(9)
       .gap(10)
@@ -70,9 +72,11 @@ export default class PlusNewMenu extends View {
           action();
         }
       })
-      .child(icon)
-      .child(div().flex_1().child(name))
-      .child(div().text_size(11).text_color(t.dim).child(hint));
+      .child(h_flex().w(14).h(14).flex_none().items_center().justify_center().child(icon))
+      .child(div().flex_1().min_w(0).truncate().child(name))
+      .when(Boolean(hint), (el) =>
+        el.child(div().flex_none().whitespace_nowrap().text_size(11).text_color(t.dim).child(hint)),
+      );
   }
 
   render() {
@@ -140,7 +144,7 @@ export default class PlusNewMenu extends View {
         this.row(
           "collab-planner",
           svg("mods/plus-new-menu/assets/play.svg").size(14).text_color(t.accent),
-          tr("启动协同规划者 (Planner → Executor)", "Start Planner (Planner → Executor)"),
+          tr("启动协同规划者", "Start Collab Planner"),
           () => {
             launchPlannerTab({ spaceId: space?.id, folder, machine: space?.machine ?? null, installedAgents: installed });
           },
