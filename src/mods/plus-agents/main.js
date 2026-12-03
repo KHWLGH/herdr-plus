@@ -488,33 +488,15 @@ export default class PlusAgents extends View {
             .justify_between()
             .child(div().text_size(11.5).font_medium().text_color(t.dim).child(tr("智能体", "Agents")))
             .child(
-              h_flex()
-                .gap(8)
-                .items_center()
-                .child(
-                  div()
-                    .id("ag-subagents-btn")
-                    .text_color(t.dim)
-                    .cursor_pointer()
-                    .hover((s) => s.text_color(t.foreground))
-                    .tooltip(tr("打开子智能体与 CLI 协同管理面板 (Ctrl+Shift+A)", "Open Sub-agents & CLI Collab panel (Ctrl+Shift+A)"))
-                    .on_click(() => {
-                      run("layout.select", { stack: "panel-body", child: "subagents" });
-                      run("layout.show", { id: "panel" });
-                    })
-                    .child(svg("mods/plus-agents/assets/layers.svg").size(13.5)),
-                )
-                .child(
-                  div()
-                    .id("ag-sort")
-                    .text_size(11)
-                    .text_color(t.dim)
-                    .cursor_pointer()
-                    .hover((s) => s.text_color(t.foreground))
-                    .on_click(() => openOverlay({ mod: "plus-agents", kind: "popup", width: 200, height: 140, props: { sortMenu: true } }))
-                    .tooltip(tr(`智能体排序：${sort.zh}`, `Sort agents: ${sort.en}`))
-                    .child(svg(`mods/plus-agents/assets/${sort.icon}.svg`).size(14)),
-                ),
+              div()
+                .id("ag-sort")
+                .text_size(11)
+                .text_color(t.dim)
+                .cursor_pointer()
+                .hover((s) => s.text_color(t.foreground))
+                .on_click(() => openOverlay({ mod: "plus-agents", kind: "popup", width: 200, height: 140, props: { sortMenu: true } }))
+                .tooltip(tr(`智能体排序：${sort.zh}`, `Sort agents: ${sort.en}`))
+                .child(svg(`mods/plus-agents/assets/${sort.icon}.svg`).size(14)),
             ),
         ),
       )

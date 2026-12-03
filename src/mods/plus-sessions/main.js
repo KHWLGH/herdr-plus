@@ -89,6 +89,7 @@ export default class PlusSessions extends View {
     this.query = "";
     this.searchFocused = false;
     this.lang = getLang();
+    this.rebuildingInput = false;
     this.searchInput = this.createSearchInput("");
 
     this.renamingKey = null;
@@ -1585,15 +1586,30 @@ export default class PlusSessions extends View {
   }
 
   render(cx) {
-    const curLang = getLang();
-    if (curLang !== this.lang) {
-      this.lang = curLang;
-      const qVal = this.searchInput?.value?.() ?? "";
-      this.searchInput?.release?.();
-      this.searchInput = this.createSearchInput(qVal);
-      const rVal = this.renameInput?.value?.() ?? "";
-      this.renameInput?.release?.();
-      this.renameInput = this.createRenameInput(rVal);
+    if (!checking() && this.lang !== getLang() && !this.rebuildingInput && cx?.spawn) {
+      this.rebuildingInput = true;
+      cx.spawn(async (cx) => {
+        try {
+          await cx.sleep(1);
+          const qVal = this.searchInput?.value?.() ?? "";
+          const wasFocused = this.searchFocused;
+          const oldSearch = this.searchInput;
+          const nextSearch = this.createSearchInput(qVal);
+          this.searchInput = nextSearch;
+          if (wasFocused) nextSearch.focus();
+          oldSearch?.release?.();
+
+          const rVal = this.renameInput?.value?.() ?? "";
+          const oldRename = this.renameInput;
+          this.renameInput = this.createRenameInput(rVal);
+          oldRename?.release?.();
+
+          this.lang = getLang();
+        } finally {
+          this.rebuildingInput = false;
+          cx.notify();
+        }
+      });
     }
     const t = theme();
     const act = shared(ACTION_KEY);

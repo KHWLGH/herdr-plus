@@ -104,7 +104,7 @@ export default class PlusNewMenu extends View {
     return v_flex()
       .min_h(0)
       .w_full()
-      .h(Math.min(500, 168 + Math.max(1, choices.length + (this.failed || this.agents.length === 0 ? 1 : 0)) * 30))
+      .h(Math.min(480, 138 + Math.max(1, choices.length + (this.failed || this.agents.length === 0 ? 1 : 0)) * 30))
       .bg(t.popover)
       .p(5)
       .text_size(12.8)
@@ -133,11 +133,6 @@ export default class PlusNewMenu extends View {
               if (overlayId) closeOverlay(overlayId);
             }
           });
-          return;
-        }
-        if (e.key === "s" || e.key === "S") {
-          closeOverlay(props().overlay);
-          run("mod.open", { name: "plus-subagents" });
           return;
         }
         const agent = /^[1-9]$/.test(e.key) ? installed[Number(e.key) - 1] : null;
@@ -174,15 +169,6 @@ export default class PlusNewMenu extends View {
           "P",
           true,
           { asyncAction: true },
-        ),
-      )
-      .child(
-        this.row(
-          "subagents",
-          svg("mods/plus-new-menu/assets/layers.svg").size(14).text_color(t.muted),
-          tr("子智能体与协同管理…", "Sub-agents & Collab Hub…"),
-          () => run("mod.open", { name: "plus-subagents" }),
-          "S",
         ),
       )
       .child(

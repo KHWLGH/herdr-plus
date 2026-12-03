@@ -109,23 +109,14 @@ export default class PlusChrome extends View {
         ),
       )
       .when(!collapsed, (el) =>
-        el
-          .child(
-            this.button(
-              "sessions-hub",
-              svg("mods/plus-chrome/assets/messages.svg").size(14.5),
-              () => run("mod.open", { name: "plus-sessions" }),
-              tr("多智能体对话管理 (Ctrl+Shift+H)", "Agent Conversations (Ctrl+Shift+H)"),
-            ),
-          )
-          .child(
-            this.button(
-              "search",
-              svg("mods/plus-chrome/assets/search.svg").size(15),
-              () => run("mod.open", { name: "plus-picker" }),
-              tr("快速跳转 (Ctrl+Shift+K)", "Quick Jump (Ctrl+Shift+K)"),
-            ),
+        el.child(
+          this.button(
+            "search",
+            svg("mods/plus-chrome/assets/search.svg").size(15),
+            () => run("mod.open", { name: "plus-picker" }),
+            tr("快速跳转 (Ctrl+Shift+K)", "Quick Jump (Ctrl+Shift+K)"),
           ),
+        ),
       )
       .when(!(collapsed && w?.platform === "macos"), (el) =>
         el.child(

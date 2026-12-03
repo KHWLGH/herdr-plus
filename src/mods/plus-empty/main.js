@@ -17,7 +17,6 @@ import {
 import {
   closeWorkspaceExplicitly,
   effectiveSpaceFolder,
-  openDiffTab,
   openInExplorer,
   shortPath,
   withAlpha,
@@ -85,6 +84,7 @@ export default class PlusEmpty extends View {
     this.launching = false;
     this.inputFocused = false;
     this.lang = getLang();
+    this.rebuildingInput = false;
     this.taskInput = this.createTaskInput("");
 
     this.handle = cx.focus_handle();
@@ -263,11 +263,6 @@ export default class PlusEmpty extends View {
     });
   }
 
-  openPanel(childId) {
-    run("layout.select", { stack: "panel-body", child: childId });
-    run("layout.show", { id: "panel" });
-  }
-
   renderCollabFooter(t, roles) {
     const roleBtn = (role, label, selectedKey, allowOff = false) => {
       const ag = selectedKey ? findInstalledAgent(this.agents, selectedKey) : null;
@@ -370,13 +365,25 @@ export default class PlusEmpty extends View {
       );
   }
 
-  render() {
-    const curLang = getLang();
-    if (curLang !== this.lang) {
-      this.lang = curLang;
-      const val = this.taskInput?.value?.() ?? "";
-      this.taskInput?.release?.();
-      this.taskInput = this.createTaskInput(val);
+  render(cx) {
+    if (!checking() && this.lang !== getLang() && !this.rebuildingInput && cx?.spawn) {
+      this.rebuildingInput = true;
+      cx.spawn(async (cx) => {
+        try {
+          await cx.sleep(1);
+          const val = this.taskInput?.value?.() ?? "";
+          const wasFocused = this.inputFocused;
+          const oldInput = this.taskInput;
+          const nextInput = this.createTaskInput(val);
+          this.taskInput = nextInput;
+          if (wasFocused) nextInput.focus();
+          oldInput?.release?.();
+          this.lang = getLang();
+        } finally {
+          this.rebuildingInput = false;
+          cx.notify();
+        }
+      });
     }
     const t = theme();
     const space = this.resolveSpace();
@@ -767,28 +774,7 @@ export default class PlusEmpty extends View {
                       .when(this.mode === "collab", (box) => box.child(this.renderCollabFooter(t, roles))),
                   ),
               )
-              // 3. Quiet Compact Shortcut Bar (zero truncation at any width)
-              .child(
-                h_flex()
-                  .w_full()
-                  .min_w(0)
-                  .gap(4)
-                  .flex_wrap()
-                  .items_center()
-                  .child(
-                    ghostAction("pe-qa-term", "terminal", tr("新建终端", "New Terminal"), () =>
-                      space && run("tab.new", { space: space.id, ...(folder ? { folder } : {}) }),
-                    ),
-                  )
-                  .child(ghostAction("pe-qa-files", "files", tr("文件", "Files"), () => this.openPanel("files")))
-                  .child(
-                    ghostAction("pe-qa-subagents", "layers", tr("协同面板", "Sub-agents"), () =>
-                      this.openPanel("subagents"),
-                    ),
-                  )
-                  .child(ghostAction("pe-qa-git", "git-branch", "Git", () => openDiffTab(space?.id))),
-              )
-              // 4. Clean Borderless Recent Project Conversations
+              // 3. Clean Borderless Recent Project Conversations
               .when(this.recentSessions.length > 0, (col) =>
                 col.child(
                   v_flex()

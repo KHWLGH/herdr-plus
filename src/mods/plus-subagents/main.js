@@ -107,6 +107,7 @@ export default class PlusSubagents extends View {
     this.screenUpdatedAt = 0;
     this.sending = false;
     this.lang = getLang();
+    this.rebuildingInput = false;
     this.spawnInput = this.createSpawnInput("");
     this.sendInput = this.createSendInput("");
 
@@ -1361,15 +1362,27 @@ export default class PlusSubagents extends View {
   }
 
   render(cx) {
-    const curLang = getLang();
-    if (curLang !== this.lang) {
-      this.lang = curLang;
-      const spVal = this.spawnInput?.value?.() ?? "";
-      this.spawnInput?.release?.();
-      this.spawnInput = this.createSpawnInput(spVal);
-      const sdVal = this.sendInput?.value?.() ?? "";
-      this.sendInput?.release?.();
-      this.sendInput = this.createSendInput(sdVal);
+    if (!checking() && this.lang !== getLang() && !this.rebuildingInput && cx?.spawn) {
+      this.rebuildingInput = true;
+      cx.spawn(async (cx) => {
+        try {
+          await cx.sleep(1);
+          const spVal = this.spawnInput?.value?.() ?? "";
+          const oldSpawn = this.spawnInput;
+          this.spawnInput = this.createSpawnInput(spVal);
+          oldSpawn?.release?.();
+
+          const sdVal = this.sendInput?.value?.() ?? "";
+          const oldSend = this.sendInput;
+          this.sendInput = this.createSendInput(sdVal);
+          oldSend?.release?.();
+
+          this.lang = getLang();
+        } finally {
+          this.rebuildingInput = false;
+          cx.notify();
+        }
+      });
     }
     const t = theme();
     const selReq = shared("plus.subagents.select");
