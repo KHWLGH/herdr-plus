@@ -2,10 +2,11 @@ import * as fs from "fs/promises";
 import { appHome, exec, readTextFile } from "herdr";
 import { execPwsh, isWindows, joinPath, toNativePath, toSlash } from "./utils.js";
 import { tr } from "./i18n.js";
+import { lruSet } from "./perf-guard.js";
 
 const CACHE_VER = "v3";
 const REL_MEDIA_DIR = "data/plus-viewer/media";
-const MAX_CONCURRENT = 6;
+const MAX_CONCURRENT = 3;
 const KNOWN_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "svg", "bmp", "ico"]);
 
 const MEM_CACHE = new Map();
@@ -458,7 +459,9 @@ export async function stageImageToAppCache(srcPathOrUrl, baseDir, on = null, { f
   const memKey = `${on ?? "local"}::${isRemoteUrl || isDataUri ? raw : joinPath(baseDir || "", raw)}`;
 
   if (!forceRefresh && MEM_CACHE.has(memKey)) {
-    return MEM_CACHE.get(memKey);
+    const cached = MEM_CACHE.get(memKey);
+    lruSet(MEM_CACHE, memKey, cached, 120);
+    return cached;
   }
   if (!forceRefresh && IN_FLIGHT.has(memKey)) {
     return IN_FLIGHT.get(memKey);
@@ -505,7 +508,7 @@ export async function stageImageToAppCache(srcPathOrUrl, baseDir, on = null, { f
           byteLength: bytes.length,
           source: "data:image/svg+xml",
         };
-        MEM_CACHE.set(memKey, res);
+        lruSet(MEM_CACHE, memKey, res, 120);
         return res;
       }
 
@@ -528,7 +531,7 @@ export async function stageImageToAppCache(srcPathOrUrl, baseDir, on = null, { f
         byteLength: bytes.length,
         source: `data:image/${mimeSub}`,
       };
-      MEM_CACHE.set(memKey, res);
+      lruSet(MEM_CACHE, memKey, res, 120);
       return res;
     }
 
@@ -551,7 +554,7 @@ export async function stageImageToAppCache(srcPathOrUrl, baseDir, on = null, { f
               byteLength: cached.length,
               source: raw,
             };
-            MEM_CACHE.set(memKey, res);
+            lruSet(MEM_CACHE, memKey, res, 120);
             return res;
           }
         }
@@ -578,7 +581,7 @@ export async function stageImageToAppCache(srcPathOrUrl, baseDir, on = null, { f
         byteLength: info.byteLength,
         source: raw,
       };
-      MEM_CACHE.set(memKey, res);
+      lruSet(MEM_CACHE, memKey, res, 120);
       return res;
     }
 
@@ -607,7 +610,7 @@ export async function stageImageToAppCache(srcPathOrUrl, baseDir, on = null, { f
               byteLength: cached.length,
               source: resolvedDecoded,
             };
-            MEM_CACHE.set(memKey, res);
+            lruSet(MEM_CACHE, memKey, res, 120);
             return res;
           }
         }
@@ -632,7 +635,7 @@ export async function stageImageToAppCache(srcPathOrUrl, baseDir, on = null, { f
           byteLength: bytes.length,
           source: resolvedDecoded,
         };
-        MEM_CACHE.set(memKey, res);
+        lruSet(MEM_CACHE, memKey, res, 120);
         return res;
       }
 
@@ -664,7 +667,7 @@ export async function stageImageToAppCache(srcPathOrUrl, baseDir, on = null, { f
         byteLength: bytes.length,
         source: resolvedDecoded,
       };
-      MEM_CACHE.set(memKey, res);
+      lruSet(MEM_CACHE, memKey, res, 120);
       return res;
     }
 
@@ -719,7 +722,7 @@ export async function stageImageToAppCache(srcPathOrUrl, baseDir, on = null, { f
         byteLength: bytes.length,
         source: resolved,
       };
-      MEM_CACHE.set(memKey, res);
+      lruSet(MEM_CACHE, memKey, res, 120);
       return res;
     }
 
@@ -769,7 +772,7 @@ export async function stageImageToAppCache(srcPathOrUrl, baseDir, on = null, { f
       byteLength: copiedBytes.length,
       source: resolved,
     };
-    MEM_CACHE.set(memKey, res);
+    lruSet(MEM_CACHE, memKey, res, 120);
     return res;
   });
 
@@ -781,358 +784,49 @@ export async function stageImageToAppCache(srcPathOrUrl, baseDir, on = null, { f
   }
 }
 
-function parseImgTagAttrs(tag) {
-  const srcM = /\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i.exec(tag);
-  const src = srcM?.[1] ?? srcM?.[2] ?? srcM?.[3] ?? "";
-  if (!src) return null;
-  const altM = /\balt\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(tag);
-  const titleM = /\btitle\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(tag);
-  const wM = /\bwidth\s*=\s*(?:"(\d+)(?:px)?"|'(\d+)(?:px)?'|(\d+))/i.exec(tag);
-  const hM = /\bheight\s*=\s*(?:"(\d+)(?:px)?"|'(\d+)(?:px)?'|(\d+))/i.exec(tag);
-  const widthHint = Number(wM?.[1] ?? wM?.[2] ?? wM?.[3] ?? 0) || null;
-  const heightHint = Number(hM?.[1] ?? hM?.[2] ?? hM?.[3] ?? 0) || null;
-  return {
-    type: "image",
-    alt: altM?.[1] ?? altM?.[2] ?? "",
-    src: src.trim(),
-    title: titleM?.[1] ?? titleM?.[2] ?? "",
-    href: null,
-    widthHint,
-    heightHint,
-  };
-}
-
-function collectRefDefinitions(lines) {
-  const refs = new Map();
-  let inFence = false;
-  let fenceChar = "";
-  let fenceLen = 0;
-
-  for (const line of lines) {
-    const fm = /^\s*(```+|~~~+)/.exec(line);
-    if (fm) {
-      if (!inFence) {
-        inFence = true;
-        fenceChar = fm[1][0];
-        fenceLen = fm[1].length;
-      } else if (fm[1][0] === fenceChar && fm[1].length >= fenceLen && /^\s*(?:```+|~~~+)\s*$/.test(line)) {
-        inFence = false;
-      }
-      continue;
-    }
-    if (inFence) continue;
-    const defM = /^\s*\[([^\]]+)\]:\s*(?:<([^>]+)>|(\S+))(?:\s+(?:"([^"]*)"|'([^']*)'|\(([^)]*)\)))?\s*$/.exec(line);
-    if (defM) {
-      const key = defM[1].trim().toLowerCase();
-      const url = (defM[2] || defM[3] || "").trim();
-      const title = defM[4] ?? defM[5] ?? defM[6] ?? "";
-      if (key && url) refs.set(key, { url, title });
-    }
-  }
-  return refs;
-}
-
-function isRefDefinitionLine(line) {
-  return /^\s*\[[^\]]+\]:\s*(?:<[^>]+>|\S+)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*$/.test(line);
-}
-
-function splitInlineImagesFromLine(line, refMap) {
-  const segments = [];
-  // Matches:
-  // 1) Linked image: [![alt](src)](href) or [![alt](<src>)](href)
-  // 2) Linked ref image: [![alt][imgRef]][linkRef] or [![alt][imgRef]](href)
-  // 3) Inline image: ![alt](<src> "title") or ![alt](src "title")
-  // 4) Ref image: ![alt][ref]
-  // 5) HTML linked img: <a ...href="..."><img ...></a>
-  // 6) HTML img: <img ...>
-  const re =
-    /\[!\[([^\]]*)\]\((?:<([^>]+)>|([^)\s]+))(?:\s+"([^"]*)")?\)\]\((?:<([^>]+)>|([^)\s]+))\)|\[!\[([^\]]*)\]\[([^\]]*)\]\]\[([^\]]*)\]|\[!\[([^\]]*)\]\[([^\]]*)\]\]\((?:<([^>]+)>|([^)\s]+))\)|!\[([^\]]*)\]\((?:<([^>]+)>|([^)\s]+))(?:\s+"([^"]*)")?\)|!\[([^\]]*)\]\[([^\]]*)\]|<a\b[^>]*\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')[^>]*>\s*(<img\b[^>]*>)\s*<\/a>|<img\b[^>]*>/gi;
-
-  let last = 0;
-  let m;
-  let imgCount = 0;
-  let hasProse = false;
-
-  while ((m = re.exec(line)) !== null) {
-    const before = line.slice(last, m.index).replace(/<\/?(?:p|div|center|picture|source|br)\b[^>]*>/gi, "").trim();
-    if (before) {
-      segments.push({ type: "prose_line", text: before });
-      hasProse = true;
-    }
-
-    let img = null;
-    if (m[2] !== undefined || m[3] !== undefined) {
-      // [![alt](src)](href)
-      img = { type: "image", alt: m[1] || "", src: (m[2] || m[3]).trim(), title: m[4] || "", href: (m[5] || m[6] || "").trim() };
-    } else if (m[7] !== undefined) {
-      // [![alt][imgRef]][linkRef]
-      const imgDef = refMap.get((m[8] || m[7]).trim().toLowerCase());
-      const linkDef = refMap.get((m[9] || m[7]).trim().toLowerCase());
-      if (imgDef) {
-        img = { type: "image", alt: m[7] || "", src: imgDef.url, title: imgDef.title || "", href: linkDef?.url || null };
-      }
-    } else if (m[10] !== undefined) {
-      // [![alt][imgRef]](href)
-      const imgDef = refMap.get((m[11] || m[10]).trim().toLowerCase());
-      if (imgDef) {
-        img = { type: "image", alt: m[10] || "", src: imgDef.url, title: imgDef.title || "", href: (m[12] || m[13] || "").trim() };
-      }
-    } else if (m[15] !== undefined || m[16] !== undefined) {
-      // ![alt](src)
-      img = { type: "image", alt: m[14] || "", src: (m[15] || m[16]).trim(), title: m[17] || "", href: null };
-    } else if (m[18] !== undefined) {
-      // ![alt][ref]
-      const imgDef = refMap.get((m[19] || m[18]).trim().toLowerCase());
-      if (imgDef) {
-        img = { type: "image", alt: m[18] || "", src: imgDef.url, title: imgDef.title || "", href: null };
-      }
-    } else if (m[22] !== undefined) {
-      // <a href="..."><img ...></a>
-      const parsed = parseImgTagAttrs(m[22]);
-      if (parsed) {
-        parsed.href = (m[20] || m[21] || "").trim();
-        img = parsed;
-      }
-    } else {
-      // <img ...>
-      img = parseImgTagAttrs(m[0]);
-    }
-
-    if (img && img.src) {
-      segments.push(img);
-      imgCount++;
-    } else {
-      segments.push({ type: "prose_line", text: m[0] });
-      hasProse = true;
-    }
-
-    last = m.index + m[0].length;
-  }
-
-  if (imgCount === 0) return null;
-
-  const tail = line.slice(last).replace(/<\/?(?:p|div|center|picture|source|br)\b[^>]*>/gi, "").trim();
-  if (tail) {
-    segments.push({ type: "prose_line", text: tail });
-    hasProse = true;
-  }
-
-  // Group 2+ images on an image-only line (e.g. README badge rows!) into a single horizontal image_row
-  if (!hasProse && imgCount >= 2) {
-    return [{ type: "image_row", items: segments.filter((s) => s.type === "image") }];
-  }
-
-  return segments;
-}
-
-function isTableSeparator(line) {
-  return /^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$/.test(line);
-}
-
-function splitTableRow(line) {
-  let s = line.trim();
-  if (s.startsWith("|")) s = s.slice(1);
-  if (s.endsWith("|")) s = s.slice(0, -1);
-  return s
-    .replace(/\\\|/g, "\u0001")
-    .split("|")
-    .map((c) => c.replace(/\u0001/g, "|").trim());
-}
-
-export function parseMarkdownBlocks(mdText) {
-  const lines = String(mdText ?? "").replace(/\r\n/g, "\n").split("\n");
-  const refMap = collectRefDefinitions(lines);
-  const blocks = [];
-  const headings = [];
-  let proseBuf = [];
-
-  const flushProse = () => {
-    const text = proseBuf.join("\n").replace(/^(?:[ \t]*\n)+|(?:\n[ \t]*)+$/g, "");
-    if (text) blocks.push({ type: "prose", text });
-    proseBuf = [];
-  };
-
-  let i = 0;
-
-  // YAML frontmatter
-  if (lines.length >= 3 && lines[0].trim() === "---") {
-    let end = -1;
-    const limit = Math.min(lines.length - 1, 40);
-    for (let j = 1; j <= limit; j++) {
-      if (lines[j].trim() === "---") {
-        end = j;
-        break;
-      }
-    }
-    if (end > 0) {
-      const entries = [];
-      for (let j = 1; j < end; j++) {
-        const ln = lines[j].trim();
-        if (!ln || ln.startsWith("#")) continue;
-        const colon = ln.indexOf(":");
-        if (colon > 0) {
-          entries.push([ln.slice(0, colon).trim(), ln.slice(colon + 1).trim()]);
-        }
-      }
-      if (entries.length) blocks.push({ type: "frontmatter", entries });
-      i = end + 1;
-    }
-  }
-
-  while (i < lines.length) {
-    const line = lines[i];
-
-    // Fenced code block
-    const fenceM = /^\s*(```+|~~~+)(.*)$/.exec(line);
-    if (fenceM) {
-      flushProse();
-      const fenceChar = fenceM[1][0];
-      const fenceLen = fenceM[1].length;
-      const lang = fenceM[2].trim();
-      const codeLines = [];
-      i++;
-      while (i < lines.length) {
-        const endM = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`);
-        if (endM.test(lines[i])) { i++; break; }
-        codeLines.push(lines[i]);
-        i++;
-      }
-      blocks.push({ type: "code", lang, code: codeLines.join("\n") });
-      continue;
-    }
-
-    // HTML comment block (outside code blocks)
-    if (line.trim().startsWith("<!--")) {
-      flushProse();
-      if (line.includes("-->")) {
-        i++;
-        continue;
-      }
-      i++;
-      while (i < lines.length && !lines[i].includes("-->")) i++;
-      i++;
-      continue;
-    }
-
-    // Reference link definition line
-    if (isRefDefinitionLine(line)) {
-      i++;
-      continue;
-    }
-
-    let cleanLine = line.replace(/<!--.*?-->/g, "");
-
-    // Multi-line HTML <img ...> tag spanning multiple lines
-    if (/<img\b(?![^>]*>)/i.test(cleanLine)) {
-      let merged = cleanLine;
-      let j = i + 1;
-      while (j < lines.length && j < i + 12 && !merged.includes(">")) {
-        merged += " " + lines[j].trim();
-        j++;
-      }
-      if (merged.includes(">")) {
-        cleanLine = merged;
-        i = j - 1;
-      }
-    }
-
-    // Pure HTML layout wrapper lines around centered images/badges (<p align="center">, </p>, <div align="center">, </div>)
-    if (/^\s*<\/?(?:p|div|center|picture)\b[^>]*>\s*$/i.test(cleanLine)) {
-      i++;
-      continue;
-    }
-
-    // Horizontal rule
-    if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(cleanLine)) {
-      flushProse();
-      blocks.push({ type: "hr" });
-      i++;
-      continue;
-    }
-
-    // ATX Heading
-    const headM = /^(#{1,6})\s+(.+?)\s*#*$/.exec(cleanLine);
-    if (headM) {
-      flushProse();
-      const level = headM[1].length;
-      const text = headM[2].trim();
-      const idx = blocks.length;
-      blocks.push({ type: "heading", level, text, line: i + 1 });
-      headings.push({ level, text, blockIndex: idx, line: i + 1 });
-      i++;
-      continue;
-    }
-
-    // GitHub Alert Blockquote (> [!NOTE] ...)
-    const alertM = /^\s*>\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/i.exec(cleanLine);
-    if (alertM) {
-      flushProse();
-      const alertType = alertM[1].toUpperCase();
-      const bodyLines = [];
-      if (alertM[2].trim()) bodyLines.push(alertM[2].trim());
-      i++;
-      while (i < lines.length && /^\s*>/.test(lines[i])) {
-        bodyLines.push(lines[i].replace(/^\s*>\s?/, "").replace(/<!--.*?-->/g, ""));
-        i++;
-      }
-      blocks.push({ type: "alert", alertType, body: bodyLines.join("\n").trim() });
-      continue;
-    }
-
-    // GFM Table
-    if (i + 1 < lines.length && cleanLine.includes("|") && isTableSeparator(lines[i + 1])) {
-      flushProse();
-      const headers = splitTableRow(cleanLine);
-      const sepCells = splitTableRow(lines[i + 1]);
-      const aligns = sepCells.map((c) => {
-        if (c.startsWith(":") && c.endsWith(":")) return "center";
-        if (c.endsWith(":")) return "right";
-        return "left";
-      });
-      i += 2;
-      const rows = [];
-      while (i < lines.length && lines[i].includes("|") && lines[i].trim() !== "") {
-        rows.push(splitTableRow(lines[i].replace(/<!--.*?-->/g, "")));
-        i++;
-      }
-      blocks.push({ type: "table", headers, aligns, rows });
-      continue;
-    }
-
-    // Images (standalone, linked, reference-style, HTML <img>, or badge rows)
-    if (cleanLine.includes("![") || /<img\b/i.test(cleanLine)) {
-      const segs = splitInlineImagesFromLine(cleanLine, refMap);
-      if (segs) {
-        for (const s of segs) {
-          if (s.type === "prose_line") proseBuf.push(s.text);
-          else {
-            flushProse();
-            blocks.push(s);
-          }
-        }
-        i++;
-        continue;
-      }
-    }
-
-    proseBuf.push(cleanLine);
-    i++;
-  }
-  flushProse();
-
-  return { blocks, headings };
-}
+export {
+  blockSearchableText,
+  classifyDiffLine,
+  collectAllImageSources,
+  decodeHtmlEntities,
+  findMatchRanges,
+  formatLatexInline,
+  GITHUB_EMOJI,
+  githubSlug,
+  isDarkColorHex,
+  needsRichInlineRenderer,
+  parseCssColorChip,
+  parseInlineTokens,
+  parseLatexDisplay,
+  parseMarkdownBlocks,
+  parseMermaidDiagram,
+  preprocessMarkdownInline,
+  replaceGitHubEmoji,
+  resolveReferenceLinks,
+  searchMarkdownBlocks,
+  splitTableRow,
+  stripMarkdownToPlainText,
+  tokenizeMarkdownCode,
+} from "./md-github.js";
 
 export function resolveRelativeLink(url, currentFileAbsPath) {
   if (!url) return { kind: "empty" };
-  if (/^https?:\/\//i.test(url)) return { kind: "web", url };
-  if (url.startsWith("#")) return { kind: "anchor", anchor: url.slice(1) };
-  const cleanUrl = url.split("#")[0].split("?")[0];
-  let decoded = cleanUrl;
-  try {
-    decoded = decodeURIComponent(cleanUrl);
-  } catch {}
+  const raw = String(url).trim();
+  if (/^(?:https?:\/\/|mailto:)/i.test(raw)) return { kind: "web", url: raw };
+  if (raw.startsWith("#")) return { kind: "anchor", anchor: decodeURIComponentSafe(raw.slice(1)) };
+  const hashIdx = raw.indexOf("#");
+  const anchor = hashIdx >= 0 ? decodeURIComponentSafe(raw.slice(hashIdx + 1)) : null;
+  const cleanUrl = (hashIdx >= 0 ? raw.slice(0, hashIdx) : raw).split("?")[0];
+  const decoded = decodeURIComponentSafe(cleanUrl);
   const base = toSlash(currentFileAbsPath || "").replace(/\/[^/]*$/, "");
   const abs = joinPath(base, decoded);
-  return { kind: "file", path: abs };
+  return { kind: "file", path: abs, anchor };
+}
+
+function decodeURIComponentSafe(s) {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
 }
