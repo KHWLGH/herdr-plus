@@ -215,6 +215,19 @@ export default class PlusStatus extends View {
       .child(div().flex_1())
       .child(
         h_flex()
+          .id("status-subagents")
+          .gap(4)
+          .items_center()
+          .text_color(t.dim)
+          .cursor_pointer()
+          .tooltip(tr("子智能体与 CLI 协同管理 (Ctrl+Shift+A)", "Sub-agents & CLI Collab (Ctrl+Shift+A)"))
+          .hover((s) => s.text_color(t.foreground))
+          .on_click(() => run("mod.open", { name: "plus-subagents" }))
+          .child(svg("mods/plus-status/assets/layers.svg").size(12))
+          .child(tr("协同", "Sub-agents")),
+      )
+      .child(
+        h_flex()
           .id("status-sessions")
           .gap(4)
           .items_center()

@@ -29,6 +29,7 @@ import {
   withAlpha,
 } from "./shared/utils.js";
 import { tr } from "./shared/i18n.js";
+import { buildInteractiveLaunch } from "./shared/cli-collab.js";
 
 function defaultScanRoots() {
   const h = home();
@@ -214,12 +215,12 @@ export default class PlusSpaceNew extends View {
 
     const agent = this.agents.find((a) => a.key === this.launchKey);
     const task = agent ? this.taskInput.value().trim() : "";
+    const launch = agent ? buildInteractiveLaunch(agent, { role: "executor", task }) : null;
     closeOverlay(p.overlay);
     run("space.new", {
       folder,
       name: item.name || baseName(folder),
-      ...(agent ? { argv: agent.run } : {}),
-      ...(task ? { task } : {}),
+      ...(launch ? { argv: launch.argv } : {}),
     });
   }
 

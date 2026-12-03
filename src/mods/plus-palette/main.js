@@ -19,7 +19,16 @@ import {
   checking,
   window as win,
 } from "herdr";
-import { findLayoutNode, openDiffTab, openSessionsTab, syncAllSpaceFoldersFromTerminals } from "./shared/utils.js";
+import {
+  closePaneKeepSpace,
+  closeTabKeepSpace,
+  closeWorkspaceExplicitly,
+  findLayoutNode,
+  openDiffTab,
+  openSessionsTab,
+  openSubagentsTab,
+  syncAllSpaceFoldersFromTerminals,
+} from "./shared/utils.js";
 import { getLang, isEn, setLang, toggleLang, tr } from "./shared/i18n.js";
 
 const SHOWN = 10;
@@ -112,6 +121,7 @@ const NAMED = [
   ["plus.panel-files", {}, "Git", "切换右侧「文件」面板", "Toggle Files side panel", "files explorer tree sidebar 文件 树 侧边栏"],
   ["plus.panel-changes", {}, "Git", "切换右侧「Git」面板", "Toggle Git side panel", "git changes diff sidebar 变更 侧边栏"],
   ["plus.panel-sessions", {}, "Agent", "切换右侧「对话」历史面板", "Toggle Agent Sessions side panel", "sessions conversations sidebar 对话 会话 侧边栏"],
+  ["plus.panel-subagents", {}, "Agent", "切换右侧「协同」子智能体面板", "Toggle Sub-agents side panel", "subagents collab planner executor sidebar 协同 子智能体 规划者 执行者 侧边栏"],
 
   ["layout.toggle", { id: "sidebar" }, "Layout", "显示 / 隐藏左侧栏", "Toggle left sidebar", "sidebar toggle hide show 侧栏 折叠 展开"],
   ["layout.switch", {}, "Layout", "切换到下一个布局", "Next layout", "layout switch next look 切换 布局"],
@@ -127,6 +137,8 @@ const NAMED = [
 
   ["mod.open", { name: "plus-sessions" }, "Agent", "多智能体对话管理中心（Claude / Codex / Antigravity / Pi / OpenCode）…", "Agent Conversations Hub (Claude / Codex / Antigravity / Pi / OpenCode)…", "sessions conversations history resume fork handoff claude codex antigravity pi opencode 对话 会话 历史 恢复 接力"],
   ["plus.sessions-tab", {}, "Agent", "在全屏标签页中打开多智能体对话管理", "Open Agent Conversations in full tab", "sessions tab conversations history 对话 标签页 历史"],
+  ["mod.open", { name: "plus-subagents" }, "Agent", "子智能体与协同管理中心（规划者 / 执行者 CLI 适配）…", "Sub-agents & Collaboration Hub (Planner / Executor CLI)…", "subagents collab planner executor explorer hc agents 子智能体 协同 规划者 执行者 模板"],
+  ["plus.subagents-tab", {}, "Agent", "在全屏标签页中打开子智能体协同管理", "Open Sub-agents Collaboration in full tab", "subagents tab collab 子智能体 协同 标签页"],
   ["agent.next", {}, "Agent", "切换到下一个智能体", "Next agent", "agent next 下一个 智能体"],
   ["agent.prev", {}, "Agent", "切换到上一个智能体", "Previous agent", "agent prev previous 上一个 智能体"],
 
@@ -195,12 +207,14 @@ const HIDDEN = new Set([
 // Plus mods already represented by curated bilingual entries in NAMED
 const CURATED_PLUS_MODS = new Set([
   "plus-diff",
+  "plus-empty",
   "plus-help",
   "plus-machine-add",
   "plus-picker",
   "plus-sessions",
   "plus-settings",
   "plus-space-new",
+  "plus-subagents",
 ]);
 
 function titleOf(name) {
@@ -454,12 +468,28 @@ export default class PlusPalette extends View {
     } catch {}
     this.close();
 
+    if (e.name === "tab.close") {
+      closeTabKeepSpace();
+      return;
+    }
+    if (e.name === "pane.close") {
+      closePaneKeepSpace();
+      return;
+    }
+    if (e.name === "space.close") {
+      closeWorkspaceExplicitly();
+      return;
+    }
     if (e.name === "plus.git-open") {
       openDiffTab();
       return;
     }
     if (e.name === "plus.sessions-tab") {
       openSessionsTab();
+      return;
+    }
+    if (e.name === "plus.subagents-tab") {
+      openSubagentsTab();
       return;
     }
     if (e.name === "plus.panel-files") {
@@ -472,6 +502,10 @@ export default class PlusPalette extends View {
     }
     if (e.name === "plus.panel-sessions") {
       toggleRightPanel("sessions");
+      return;
+    }
+    if (e.name === "plus.panel-subagents") {
+      toggleRightPanel("subagents");
       return;
     }
     if (e.name === "plus.sync-folders") {

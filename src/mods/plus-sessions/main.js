@@ -31,6 +31,7 @@ import {
   withAlpha,
 } from "./shared/utils.js";
 import { tr } from "./shared/i18n.js";
+import { buildInteractiveLaunch } from "./shared/cli-collab.js";
 import {
   AGENT_DEFS,
   agentDef,
@@ -505,6 +506,7 @@ export default class PlusSessions extends View {
         : targetKey === "antigravity"
           ? ["agy"]
           : [targetKey];
+    const { argv } = buildInteractiveLaunch({ key: targetKey, run: runCmd }, { role: "executor", task: taskMsg });
 
     this.handoffOpen = false;
     if (this.isOverlay) this.close();
@@ -517,16 +519,14 @@ export default class PlusSessions extends View {
         name: tabTitle,
         space: matchedSpace.id,
         ...(folder ? { folder } : {}),
-        argv: runCmd,
-        task: taskMsg,
+        argv,
       });
     } else {
       run("space.new", {
         name: baseName(folder) || tabTitle,
         ...(folder ? { folder } : {}),
         tab: tabTitle,
-        argv: runCmd,
-        task: taskMsg,
+        argv,
         ...(this.machine ? { machine: this.machine } : {}),
       });
     }

@@ -1,0 +1,1394 @@
+import { View, div, svg, image } from "gpui-kit";
+import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
+import {
+  agents,
+  terminals,
+  panes,
+  spaces,
+  focused,
+  knownAgents,
+  hc,
+  run,
+  theme,
+  props,
+  closeOverlay,
+  openOverlay,
+  shared,
+  setShared,
+  notify,
+  nextCommand,
+  window,
+  checking,
+} from "herdr";
+import {
+  dockSubagentsToSidebar,
+  effectiveSpaceFolder,
+  openSubagentsTab,
+  shortPath,
+  withAlpha,
+} from "./shared/utils.js";
+import { tr } from "./shared/i18n.js";
+import {
+  checkCliCollabSkills,
+  findInstalledAgent,
+  getCollabRoles,
+  launchPlannerTab,
+  setCollabRoles,
+  spawnSubagentWorker,
+  syncCliCollabSkills,
+  syncHcTemplates,
+} from "./shared/cli-collab.js";
+
+const I = (name) => `mods/plus-subagents/assets/${name}.svg`;
+const KNOWN_CACHE_KEY = "new-menu.agents";
+
+function stripAnsi(raw) {
+  return String(raw ?? "")
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .replace(/\r/g, "");
+}
+
+function cliIcon(program, size, color) {
+  if (!program?.icon) return svg(I("terminal")).size(size).flex_none().text_color(color);
+  return program.tint
+    ? svg(program.icon).size(size).flex_none().text_color(color)
+    : image(program.icon).size(size).flex_none();
+}
+
+function inferRole(t) {
+  if (t.template === "executor") return { key: "executor", zh: "执行者", en: "Executor" };
+  if (t.template === "explorer") return { key: "explorer", zh: "浏览者", en: "Explorer" };
+  if (t.parent) return { key: "sub", zh: "子智能体", en: "Sub-agent" };
+  if (t.hasChildren || String(t.name || "").startsWith("规划") || String(t.name || "").startsWith("Planner")) {
+    return { key: "planner", zh: "规划者", en: "Planner" };
+  }
+  return { key: "agent", zh: "智能体", en: "Agent" };
+}
+
+function statusMeta(st, state, t) {
+  if (state === "finished") return { text: tr("已结束", "Finished"), color: t.dim };
+  if (st === "working") return { text: tr("运行中", "Working"), color: t.working };
+  if (st === "blocked") return { text: tr("待确认", "Blocked"), color: t.blocked };
+  if (st === "done") return { text: tr("已完成", "Done"), color: t.done };
+  if (st === "error") return { text: tr("错误", "Error"), color: t.ansi1 };
+  if (st === "idle") return { text: tr("空闲", "Idle"), color: t.muted };
+  return { text: tr("运行中", "Live"), color: t.dim };
+}
+
+export default class PlusSubagents extends View {
+  init(_props, cx) {
+    const p = props() ?? {};
+    this.isOverlay = Boolean(p.overlay);
+    this.dockedMode = Boolean(p.docked);
+    this.width = this.dockedMode ? 380 : 980;
+    this.mobileStep = "list"; // In compact/docked mode: "list" | "detail"
+
+    this.scope = "workspace"; // "workspace" | "all"
+    this.showFinished = false;
+    this.pickingRole = null; // "planner" | "executor" | "explorer" | null
+    this.spawnOpen = false;
+    this.spawnRole = "executor";
+    this.spawnParent = "auto"; // "auto" | "none" | terminal address
+    this.spawning = false;
+    this.launchingPlanner = false;
+    this.syncingSkills = false;
+    this.skillsState = { claude: false, agents: false };
+
+    const activeMachine = spaces().find((s) => s.active)?.machine ?? null;
+    this.installedAgents = (shared(KNOWN_CACHE_KEY)?.[activeMachine ?? ""] ?? []).filter((a) => a.installed);
+    this.allHcRecords = [];
+    this.selectedAddr = shared("plus.subagents.select")?.terminal ?? null;
+    this.lastSelectAt = shared("plus.subagents.select")?.at ?? 0;
+
+    this.screenText = "";
+    this.screenAddr = null;
+    this.screenLoading = false;
+    this.screenUpdatedAt = 0;
+    this.sending = false;
+
+    this.spawnInput = InputState.new({
+      placeholder: tr("输入派发给子智能体的任务，按 Enter 启动…", "Enter task for sub-agent, press Enter to spawn…"),
+    });
+    this.spawnInput.on("submit", (_e, cx) => this.doSpawn(cx));
+
+    this.sendInput = InputState.new({
+      placeholder: tr("向选中终端发送补充指令 (hc send)…", "Send follow-up message (hc send)…"),
+    });
+    this.sendInput.on("submit", (_e, cx) => this.doSend(cx));
+
+    this.listScroll = ScrollHandle.new();
+    this.screenScroll = ScrollHandle.new();
+    this.handle = cx.focus_handle();
+
+    if (checking()) return;
+
+    this.refreshInstalled(activeMachine, cx);
+    this.refreshHcList(cx);
+    cx.spawn(async (cx) => {
+      this.skillsState = await checkCliCollabSkills();
+      cx.notify();
+    });
+
+    cx.timer.every(3000, (cx) => {
+      if (window()?.visible === false) return;
+      this.refreshHcList(cx);
+    });
+
+    cx.timer.every(2000, (cx) => {
+      if (window()?.visible === false) return;
+      if (!this.selectedAddr) return;
+      const item = this.findRecord(this.selectedAddr);
+      if (!item) return;
+      if (item.status === "working" || item.status === "blocked" || this.screenAddr !== this.selectedAddr) {
+        this.refreshScreen(this.selectedAddr, cx);
+      }
+    });
+
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const cmd = await nextCommand();
+        if (cmd === "focus") this.handle.focus();
+        else if (cmd === "refresh") {
+          this.refreshHcList(cx);
+          if (this.selectedAddr) this.refreshScreen(this.selectedAddr, cx);
+        }
+        cx.notify();
+      }
+    });
+  }
+
+  isCompact() {
+    return this.dockedMode || (this.width > 0 && this.width < 660);
+  }
+
+  close() {
+    if (this.isOverlay) closeOverlay(props().overlay);
+  }
+
+  refreshInstalled(machine, cx) {
+    cx.spawn(async (cx) => {
+      try {
+        const list = await knownAgents({ on: machine });
+        setShared(KNOWN_CACHE_KEY, { ...(shared(KNOWN_CACHE_KEY) ?? {}), [machine ?? ""]: list });
+        this.installedAgents = list.filter((a) => a.installed);
+        cx.notify();
+      } catch {}
+    });
+  }
+
+  refreshHcList(cx) {
+    cx.spawn(async (cx) => {
+      try {
+        const r = await hc(["ls", "--all", "--json"]);
+        if (r.code === 0 && r.stdout.trim()) {
+          const parsed = JSON.parse(r.stdout);
+          this.allHcRecords = Array.isArray(parsed) ? parsed : (parsed.terminals ?? []);
+          cx.notify();
+        }
+      } catch {}
+    });
+  }
+
+  refreshScreen(addr, cx) {
+    if (!addr || this.screenLoading) return;
+    this.screenLoading = true;
+    this.screenAddr = addr;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await hc(["read", "--lines", "80", addr]);
+        if (this.selectedAddr === addr) {
+          if (r.code === 0) {
+            const clean = stripAnsi(r.stdout).trimEnd();
+            this.screenText = clean || tr("(当前屏幕暂无输出)", "(No screen output yet)");
+          } else {
+            this.screenText = stripAnsi(r.stderr || r.stdout || tr("无法读取终端输出", "Failed to read terminal output"));
+          }
+          this.screenUpdatedAt = Date.now();
+        }
+      } catch (e) {
+        if (this.selectedAddr === addr) {
+          this.screenText = String(e?.message ?? e);
+        }
+      } finally {
+        this.screenLoading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  buildRecords() {
+    const liveTerms = terminals();
+    const allPanes = panes();
+    const allAgents = agents();
+    const allSpaces = spaces();
+    const activeSpace = allSpaces.find((s) => s.active) ?? null;
+
+    const paneByTerm = new Map();
+    const tabToSpace = new Map();
+    for (const s of allSpaces) {
+      for (const tb of s.tabs ?? []) tabToSpace.set(tb.id, s);
+    }
+    for (const p of allPanes) {
+      if (p.terminal) paneByTerm.set(p.terminal, p);
+    }
+    const agentByAddr = new Map(allAgents.map((a) => [a.address, a]));
+
+    const map = new Map();
+    for (const t of liveTerms) {
+      const p = paneByTerm.get(t.address) ?? null;
+      const a = agentByAddr.get(t.address) ?? null;
+      const sp = p ? tabToSpace.get(p.tab) : null;
+      map.set(t.address, {
+        address: t.address,
+        name: t.name || t.template || a?.tab_name || t.program?.name || t.address,
+        template: t.template ?? null,
+        parent: t.parent ?? null,
+        state: t.state ?? "live",
+        status: a?.status ?? t.status ?? null,
+        program: t.program ?? a?.program ?? null,
+        cwd: p?.cwd || t.cwd || "",
+        pane: p?.pane ?? null,
+        hasPane: Boolean(p),
+        spaceId: sp?.id ?? a?.space ?? null,
+        spaceName: sp?.name ?? a?.space_name ?? "",
+        isAgent: Boolean(a || t.program?.agent || t.template === "executor" || t.template === "explorer"),
+      });
+    }
+
+    if (this.showFinished) {
+      for (const r of this.allHcRecords) {
+        const addr = r.address || r.id;
+        if (!addr || map.has(addr)) continue;
+        if (r.state !== "finished") continue;
+        const isCollab = Boolean(r.parent) || r.template === "executor" || r.template === "explorer";
+        if (!isCollab) continue;
+        map.set(addr, {
+          address: addr,
+          name: r.name || r.template || addr,
+          template: r.template ?? null,
+          parent: r.parent ?? null,
+          state: "finished",
+          status: r.status ?? null,
+          program: null,
+          cwd: r.cwd || "",
+          pane: null,
+          hasPane: false,
+          spaceId: null,
+          spaceName: "",
+          isAgent: true,
+        });
+      }
+    }
+
+    // Resolve inherited spaceId from ancestor chain for background sub-agents
+    const resolveSpaceId = (rec, seen = new Set()) => {
+      if (!rec) return null;
+      if (rec.spaceId) return rec.spaceId;
+      if (!rec.parent || seen.has(rec.address)) return null;
+      seen.add(rec.address);
+      return resolveSpaceId(map.get(rec.parent), seen);
+    };
+
+    const all = [...map.values()].map((r) => ({
+      ...r,
+      resolvedSpaceId: resolveSpaceId(r),
+      hasChildren: [...map.values()].some((k) => k.parent === r.address),
+    }));
+
+    const filtered = all.filter((r) => {
+      const relevant = r.isAgent || Boolean(r.parent) || r.hasChildren;
+      if (!relevant) return false;
+      if (this.scope === "workspace" && activeSpace) {
+        if (r.resolvedSpaceId) return r.resolvedSpaceId === activeSpace.id;
+        // Include parentless executor/explorer workers whose cwd matches active workspace
+        const wsFolder = effectiveSpaceFolder(activeSpace, allPanes).replace(/\\/g, "/").toLowerCase();
+        const rcwd = (r.cwd || "").replace(/\\/g, "/").toLowerCase();
+        if (wsFolder && rcwd) return rcwd === wsFolder || rcwd.startsWith(wsFolder + "/");
+        return r.template === "executor" || r.template === "explorer";
+      }
+      return true;
+    });
+
+    // Build flat tree rows
+    const byAddr = new Map(filtered.map((r) => [r.address, r]));
+    const childrenOf = new Map();
+    for (const r of filtered) {
+      if (r.parent && byAddr.has(r.parent)) {
+        const arr = childrenOf.get(r.parent) ?? [];
+        arr.push(r);
+        childrenOf.set(r.parent, arr);
+      }
+    }
+
+    const sortNodes = (arr) =>
+      [...arr].sort((a, b) => {
+        if ((a.state === "live") !== (b.state === "live")) return a.state === "live" ? -1 : 1;
+        const pri = { blocked: 4, working: 3, done: 2, idle: 1 };
+        return (pri[b.status] ?? 0) - (pri[a.status] ?? 0) || a.address.localeCompare(b.address);
+      });
+
+    const roots = sortNodes(filtered.filter((r) => !r.parent || !byAddr.has(r.parent)));
+    const rows = [];
+    const walk = (node, depth, prefix = "") => {
+      rows.push({ node, depth, prefix });
+      const kids = sortNodes(childrenOf.get(node.address) ?? []);
+      kids.forEach((k, idx) => {
+        const last = idx === kids.length - 1;
+        walk(k, depth + 1, last ? "└─" : "├─");
+      });
+    };
+    roots.forEach((r) => walk(r, 0, ""));
+    return { rows, all: filtered, activeSpace };
+  }
+
+  findRecord(addr) {
+    if (!addr) return null;
+    const { all } = this.buildRecords();
+    return all.find((x) => x.address === addr) ?? null;
+  }
+
+  selectNode(node, cx, openDetail = false) {
+    if (!node) return;
+    this.selectedAddr = node.address;
+    if (openDetail && this.isCompact()) this.mobileStep = "detail";
+    this.refreshScreen(node.address, cx);
+    cx.notify();
+  }
+
+  pickRole(role, cliKey, cx) {
+    const machine = spaces().find((s) => s.active)?.machine ?? null;
+    setCollabRoles({ [role]: cliKey });
+    this.pickingRole = null;
+    cx.notify();
+    if (role === "executor" || role === "explorer") {
+      cx.spawn(async (cx) => {
+        try {
+          await syncHcTemplates({ installedAgents: this.installedAgents, on: machine });
+          notify({
+            title: tr("已同步 hc CLI 角色模板", "Synced hc CLI templates"),
+            body:
+              role === "explorer" && !cliKey
+                ? tr("已关闭浏览者角色", "Explorer role disabled")
+                : `${role} → ${cliKey}`,
+            level: "success",
+            timeout: 2000,
+          });
+        } catch (e) {
+          notify({
+            title: tr("同步模板失败", "Failed to sync templates"),
+            body: String(e?.message ?? e),
+            level: "error",
+          });
+        }
+        cx.notify();
+      });
+    }
+  }
+
+  doLaunchPlanner(cx) {
+    if (this.launchingPlanner) return;
+    this.launchingPlanner = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await launchPlannerTab({ installedAgents: this.installedAgents });
+      } finally {
+        this.launchingPlanner = false;
+        cx.notify();
+      }
+    });
+  }
+
+  doSpawn(cx) {
+    if (this.spawning) return;
+    const task = this.spawnInput.value().trim();
+    if (!task) return;
+    const activeSpace = spaces().find((s) => s.active) ?? null;
+    const folder = effectiveSpaceFolder(activeSpace, panes());
+    const machine = activeSpace?.machine ?? null;
+
+    let parent = null;
+    if (this.spawnParent === "auto") {
+      const f = focused();
+      if (f?.terminal) parent = f.terminal;
+      else {
+        const lead = agents().find((a) => !activeSpace || a.space === activeSpace.id);
+        parent = lead?.address ?? null;
+      }
+    } else if (this.spawnParent !== "none") {
+      parent = this.spawnParent;
+    }
+
+    this.spawning = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await spawnSubagentWorker({
+          role: this.spawnRole,
+          task,
+          folder,
+          machine,
+          parent,
+          installedAgents: this.installedAgents,
+        });
+        if (!res.ok) {
+          notify({ title: tr("派发子智能体失败", "Spawn failed"), body: res.error, level: "error" });
+        } else {
+          this.spawnInput.set_value("");
+          this.spawnOpen = false;
+          const newAddr = res.terminal?.address || res.name;
+          if (newAddr) {
+            this.selectedAddr = newAddr;
+            this.refreshScreen(newAddr, cx);
+          }
+          this.refreshHcList(cx);
+          notify({
+            title: tr(`已后台派发 ${this.spawnRole === "explorer" ? "浏览者" : "执行者"}`, `Spawned ${this.spawnRole}`),
+            body: res.name,
+            level: "success",
+            timeout: 2400,
+          });
+        }
+      } catch (e) {
+        notify({ title: tr("派发失败", "Spawn failed"), body: String(e?.message ?? e), level: "error" });
+      } finally {
+        this.spawning = false;
+        cx.notify();
+      }
+    });
+  }
+
+  doSend(cx) {
+    if (this.sending || !this.selectedAddr) return;
+    const text = this.sendInput.value().trim();
+    if (!text) return;
+    const target = this.selectedAddr;
+    this.sending = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const r = await hc(["send", target, text]);
+        if (r.code !== 0) {
+          notify({
+            title: tr("发送指令失败", "Send failed"),
+            body: stripAnsi(r.stderr || r.stdout || `exit ${r.code}`),
+            level: "warning",
+          });
+        } else {
+          this.sendInput.set_value("");
+          notify({ title: tr(`已发送至 ${target}`, `Sent to ${target}`), level: "success", timeout: 1500 });
+          cx.timer.after(500, (cx) => this.refreshScreen(target, cx));
+        }
+      } finally {
+        this.sending = false;
+        cx.notify();
+      }
+    });
+  }
+
+  doSyncSkills(cx) {
+    if (this.syncingSkills) return;
+    this.syncingSkills = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await syncCliCollabSkills();
+        await syncHcTemplates({ installedAgents: this.installedAgents });
+        this.skillsState = await checkCliCollabSkills();
+        notify({
+          title: tr("已同步 CLI 协作 Skill 与模板", "Synced CLI Skills & hc Templates"),
+          body: "~/.claude/skills & ~/.agents/skills",
+          level: "success",
+          timeout: 2600,
+        });
+      } catch (e) {
+        notify({ title: tr("同步失败", "Sync failed"), body: String(e?.message ?? e), level: "error" });
+      } finally {
+        this.syncingSkills = false;
+        cx.notify();
+      }
+    });
+  }
+
+  iconBtn(t, id, iconName, tip, onClick) {
+    return div()
+      .id(id)
+      .size(26)
+      .flex_none()
+      .flex()
+      .items_center()
+      .justify_center()
+      .rounded(6)
+      .text_color(t.muted)
+      .cursor_pointer()
+      .when(Boolean(tip), (el) => el.tooltip(tip))
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .on_click(onClick)
+      .child(svg(I(iconName)).size(13));
+  }
+
+  renderRoleHeader(t, roles, compact) {
+    const rolePill = (role, label, selectedKey, allowOff = false) => {
+      const ag = selectedKey ? findInstalledAgent(this.installedAgents, selectedKey) : null;
+      const open = this.pickingRole === role;
+      const name = ag ? ag.name : allowOff && !selectedKey ? tr("关闭", "Off") : selectedKey || "—";
+      return h_flex()
+        .id(`sa-role-${role}`)
+        .h(24)
+        .px(7)
+        .gap(4)
+        .flex_none()
+        .items_center()
+        .rounded(6)
+        .border_1()
+        .border_color(open ? t.accent : t.border)
+        .bg(open ? withAlpha(t.accent, "20") : t.raised)
+        .text_size(11)
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => {
+          this.pickingRole = open ? null : role;
+          cx.notify();
+        })
+        .child(div().text_color(t.dim).child(label))
+        .when(Boolean(ag), (el) => el.child(cliIcon(ag, 11.5, t.foreground)))
+        .child(div().font_medium().text_color(ag ? t.foreground : t.dim).child(name));
+    };
+
+    const skillsReady = this.skillsState.claude || this.skillsState.agents;
+
+    return v_flex()
+      .p(compact ? 8 : 10)
+      .gap(7)
+      .flex_none()
+      .border_b(1)
+      .border_color(t.border)
+      .bg(t.surface)
+      // Top title + window mode controls
+      .child(
+        h_flex()
+          .gap(6)
+          .items_center()
+          .child(svg(I("layers")).size(14).text_color(t.accent))
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .truncate()
+              .text_size(13)
+              .font_semibold()
+              .text_color(t.foreground)
+              .child(tr("子智能体与 CLI 协同", "Sub-agents & CLI Collab")),
+          )
+          .child(
+            h_flex()
+              .id("sa-sync-skill")
+              .h(22)
+              .px(7)
+              .gap(4)
+              .flex_none()
+              .items_center()
+              .rounded(5)
+              .border_1()
+              .border_color(skillsReady ? withAlpha(t.ansi2, "55") : t.border)
+              .bg(skillsReady ? withAlpha(t.ansi2, "16") : t.raised)
+              .text_size(10.5)
+              .text_color(skillsReady ? t.ansi2 : t.muted)
+              .cursor_pointer()
+              .tooltip(tr("同步 hc 角色模板与 CLI 原生协作 Skill", "Sync hc templates & CLI collab skills"))
+              .hover((s) => s.bg(t.hover))
+              .on_click((_e, cx) => this.doSyncSkills(cx))
+              .child(
+                this.syncingSkills
+                  ? svg(I("spinner")).size(10.5).spin(900)
+                  : svg(I(skillsReady ? "check" : "refresh")).size(10.5),
+              )
+              .child("Skill"),
+          )
+          .when(this.dockedMode, (el) =>
+            el
+              .child(this.iconBtn(t, "sa-expand", "columns", tr("在全屏双栏标签页打开", "Open in full dual-pane tab"), () => openSubagentsTab()))
+              .child(this.iconBtn(t, "sa-close-dock", "close", tr("关闭右侧面板", "Close side panel"), () => run("layout.hide", { id: "panel" }))),
+          )
+          .when(this.isOverlay, (el) =>
+            el
+              .child(
+                h_flex()
+                  .id("sa-pin-tab")
+                  .px(7)
+                  .h(24)
+                  .gap(4)
+                  .items_center()
+                  .rounded(5)
+                  .text_size(11)
+                  .text_color(t.muted)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .on_click(() => {
+                    this.close();
+                    openSubagentsTab();
+                  })
+                  .child(svg(I("columns")).size(12))
+                  .child(tr("固定标签", "Pin Tab")),
+              )
+              .child(
+                div()
+                  .id("sa-esc")
+                  .px(6)
+                  .h(24)
+                  .flex()
+                  .items_center()
+                  .rounded(5)
+                  .text_size(11)
+                  .text_color(t.dim)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .on_click(() => this.close())
+                  .child("Esc"),
+              ),
+          )
+          .when(!this.dockedMode && !this.isOverlay, (el) =>
+            el.child(
+              h_flex()
+                .id("sa-dock-right")
+                .px(7)
+                .h(24)
+                .gap(4)
+                .items_center()
+                .rounded(5)
+                .text_size(11)
+                .text_color(t.muted)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_click(() => dockSubagentsToSidebar())
+                .child(svg(I("panel-right")).size(12.5))
+                .child(tr("停靠右侧", "Dock Right")),
+            ),
+          ),
+      )
+      // Role Binding Row (Planner -> Executor + optional Explorer)
+      .child(
+        h_flex()
+          .gap(5)
+          .flex_wrap()
+          .items_center()
+          .child(rolePill("planner", tr("规划", "Plan"), roles.planner, false))
+          .child(div().text_size(11).text_color(t.dim).child("→"))
+          .child(rolePill("executor", tr("执行", "Exec"), roles.executor, false))
+          .child(rolePill("explorer", tr("浏览", "Expl"), roles.explorer, true)),
+      )
+      // Inline CLI Picker when clicking a role pill
+      .when(Boolean(this.pickingRole), (box) =>
+        box.child(
+          h_flex()
+            .gap(5)
+            .flex_wrap()
+            .p(6)
+            .rounded(7)
+            .border_1()
+            .border_color(withAlpha(t.accent, "44"))
+            .bg(t.background)
+            .when(this.pickingRole === "explorer", (el) => {
+              const isOff = !roles.explorer;
+              return el.child(
+                h_flex()
+                  .id("sa-pick-off")
+                  .h(24)
+                  .px(7)
+                  .items_center()
+                  .rounded(5)
+                  .border_1()
+                  .border_color(isOff ? t.accent : t.border)
+                  .bg(isOff ? withAlpha(t.accent, "20") : t.raised)
+                  .text_size(11)
+                  .text_color(isOff ? t.foreground : t.muted)
+                  .cursor_pointer()
+                  .on_click((_e, cx) => this.pickRole("explorer", null, cx))
+                  .child(tr("关闭", "Off")),
+              );
+            })
+            .children(
+              this.installedAgents.map((a) => {
+                const cur = roles[this.pickingRole];
+                const active = Boolean(cur && findInstalledAgent([a], cur));
+                return h_flex()
+                  .id(`sa-pick-${a.key}`)
+                  .h(24)
+                  .px(7)
+                  .gap(4)
+                  .items_center()
+                  .rounded(5)
+                  .border_1()
+                  .border_color(active ? t.accent : t.border)
+                  .bg(active ? withAlpha(t.accent, "20") : t.raised)
+                  .text_size(11)
+                  .text_color(active ? t.foreground : t.muted)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover))
+                  .on_click((_e, cx) => this.pickRole(this.pickingRole, a.key, cx))
+                  .child(cliIcon(a, 11.5, active ? t.accent : t.muted))
+                  .child(a.name);
+              }),
+            ),
+        ),
+      )
+      // Quick Action Row: Start Planner / Direct Spawn Sub-agent
+      .child(
+        h_flex()
+          .gap(6)
+          .items_center()
+          .child(
+            h_flex()
+              .id("sa-start-planner")
+              .h(28)
+              .px(10)
+              .gap(5)
+              .items_center()
+              .rounded(7)
+              .bg(t.solid)
+              .text_color(t.solid_foreground)
+              .text_size(11.5)
+              .font_medium()
+              .cursor_pointer()
+              .hover((s) => s.opacity(0.9))
+              .on_click((_e, cx) => this.doLaunchPlanner(cx))
+              .child(this.launchingPlanner ? svg(I("spinner")).size(11.5).spin(900) : svg(I("play")).size(11.5))
+              .child(tr("启动规划者", "Start Planner")),
+          )
+          .child(
+            h_flex()
+              .id("sa-toggle-spawn")
+              .h(28)
+              .px(10)
+              .gap(5)
+              .items_center()
+              .rounded(7)
+              .border_1()
+              .border_color(this.spawnOpen ? t.accent : t.border)
+              .bg(this.spawnOpen ? withAlpha(t.accent, "1c") : t.raised)
+              .text_color(this.spawnOpen ? t.foreground : t.muted)
+              .text_size(11.5)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .on_click((_e, cx) => {
+                this.spawnOpen = !this.spawnOpen;
+                if (this.spawnOpen) cx.timer.after(50, () => this.spawnInput.focus());
+                cx.notify();
+              })
+              .child(svg(I("plus")).size(12))
+              .child(tr("直接派发子体", "Spawn Worker")),
+          )
+          .child(div().flex_1())
+          .child(
+            this.iconBtn(t, "sa-refresh", "refresh", tr("刷新列表与画面", "Refresh list & output"), (_e, cx) => {
+              this.refreshHcList(cx);
+              if (this.selectedAddr) this.refreshScreen(this.selectedAddr, cx);
+            }),
+          ),
+      )
+      // Inline Direct Spawn Form
+      .when(this.spawnOpen, (box) =>
+        box.child(
+          v_flex()
+            .p(8)
+            .gap(6)
+            .rounded(8)
+            .border_1()
+            .border_color(withAlpha(t.accent, "55"))
+            .bg(t.background)
+            .child(
+              h_flex()
+                .gap(5)
+                .items_center()
+                .child(div().text_size(11).text_color(t.dim).child(tr("角色：", "Role:")))
+                .child(
+                  div()
+                    .id("sa-sp-exec")
+                    .px(7)
+                    .py(2)
+                    .rounded(5)
+                    .text_size(11)
+                    .cursor_pointer()
+                    .bg(this.spawnRole === "executor" ? withAlpha(t.accent, "24") : t.raised)
+                    .text_color(this.spawnRole === "executor" ? t.foreground : t.muted)
+                    .on_click((_e, cx) => {
+                      this.spawnRole = "executor";
+                      cx.notify();
+                    })
+                    .child(tr("执行者 (executor)", "Executor")),
+                )
+                .when(Boolean(roles.explorer), (el) =>
+                  el.child(
+                    div()
+                      .id("sa-sp-expl")
+                      .px(7)
+                      .py(2)
+                      .rounded(5)
+                      .text_size(11)
+                      .cursor_pointer()
+                      .bg(this.spawnRole === "explorer" ? withAlpha(t.accent, "24") : t.raised)
+                      .text_color(this.spawnRole === "explorer" ? t.foreground : t.muted)
+                      .on_click((_e, cx) => {
+                        this.spawnRole = "explorer";
+                        cx.notify();
+                      })
+                      .child(tr("浏览者 (explorer)", "Explorer")),
+                  ),
+                ),
+            )
+            .child(
+              h_flex()
+                .gap(6)
+                .items_center()
+                .child(
+                  h_flex()
+                    .flex_1()
+                    .h(30)
+                    .px(8)
+                    .items_center()
+                    .rounded(6)
+                    .border_1()
+                    .border_color(t.input)
+                    .bg(t.surface)
+                    .child(Input.new(this.spawnInput).flex_1().h_full().text_size(12).text_color(t.foreground)),
+                )
+                .child(
+                  h_flex()
+                    .id("sa-sp-go")
+                    .h(30)
+                    .px(10)
+                    .flex_none()
+                    .items_center()
+                    .rounded(6)
+                    .bg(t.solid)
+                    .text_color(t.solid_foreground)
+                    .text_size(11.5)
+                    .font_medium()
+                    .cursor_pointer()
+                    .on_click((_e, cx) => this.doSpawn(cx))
+                    .child(this.spawning ? tr("派发中…", "Spawning…") : tr("派发", "Run")),
+                ),
+            ),
+        ),
+      );
+  }
+
+  renderTreePane(t, rows, compact) {
+    const filterPill = (id, active, text, onClick) =>
+      div()
+        .id(id)
+        .px(8)
+        .py(3)
+        .rounded(5)
+        .text_size(11)
+        .cursor_pointer()
+        .border_1()
+        .border_color(active ? withAlpha(t.accent, "55") : t.border)
+        .bg(active ? withAlpha(t.accent, "1e") : t.raised)
+        .text_color(active ? t.foreground : t.muted)
+        .hover((s) => s.bg(t.hover))
+        .on_click(onClick)
+        .child(text);
+
+    return v_flex()
+      .flex_1()
+      .min_h(0)
+      .min_w(0)
+      .bg(t.background)
+      .child(
+        h_flex()
+          .flex_none()
+          .px(10)
+          .py(7)
+          .gap(5)
+          .items_center()
+          .border_b(1)
+          .border_color(t.border)
+          .child(
+            filterPill("sa-sc-ws", this.scope === "workspace", tr("当前工作区", "Workspace"), (_e, cx) => {
+              this.scope = "workspace";
+              cx.notify();
+            }),
+          )
+          .child(
+            filterPill("sa-sc-all", this.scope === "all", tr("全部工作区", "All"), (_e, cx) => {
+              this.scope = "all";
+              cx.notify();
+            }),
+          )
+          .child(
+            filterPill("sa-sc-fin", this.showFinished, tr("含已结束", "Finished"), (_e, cx) => {
+              this.showFinished = !this.showFinished;
+              this.refreshHcList(cx);
+              cx.notify();
+            }),
+          ),
+      )
+      .child(
+        v_flex()
+          .id("sa-tree-list")
+          .flex_1()
+          .min_h(0)
+          .p(6)
+          .gap(3)
+          .overflow_y_scrollbar()
+          .track_scroll(this.listScroll)
+          .when(rows.length === 0, (el) =>
+            el.child(
+              v_flex()
+                .p(16)
+                .gap(6)
+                .items_center()
+                .child(div().text_size(12.5).text_color(t.muted).child(tr("暂无运行中的智能体或子智能体", "No active agents or sub-agents")))
+                .child(
+                  div()
+                    .text_size(11.5)
+                    .text_color(t.dim)
+                    .child(tr("点击上方「启动规划者」或「直接派发子体」开始多 CLI 协同。", "Click 'Start Planner' or 'Spawn Worker' above to start.")),
+                ),
+            ),
+          )
+          .children(
+            rows.map(({ node, depth, prefix }) => {
+              const selected = node.address === this.selectedAddr;
+              const role = inferRole(node);
+              const sm = statusMeta(node.status, node.state, t);
+              return h_flex()
+                .id(`sa-row-${node.address}`)
+                .min_h(34)
+                .pl(8 + depth * 14)
+                .pr(8)
+                .py(5)
+                .gap(7)
+                .flex_none()
+                .items_center()
+                .rounded(7)
+                .cursor_pointer()
+                .border_1()
+                .border_color(selected ? withAlpha(t.accent, "66") : "#00000000")
+                .bg(selected ? t.selected : "#00000000")
+                .hover((s) => s.bg(selected ? t.selected : t.hover))
+                .on_click((_e, cx) => this.selectNode(node, cx, true))
+                .on_mouse_down("right", (_e, cx) => {
+                  cx.stop_propagation();
+                  openOverlay({
+                    mod: "plus-menu",
+                    kind: "popup",
+                    width: 240,
+                    height: 300,
+                    props: {
+                      tab: "subagent",
+                      target: {
+                        terminal: node.address,
+                        parent: node.parent,
+                        hasPane: node.hasPane,
+                        pane: node.pane,
+                        status: node.status,
+                      },
+                    },
+                  });
+                })
+                .when(Boolean(prefix), (el) => el.child(div().text_size(11).text_color(t.dim).child(prefix)))
+                .child(cliIcon(node.program, 14, t.foreground))
+                .child(
+                  v_flex()
+                    .flex_1()
+                    .min_w(0)
+                    .gap(1)
+                    .child(
+                      h_flex()
+                        .gap(5)
+                        .items_center()
+                        .child(
+                          div()
+                            .flex_1()
+                            .min_w(0)
+                            .truncate()
+                            .text_size(12.2)
+                            .font_medium()
+                            .text_color(node.state === "finished" ? t.muted : t.foreground)
+                            .child(node.name),
+                        )
+                        .child(
+                          div()
+                            .px(4)
+                            .rounded(4)
+                            .bg(role.key === "executor" ? withAlpha(t.accent, "20") : t.raised)
+                            .text_size(9.5)
+                            .text_color(role.key === "executor" ? t.accent : t.dim)
+                            .child(tr(role.zh, role.en)),
+                        ),
+                    )
+                    .child(
+                      h_flex()
+                        .gap(6)
+                        .items_center()
+                        .text_size(10.5)
+                        .text_color(t.dim)
+                        .child(node.address)
+                        .when(Boolean(node.spaceName) && this.scope === "all", (el) =>
+                          el.child(div().truncate().child(`· ${node.spaceName}`)),
+                        )
+                        .when(!node.hasPane && node.state === "live", (el) =>
+                          el.child(div().text_color(t.dim).child(tr("· 后台", "· bg"))),
+                        ),
+                    ),
+                )
+                .child(
+                  h_flex()
+                    .gap(4)
+                    .flex_none()
+                    .items_center()
+                    .when(node.status === "working" && node.state === "live", (el) =>
+                      el.child(svg(I("spinner")).size(11).text_color(t.working).spin(900)),
+                    )
+                    .child(
+                      div()
+                        .px(5)
+                        .py(1)
+                        .rounded(4)
+                        .bg(withAlpha(sm.color, "20"))
+                        .text_size(10)
+                        .font_medium()
+                        .text_color(sm.color)
+                        .child(sm.text),
+                    ),
+                );
+            }),
+          ),
+      );
+  }
+
+  renderDetailPane(t, node, compact) {
+    if (!node) {
+      return v_flex()
+        .flex_1()
+        .min_h(0)
+        .items_center()
+        .justify_center()
+        .p(20)
+        .bg(t.background)
+        .child(div().text_size(12.5).text_color(t.dim).child(tr("选择左侧智能体以查看实时输出并控制", "Select an agent to inspect live output & steer")));
+    }
+
+    const live = node.state === "live";
+    const sm = statusMeta(node.status, node.state, t);
+    const actBtn = (id, iconName, label, onClick, { primary = false, danger = false } = {}) =>
+      h_flex()
+        .id(id)
+        .h(26)
+        .px(8)
+        .gap(5)
+        .flex_none()
+        .items_center()
+        .rounded(6)
+        .border_1()
+        .border_color(danger ? withAlpha(t.ansi1, "55") : primary ? t.accent : t.border)
+        .bg(danger ? withAlpha(t.ansi1, "18") : primary ? withAlpha(t.accent, "24") : t.raised)
+        .text_size(11.2)
+        .text_color(danger ? t.ansi1 : primary ? t.foreground : t.muted)
+        .cursor_pointer()
+        .hover((s) => s.bg(danger ? withAlpha(t.ansi1, "2c") : t.hover).text_color(danger ? t.ansi1 : t.foreground))
+        .on_click(onClick)
+        .child(svg(I(iconName)).size(12))
+        .child(label);
+
+    const lines = (this.screenText || tr("正在读取实时画面…", "Reading live screen…")).split("\n");
+
+    return v_flex()
+      .flex_1()
+      .min_h(0)
+      .min_w(0)
+      .bg(t.background)
+      // Detail Header
+      .child(
+        v_flex()
+          .flex_none()
+          .p(10)
+          .gap(8)
+          .border_b(1)
+          .border_color(t.border)
+          .bg(t.surface)
+          .child(
+            h_flex()
+              .gap(7)
+              .items_center()
+              .when(compact, (el) =>
+                el.child(
+                  this.iconBtn(t, "sa-back-list", "chevron-left", tr("返回列表", "Back to list"), (_e, cx) => {
+                    this.mobileStep = "list";
+                    cx.notify();
+                  }),
+                ),
+              )
+              .child(cliIcon(node.program, 15, t.foreground))
+              .child(
+                v_flex()
+                  .flex_1()
+                  .min_w(0)
+                  .gap(1)
+                  .child(
+                    h_flex()
+                      .gap(6)
+                      .items_center()
+                      .child(div().truncate().text_size(13).font_semibold().text_color(t.foreground).child(node.name))
+                      .child(div().text_size(11).text_color(t.dim).child(node.address))
+                      .child(
+                        div()
+                          .px(5)
+                          .py(1)
+                          .rounded(4)
+                          .bg(withAlpha(sm.color, "22"))
+                          .text_size(10)
+                          .text_color(sm.color)
+                          .child(sm.text),
+                      ),
+                  )
+                  .child(
+                    h_flex()
+                      .gap(8)
+                      .text_size(11)
+                      .text_color(t.dim)
+                      .when(Boolean(node.parent), (el) => el.child(tr(`父终端: ${node.parent}`, `Parent: ${node.parent}`)))
+                      .when(Boolean(node.cwd), (el) => el.child(div().truncate().child(shortPath(node.cwd)))),
+                  ),
+              ),
+          )
+          // Action toolbar
+          .child(
+            h_flex()
+              .gap(5)
+              .flex_wrap()
+              .items_center()
+              .when(live, (el) =>
+                el.child(actBtn("sa-act-peek", "eye", tr("透视", "Peek"), () => run("terminal.peek", { terminal: node.address }))),
+              )
+              .when(live && !node.hasPane, (el) =>
+                el
+                  .child(
+                    actBtn("sa-act-split", "split-right", tr("右分屏", "Split Right"), () =>
+                      run("terminal.keep", { terminal: node.address, place: "right" }),
+                    ),
+                  )
+                  .child(
+                    actBtn("sa-act-tab", "plus", tr("提为标签", "Keep Tab"), () =>
+                      run("terminal.keep", { terminal: node.address, place: "tab" }),
+                    ),
+                  ),
+              )
+              .when(node.hasPane, (el) =>
+                el.child(
+                  actBtn("sa-act-focus", "terminal", tr("聚焦分屏", "Focus"), () =>
+                    run("pane.focus", { terminal: node.address }),
+                  ),
+                ),
+              )
+              .when(live && node.hasPane && Boolean(node.parent), (el) =>
+                el.child(
+                  actBtn("sa-act-park", "archive", tr("收起后台", "Park"), () =>
+                    run("terminal.park", { terminal: node.address }),
+                  ),
+                ),
+              )
+              .when(live && node.status === "blocked", (el) =>
+                el.child(
+                  actBtn(
+                    "sa-act-approve",
+                    "check",
+                    tr("发送回车确认", "Send Enter"),
+                    (_e, cx) => {
+                      cx.spawn(async (cx) => {
+                        await hc(["keys", node.address, "enter"]);
+                        cx.timer.after(400, (cx) => this.refreshScreen(node.address, cx));
+                      });
+                    },
+                    { primary: true },
+                  ),
+                ),
+              )
+              .when(live, (el) =>
+                el
+                  .child(
+                    actBtn("sa-act-int", "square", tr("中断", "Interrupt"), (_e, cx) => {
+                      cx.spawn(async (cx) => {
+                        await hc(["interrupt", node.address]);
+                        cx.timer.after(300, (cx) => this.refreshScreen(node.address, cx));
+                      });
+                    }),
+                  )
+                  .child(
+                    actBtn(
+                      "sa-act-kill",
+                      "trash",
+                      tr("终止", "Kill"),
+                      (_e, cx) => {
+                        run("terminal.kill", { terminal: node.address });
+                        cx.timer.after(350, (cx) => this.refreshHcList(cx));
+                      },
+                      { danger: true },
+                    ),
+                  ),
+              )
+              .when(!live, (el) =>
+                el.child(
+                  actBtn(
+                    "sa-act-rm",
+                    "trash",
+                    tr("清理记录", "Remove"),
+                    (_e, cx) => {
+                      cx.spawn(async (cx) => {
+                        await hc(["rm", node.address]);
+                        this.selectedAddr = null;
+                        this.refreshHcList(cx);
+                      });
+                    },
+                    { danger: true },
+                  ),
+                ),
+              ),
+          ),
+      )
+      // Live Output Preview
+      .child(
+        v_flex()
+          .id("sa-screen-box")
+          .flex_1()
+          .min_h(0)
+          .p(10)
+          .gap(1)
+          .overflow_y_scrollbar()
+          .track_scroll(this.screenScroll)
+          .bg(t.background)
+          .text_size(11.5)
+          .text_color(t.muted)
+          .children(
+            lines.slice(-120).map((line, i) =>
+              div()
+                .id(`sa-ln-${i}`)
+                .w_full()
+                .line_height("17px")
+                .child(line || " "),
+            ),
+          ),
+      )
+      // Bottom Direct Send Bar
+      .when(live, (col) =>
+        col.child(
+          h_flex()
+            .flex_none()
+            .p(8)
+            .gap(6)
+            .items_center()
+            .border_t(1)
+            .border_color(t.border)
+            .bg(t.surface)
+            .child(
+              h_flex()
+                .flex_1()
+                .h(32)
+                .px(9)
+                .items_center()
+                .rounded(7)
+                .border_1()
+                .border_color(t.input)
+                .bg(t.background)
+                .child(Input.new(this.sendInput).flex_1().h_full().text_size(12).text_color(t.foreground)),
+            )
+            .child(
+              h_flex()
+                .id("sa-send-btn")
+                .h(32)
+                .px(11)
+                .gap(5)
+                .flex_none()
+                .items_center()
+                .rounded(7)
+                .bg(t.solid)
+                .text_color(t.solid_foreground)
+                .text_size(12)
+                .font_medium()
+                .cursor_pointer()
+                .hover((s) => s.opacity(0.9))
+                .on_click((_e, cx) => this.doSend(cx))
+                .child(svg(I("send")).size(12))
+                .child(this.sending ? tr("发送中…", "Sending…") : tr("发送", "Send")),
+            ),
+        ),
+      );
+  }
+
+  render() {
+    const t = theme();
+    const selReq = shared("plus.subagents.select");
+    if (selReq?.terminal && selReq.at && selReq.at > this.lastSelectAt) {
+      this.lastSelectAt = selReq.at;
+      this.selectedAddr = selReq.terminal;
+      if (this.isCompact()) this.mobileStep = "detail";
+    }
+
+    const { rows, all } = this.buildRecords();
+    if (!this.selectedAddr || !all.some((x) => x.address === this.selectedAddr)) {
+      const firstSub = all.find((x) => Boolean(x.parent) || x.template === "executor" || x.template === "explorer");
+      this.selectedAddr = firstSub?.address ?? all[0]?.address ?? null;
+    }
+    const selectedNode = all.find((x) => x.address === this.selectedAddr) ?? null;
+    const roles = getCollabRoles(this.installedAgents);
+    const compact = this.isCompact();
+
+    return v_flex()
+      .id("plus-subagents-root")
+      .track_focus(this.handle)
+      .size_full()
+      .min_h(0)
+      .bg(t.popover)
+      .text_color(t.foreground)
+      .text_size(12.5)
+      .on_size_change((sz, cx) => {
+        if (sz?.width && Math.abs(sz.width - this.width) > 20) {
+          this.width = sz.width;
+          cx.notify();
+        }
+      })
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          if (this.pickingRole) {
+            this.pickingRole = null;
+            cx.stop_propagation();
+            cx.notify();
+          } else if (this.spawnOpen) {
+            this.spawnOpen = false;
+            cx.stop_propagation();
+            cx.notify();
+          } else if (compact && this.mobileStep === "detail") {
+            this.mobileStep = "list";
+            cx.stop_propagation();
+            cx.notify();
+          } else if (this.isOverlay) {
+            this.close();
+            cx.stop_propagation();
+          }
+        }
+      })
+      .child(this.renderRoleHeader(t, roles, compact))
+      .child(
+        compact
+          ? this.mobileStep === "detail" && selectedNode
+            ? this.renderDetailPane(t, selectedNode, true)
+            : this.renderTreePane(t, rows, true)
+          : h_flex()
+              .flex_1()
+              .min_h(0)
+              .child(
+                v_flex()
+                  .w(310)
+                  .flex_none()
+                  .h_full()
+                  .border_r(1)
+                  .border_color(t.border)
+                  .child(this.renderTreePane(t, rows, false)),
+              )
+              .child(this.renderDetailPane(t, selectedNode, false)),
+      );
+  }
+}

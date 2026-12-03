@@ -1,7 +1,18 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, run, openOverlay, theme, window, shared, setShared, layout, settings, notify } from "herdr";
-import { confirmIfNeeded, findLayoutNode, isTabBusy, openDiffTab, openSessionsTab, withAlpha } from "./shared/utils.js";
+import { spaces, panes, terminals, run, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand, checking } from "herdr";
+import {
+  closePaneKeepSpace,
+  closeTabKeepSpace,
+  emptyTabsOfSpace,
+  findLayoutNode,
+  isEmptyModTab,
+  openDiffTab,
+  openSessionsTab,
+  openSubagentsTab,
+  realTabsOfSpace,
+  withAlpha,
+} from "./shared/utils.js";
 import { tr } from "./shared/i18n.js";
 
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
@@ -17,14 +28,30 @@ function label(tab, lead) {
 }
 
 export default class PlusTabs extends View {
-  init() {
+  init(_props, cx) {
     this.pressed = null;
     this.middlePressed = null;
     this.hoveredTab = null;
     this.scroll = ScrollHandle.new();
+    this.closingEmpty = new Set();
+    this.lastForceCloseAt = shared("plus.tabs.forceClose")?.at ?? 0;
     try { this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}"); } catch { this.panels = {}; }
     if (!this.panels || typeof this.panels !== "object" || Array.isArray(this.panels)) this.panels = {};
     this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
+    if (checking()) return;
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const cmd = await nextCommand();
+        if (cmd === "close-tab") {
+          const sp = spaces().find((s) => s.active);
+          const activeTab = sp?.tabs?.find((tb) => tb.active);
+          closeTabKeepSpace(activeTab?.id ?? null);
+        } else if (cmd === "close-pane") {
+          closePaneKeepSpace(null);
+        }
+        cx.notify();
+      }
+    });
   }
 
   wheel(e) {
@@ -77,9 +104,33 @@ export default class PlusTabs extends View {
     const space = spaces().find((p) => p.active);
     const allPanes = panes();
     const rawTabs = space?.tabs ?? [];
+    const realTabs = realTabsOfSpace(space, allPanes);
+    const emptyTabs = emptyTabsOfSpace(space, allPanes);
+
+    // Handle confirmed close of a busy tab (preserving workspace if it was the last real tab)
+    const forceClose = shared("plus.tabs.forceClose");
+    if (forceClose?.tabId && forceClose.at && forceClose.at > this.lastForceCloseAt) {
+      this.lastForceCloseAt = forceClose.at;
+      closeTabKeepSpace(forceClose.tabId, { skipConfirm: true });
+    }
+
+    // Automatically clean up sentinel `plus-empty` tab once any real tab exists in this space
+    const rawIds = new Set(rawTabs.map((tb) => tb.id));
+    for (const id of [...this.closingEmpty]) {
+      if (!rawIds.has(id)) this.closingEmpty.delete(id);
+    }
+    if (realTabs.length >= 1 && emptyTabs.length >= 1) {
+      for (const et of emptyTabs) {
+        if (!this.closingEmpty.has(et.id)) {
+          this.closingEmpty.add(et.id);
+          run("tab.close", { id: et.id, confirmed: true });
+        }
+      }
+    }
+
     const pinnedSet = new Set(shared("plus.tabs.pinned") ?? []);
-    const pinnedTabs = rawTabs.filter((tab) => pinnedSet.has(tab.id));
-    const normalTabs = rawTabs.filter((tab) => !pinnedSet.has(tab.id));
+    const pinnedTabs = realTabs.filter((tab) => pinnedSet.has(tab.id));
+    const normalTabs = realTabs.filter((tab) => !pinnedSet.has(tab.id));
     const shown = [...pinnedTabs, ...normalTabs];
 
     const active = shown.findIndex((tab) => tab.active);
@@ -108,23 +159,8 @@ export default class PlusTabs extends View {
         .on_click(action)
         .child(labelEl);
 
-    const closeTab = (c, name, isPinned, closeBusy) => {
-      if (isPinned) {
-        notify({
-          title: tr("标签已固定", "Tab is pinned"),
-          body: tr("请先右键取消固定后再关闭", "Right-click to unpin before closing"),
-          level: "info",
-          timeout: 1800,
-        });
-        return;
-      }
-      confirmIfNeeded({
-        busy: closeBusy,
-        title: tr(`关闭运行中的标签页 "${name}"`, `Close running tab "${name}"`),
-        detail: tr("该标签页内存在正在运行的 Agent 或前台进程，确认关闭吗？", "This tab has a running agent or foreground process. Close anyway?"),
-        confirmText: tr("确认关闭", "Close"),
-        command: { name: "tab.close", args: { id: c.id, confirmed: true } },
-      });
+    const closeTab = (c) => {
+      closeTabKeepSpace(c.id);
     };
 
     const item = (c, i) => {
@@ -134,7 +170,6 @@ export default class PlusTabs extends View {
       const program = lead?.program;
       const modName = !program?.icon && lead?.mod ? lead.mod : null;
       const name = label(c, lead);
-      const closeBusy = isTabBusy(c.id, allPanes);
       const showClose = (c.active || this.hoveredTab === c.id) && !isPinned;
 
       return h_flex()
@@ -183,7 +218,7 @@ export default class PlusTabs extends View {
           cx.stop_propagation();
           const match = this.middlePressed === c.id;
           this.middlePressed = null;
-          if (match) closeTab(c, name, isPinned, closeBusy);
+          if (match) closeTab(c);
         })
         .on_mouse_down("right", (_e, cx) => {
           cx.stop_propagation();
@@ -209,7 +244,9 @@ export default class PlusTabs extends View {
                   ? "git-branch"
                   : modName === "plus-sessions"
                     ? "messages"
-                    : "file-text"
+                    : modName === "plus-subagents"
+                      ? "layers"
+                      : "file-text"
               }.svg`,
             )
               .size(13.5)
@@ -235,7 +272,7 @@ export default class PlusTabs extends View {
               .on_mouse_down("left", stop)
               .on_click((_e, cx) => {
                 cx.stop_propagation();
-                closeTab(c, name, isPinned, closeBusy);
+                closeTab(c);
               })
               .child(svg("mods/plus-tabs/assets/close.svg").size(11.5)),
           ),
@@ -252,11 +289,15 @@ export default class PlusTabs extends View {
 
     const panel = findLayoutNode(root, "panel");
     const body = findLayoutNode(root, "panel-body");
-    const rawEnabled = shared("workspace.panels") ?? ["files", "changes", "sessions"];
-    const enabled = rawEnabled.includes("sessions") ? rawEnabled : [...rawEnabled, "sessions"];
+    const rawEnabled = shared("workspace.panels") ?? ["files", "changes", "sessions", "subagents"];
+    const enabled = [...new Set([...rawEnabled, "sessions", "subagents"])];
     this.syncPanel(space, panel, body, enabled);
 
     const changeCount = (shared("plus.changes.counts") ?? {})[space?.id] ?? 0;
+    const allTerms = terminals();
+    const liveSubCount = allTerms.filter(
+      (tm) => tm.state === "live" && (Boolean(tm.parent) || tm.template === "executor" || tm.template === "explorer"),
+    ).length;
 
     const panelButton = (id, labelText, iconName, badgeCount = 0) => {
       const on = panel && !panel.hidden && body?.active === id;
@@ -303,6 +344,9 @@ export default class PlusTabs extends View {
     const sessTabActive = shown.some((tb) => tb.active && allPanes.some((p) => p.tab === tb.id && p.mod === "plus-sessions"));
     const sessPanelOn = Boolean(panel && !panel.hidden && body?.active === "sessions");
     const sessOn = sessPanelOn || sessTabActive;
+    const subTabActive = shown.some((tb) => tb.active && allPanes.some((p) => p.tab === tb.id && p.mod === "plus-subagents"));
+    const subPanelOn = Boolean(panel && !panel.hidden && body?.active === "subagents");
+    const subOn = subPanelOn || subTabActive;
 
     return h_flex()
       .size_full()
@@ -408,12 +452,11 @@ export default class PlusTabs extends View {
               const activeSessTab = shown.find(
                 (tb) => tb.active && allPanes.some((p) => p.tab === tb.id && p.mod === "plus-sessions"),
               );
-              if (activeSessTab && rawTabs.length > 1) {
-                run("tab.close", { id: activeSessTab.id, confirmed: true });
-              } else {
-                run("layout.select", { stack: "panel-body", child: "sessions" });
-                run("layout.show", { id: "panel" });
+              if (activeSessTab) {
+                closeTabKeepSpace(activeSessTab.id, { skipConfirm: true });
               }
+              run("layout.select", { stack: "panel-body", child: "sessions" });
+              run("layout.show", { id: "panel" });
             } else {
               run("layout.select", { stack: "panel-body", child: "sessions" });
               run("layout.show", { id: "panel" });
@@ -421,6 +464,63 @@ export default class PlusTabs extends View {
           })
           .child(svg("mods/plus-tabs/assets/messages.svg").size(13.5))
           .child(tr("对话", "Sessions")),
+      )
+      .child(
+        h_flex()
+          .id("panel-subagents")
+          .h(26)
+          .px(8)
+          .gap(5)
+          .flex_none()
+          .items_center()
+          .rounded(6)
+          .cursor_pointer()
+          .text_size(12)
+          .bg(subOn ? t.selected : t.chrome)
+          .text_color(subOn ? t.foreground : t.muted)
+          .hover((s) => s.bg(t.hover))
+          .tooltip(
+            tr(
+              "切换右侧子智能体与协同管理面板 (Ctrl+Shift+A) · Ctrl+点击打开全屏双栏视图",
+              "Toggle Sub-agents & Collaboration sidebar (Ctrl+Shift+A) · Ctrl+Click for full dual-pane tab",
+            ),
+          )
+          .on_mouse_down("left", stop)
+          .on_click((e) => {
+            if (e?.modifiers?.control || e?.modifiers?.shift) {
+              openSubagentsTab(space?.id);
+              return;
+            }
+            if (subPanelOn) {
+              run("layout.hide", { id: "panel" });
+            } else if (subTabActive) {
+              const activeSubTab = shown.find(
+                (tb) => tb.active && allPanes.some((p) => p.tab === tb.id && p.mod === "plus-subagents"),
+              );
+              if (activeSubTab) {
+                closeTabKeepSpace(activeSubTab.id, { skipConfirm: true });
+              }
+              run("layout.select", { stack: "panel-body", child: "subagents" });
+              run("layout.show", { id: "panel" });
+            } else {
+              run("layout.select", { stack: "panel-body", child: "subagents" });
+              run("layout.show", { id: "panel" });
+            }
+          })
+          .child(svg("mods/plus-tabs/assets/layers.svg").size(13.5))
+          .child(tr("协同", "Sub-agents"))
+          .when(liveSubCount > 0, (el) =>
+            el.child(
+              div()
+                .px(5)
+                .rounded(8)
+                .bg(withAlpha(t.accent, "28"))
+                .text_size(10)
+                .font_semibold()
+                .text_color(t.accent)
+                .child(String(liveSubCount)),
+            ),
+          ),
       )
       .child(
         h_flex()
@@ -447,12 +547,11 @@ export default class PlusTabs extends View {
               run("layout.hide", { id: "panel" });
             } else if (diffActive) {
               const activeDiffTab = shown.find((tb) => tb.active && allPanes.some((p) => p.tab === tb.id && p.mod === "plus-diff"));
-              if (activeDiffTab && rawTabs.length > 1) {
-                run("tab.close", { id: activeDiffTab.id, confirmed: true });
-              } else {
-                run("layout.select", { stack: "panel-body", child: "changes" });
-                run("layout.show", { id: "panel" });
+              if (activeDiffTab) {
+                closeTabKeepSpace(activeDiffTab.id, { skipConfirm: true });
               }
+              run("layout.select", { stack: "panel-body", child: "changes" });
+              run("layout.show", { id: "panel" });
             } else {
               run("layout.select", { stack: "panel-body", child: "changes" });
               run("layout.show", { id: "panel" });

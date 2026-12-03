@@ -1,7 +1,16 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, checking } from "herdr";
-import { baseName, effectiveSpaceFolder, findLayoutNode, openInExplorer, toSlash, withAlpha } from "./shared/utils.js";
+import {
+  baseName,
+  effectiveSpaceFolder,
+  findLayoutNode,
+  openEmptyTabInSpace,
+  openInExplorer,
+  setSpaceFolderOverride,
+  toSlash,
+  withAlpha,
+} from "./shared/utils.js";
 import { tr } from "./shared/i18n.js";
 import { wakeHerdMachine } from "./shared/herd-client.js";
 
@@ -71,6 +80,23 @@ export default class PlusSpaces extends View {
     this.machines = [];
     this.reconnecting = {};
     this.folded = new Set();
+    this.knownSpaces = new Map();
+    this.recoveringKeys = new Set();
+    this.pendingSwapSpaces = new Map();
+    const initialSp = spaces();
+    const initialPs = panes();
+    const initialColors = shared("space.colors") ?? {};
+    initialSp.forEach((s, idx) => {
+      if (s.machine && String(s.machine).includes("/")) return;
+      this.knownSpaces.set(s.id, {
+        id: s.id,
+        name: s.name,
+        folder: effectiveSpaceFolder(s, initialPs),
+        machine: s.machine ?? null,
+        color: initialColors[s.id] ?? null,
+        index: idx,
+      });
+    });
     try {
       this.reconnecting = JSON.parse(localStorage.getItem("machines.reconnecting") ?? "{}");
       if (!this.reconnecting || typeof this.reconnecting !== "object" || Array.isArray(this.reconnecting)) this.reconnecting = {};
@@ -93,11 +119,135 @@ export default class PlusSpaces extends View {
     });
   }
 
+  syncRetainedSpaces(sp, ps, cx) {
+    const now = Date.now();
+    const herdSummary = shared("plus.herd.summary") ?? null;
+    const selfHerdAlias = herdSummary?.alias ? `hp-${herdSummary.alias}` : null;
+    const visibleSp = sp.filter(
+      (s) => !s.machine || (!String(s.machine).includes("/") && s.machine !== selfHerdAlias),
+    );
+    const liveIds = new Set(visibleSp.map((s) => s.id));
+    const colors = shared("space.colors") ?? {};
+
+    // Merge any confirmed close request from plus-confirm
+    const explicit = { ...(shared("plus.spaces.explicitClosed") ?? {}) };
+    const req = shared("plus.spaces.explicitCloseReq");
+    let explicitChanged = false;
+    if (req?.id && now - (req.at ?? 0) < 25000 && !explicit[req.id]) {
+      explicit[req.id] = req.at;
+      explicitChanged = true;
+    }
+    for (const [k, ts] of Object.entries(explicit)) {
+      if (now - Number(ts) > 60000) {
+        delete explicit[k];
+        explicitChanged = true;
+      }
+    }
+
+    // Complete any pending post-exit recovery swaps into `plus-empty`
+    for (const [recKey, pending] of [...this.pendingSwapSpaces.entries()]) {
+      if (now - pending.createdAt > 5000) {
+        this.pendingSwapSpaces.delete(recKey);
+        this.recoveringKeys.delete(recKey);
+        continue;
+      }
+      const created = visibleSp.find((s) => !pending.beforeIds.has(s.id) && (s.machine ?? null) === (pending.old.machine ?? null));
+      if (!created) continue;
+      this.pendingSwapSpaces.delete(recKey);
+      this.recoveringKeys.delete(recKey);
+      if (pending.old.folder && !created.machine) {
+        setSpaceFolderOverride(created.id, pending.old.folder);
+      }
+      if (pending.old.color) {
+        setShared("space.colors", { ...(shared("space.colors") ?? {}), [created.id]: pending.old.color });
+      }
+      if (pending.old.name && pending.old.name !== "~" && created.name !== pending.old.name) {
+        run("space.rename", { id: created.id, name: pending.old.name });
+      }
+      const initialTabs = [...(created.tabs ?? [])];
+      openEmptyTabInSpace(
+        { ...created, name: pending.old.name || created.name, folder: pending.old.folder || created.folder },
+        ps,
+      );
+      for (const initTab of initialTabs) {
+        run("tab.close", { id: initTab.id, confirmed: true });
+      }
+      if (typeof pending.old.index === "number" && pending.old.index >= 0) {
+        run("space.move", { id: created.id, index: pending.old.index + 1 });
+      }
+    }
+
+    // Detect vanished spaces (e.g. user typed `exit` / Ctrl+D in the last terminal)
+    const machList = machines();
+    const isMachineReady = (mName) => {
+      const m = machList.find((x) => (x.name ?? null) === (mName ?? null));
+      return m ? m.layout === "ready" : mName === null;
+    };
+
+    for (const [id, old] of [...this.knownSpaces.entries()]) {
+      if (liveIds.has(id)) continue;
+      this.knownSpaces.delete(id);
+      if (explicit[id]) {
+        delete explicit[id];
+        explicitChanged = true;
+        const folderMap = shared("plus.space.folders");
+        if (folderMap && id in folderMap) {
+          const nextFolders = { ...folderMap };
+          delete nextFolders[id];
+          setShared("plus.space.folders", nextFolders);
+        }
+        continue;
+      }
+      if (!isMachineReady(old.machine)) continue;
+      const recKey = `${old.machine ?? "local"}::${old.name}::${old.folder}`;
+      if (this.recoveringKeys.has(recKey)) continue;
+      this.recoveringKeys.add(recKey);
+      this.pendingSwapSpaces.set(recKey, {
+        old,
+        beforeIds: new Set(liveIds),
+        createdAt: now,
+      });
+      run("space.new", {
+        ...(old.name && old.name !== "~" ? { name: old.name } : {}),
+        ...(old.folder ? { folder: old.folder } : {}),
+        ...(old.machine ? { machine: old.machine } : {}),
+      });
+    }
+
+    if (explicitChanged) {
+      setShared("plus.spaces.explicitClosed", explicit);
+    }
+
+    // Snapshot currently live spaces
+    visibleSp.forEach((s, idx) => {
+      const prev = this.knownSpaces.get(s.id);
+      const effFolder = effectiveSpaceFolder(s, ps) || prev?.folder || "";
+      this.knownSpaces.set(s.id, {
+        id: s.id,
+        name: s.name && s.name !== "~" ? s.name : (prev?.name || s.name),
+        folder: effFolder,
+        machine: s.machine ?? null,
+        color: colors[s.id] ?? prev?.color ?? null,
+        index: idx,
+      });
+    });
+
+    const retainedSnapshot = Object.fromEntries([...this.knownSpaces.entries()]);
+    const prevRetainedJson = this._retainedJson ?? "";
+    const nextRetainedJson = JSON.stringify(retainedSnapshot);
+    if (nextRetainedJson !== prevRetainedJson) {
+      this._retainedJson = nextRetainedJson;
+      setShared("plus.spaces.retained", retainedSnapshot);
+    }
+  }
+
   checkNew(cx) {
     const now = Date.now();
     const sp = spaces();
+    const ps = panes();
+    this.syncRetainedSpaces(sp, ps, cx);
     for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;
-    const due = this.due(now, sp, panes());
+    const due = this.due(now, sp, ps);
     if (due.size) this.refreshGit(due, cx);
     if (sp.some((s) => !this.shown.has(s.id)) || this.orderingDue(now)) cx.notify();
   }

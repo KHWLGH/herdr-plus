@@ -1,13 +1,13 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { run, props, closeOverlay, openOverlay, theme, keys, terminals, spaces, panes, exec, checking, shared, setShared, notify } from "herdr";
+import { run, props, closeOverlay, openOverlay, theme, keys, terminals, spaces, panes, exec, hc, checking, shared, setShared, notify } from "herdr";
 import {
   bumpGitState,
+  closePaneKeepSpace,
+  closeTabKeepSpace,
+  closeWorkspaceExplicitly,
   confirmIfNeeded,
   effectiveSpaceFolder,
-  isPaneBusy,
-  isSpaceBusy,
-  isTabBusy,
   openDiffTab,
   openExternalTerminal,
   openInAntigravity,
@@ -94,14 +94,7 @@ function buildItems(p, git) {
                 shortcutCmd: "pane.close",
                 icon: "x",
                 danger: true,
-                fn: () =>
-                  confirmIfNeeded({
-                    busy: isPaneBusy(paneObj),
-                    title: tr("关闭运行中的分屏", "Close Running Pane"),
-                    detail: tr("当前分屏中有正在运行的 Agent 或程序，确定强制关闭吗？", "This pane has a running agent or program. Force close anyway?"),
-                    confirmText: tr("确认关闭", "Close"),
-                    command: { name: "pane.close", args: { pane: tg.pane } },
-                  }),
+                fn: () => closePaneKeepSpace(tg.pane),
               },
             ]
           : []),
@@ -131,14 +124,7 @@ function buildItems(p, git) {
           shortcutCmd: "tab.close",
           icon: "x",
           danger: true,
-          fn: () =>
-            confirmIfNeeded({
-              busy: isTabBusy(tg.id, ps),
-              title: tr("关闭运行中的标签页", "Close Running Tab"),
-              detail: tr("该标签页内存在正在运行的 Agent 或前台进程，确定关闭吗？", "This tab has a running agent or foreground process. Close anyway?"),
-              confirmText: tr("确认关闭", "Close"),
-              command: { name: "tab.close", args: { id: tg.id, confirmed: true } },
-            }),
+          fn: () => closeTabKeepSpace(tg.id),
         },
       ];
     }
@@ -229,15 +215,110 @@ function buildItems(p, git) {
           label: tr("关闭工作区", "Close Workspace"),
           icon: "x",
           danger: true,
-          fn: () =>
-            confirmIfNeeded({
-              busy: isSpaceBusy(space, ps),
-              title: tr(`关闭工作区 "${space?.name ?? ""}"`, `Close Workspace "${space?.name ?? ""}"`),
-              detail: tr("该工作区中存在正在运行的 Agent 或终端，关闭将终止其所有终端。", "This workspace has running agents or terminals. Closing it will terminate all of them."),
-              confirmText: tr("确认关闭", "Close"),
-              command: { name: "space.close", args: { id: tg.id, confirmed: true } },
-            }),
+          fn: () => closeWorkspaceExplicitly(tg.id),
         },
+      ];
+    }
+
+    case "subagent": {
+      const addr = tg.terminal;
+      const termObj = allTerms.find((x) => x.address === addr);
+      const paneObj = ps.find((pane) => pane.terminal === addr);
+      const hasPane = Boolean(paneObj || tg.hasPane);
+      const parentAddr = termObj?.parent ?? tg.parent ?? null;
+      const live = (termObj?.state ?? "live") === "live";
+
+      return [
+        ...(live
+          ? [
+              {
+                label: tr("透视查看终端 (Peek)", "Peek Terminal"),
+                icon: "eye",
+                cmd: "terminal.peek",
+                args: { terminal: addr },
+              },
+            ]
+          : []),
+        ...(live && !hasPane
+          ? [
+              {
+                label: tr("拉到右侧分屏监看", "Keep in Right Split"),
+                icon: "split-right",
+                cmd: "terminal.keep",
+                args: { terminal: addr, place: "right" },
+              },
+              {
+                label: tr("提为独立标签页", "Keep as New Tab"),
+                icon: "plus",
+                cmd: "terminal.keep",
+                args: { terminal: addr, place: "tab" },
+              },
+            ]
+          : []),
+        ...(hasPane
+          ? [
+              {
+                label: tr("跳转到对应分屏", "Focus Pane"),
+                icon: "terminal",
+                cmd: "pane.focus",
+                args: { terminal: addr },
+              },
+            ]
+          : []),
+        ...(live && hasPane && parentAddr
+          ? [
+              {
+                label: tr("收起回后台父智能体 (Park)", "Park to Parent Background"),
+                icon: "archive",
+                cmd: "terminal.park",
+                args: { terminal: addr },
+              },
+            ]
+          : []),
+        {
+          label: tr("在协同面板中管理", "Manage in Sub-agents Panel"),
+          icon: "layers",
+          fn: () => {
+            setShared("plus.subagents.select", { terminal: addr, at: Date.now() });
+            run("layout.select", { stack: "panel-body", child: "subagents" });
+            run("layout.show", { id: "panel" });
+          },
+        },
+        ...(live
+          ? [
+              { sep: true },
+              {
+                label: tr("中断当前执行轮 (Interrupt)", "Interrupt Current Turn"),
+                icon: "square",
+                fn: () => {
+                  hc(["interrupt", addr]).then((r) => {
+                    if (r.code === 0) {
+                      notify({ title: tr("已发送中断信号", "Interrupted"), body: addr, level: "info", timeout: 1800 });
+                    } else {
+                      notify({ title: tr("中断失败", "Interrupt failed"), body: r.stderr || r.stdout, level: "warning" });
+                    }
+                  });
+                },
+              },
+              {
+                label: tr("终止该智能体进程", "Kill Agent Terminal"),
+                icon: "trash",
+                danger: true,
+                cmd: "terminal.kill",
+                args: { terminal: addr },
+              },
+            ]
+          : [
+              { sep: true },
+              {
+                label: tr("清理已结束记录 (hc rm)", "Remove Finished Record"),
+                icon: "trash",
+                danger: true,
+                fn: () => {
+                  hc(["rm", addr]).catch(() => {});
+                },
+              },
+            ]),
       ];
     }
 

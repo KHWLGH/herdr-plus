@@ -3,6 +3,7 @@ import { h_flex, v_flex } from "gpui-base";
 import { theme, spaces, panes, knownAgents, run, closeOverlay, props, window, keys, shared, setShared, checking } from "herdr";
 import { effectiveSpaceFolder } from "./shared/utils.js";
 import { tr } from "./shared/i18n.js";
+import { launchPlannerTab } from "./shared/cli-collab.js";
 
 const KNOWN = "new-menu.agents";
 
@@ -85,7 +86,7 @@ export default class PlusNewMenu extends View {
     return v_flex()
       .min_h(0)
       .w_full()
-      .h(Math.min(450, 108 + Math.max(1, choices.length + (this.failed || this.agents.length === 0 ? 1 : 0)) * 30))
+      .h(Math.min(500, 168 + Math.max(1, choices.length + (this.failed || this.agents.length === 0 ? 1 : 0)) * 30))
       .bg(t.popover)
       .p(5)
       .text_size(12.8)
@@ -100,6 +101,16 @@ export default class PlusNewMenu extends View {
         if (e.key === "h" || e.key === "H") {
           closeOverlay(props().overlay);
           run("mod.open", { name: "plus-sessions" });
+          return;
+        }
+        if (e.key === "p" || e.key === "P") {
+          closeOverlay(props().overlay);
+          launchPlannerTab({ spaceId: space?.id, folder, machine: space?.machine ?? null, installedAgents: installed });
+          return;
+        }
+        if (e.key === "s" || e.key === "S") {
+          closeOverlay(props().overlay);
+          run("mod.open", { name: "plus-subagents" });
           return;
         }
         const agent = /^[1-9]$/.test(e.key) ? installed[Number(e.key) - 1] : null;
@@ -123,6 +134,26 @@ export default class PlusNewMenu extends View {
           tr("恢复历史对话…", "Resume Conversation…"),
           () => run("mod.open", { name: "plus-sessions" }),
           "H",
+        ),
+      )
+      .child(
+        this.row(
+          "collab-planner",
+          svg("mods/plus-new-menu/assets/play.svg").size(14).text_color(t.accent),
+          tr("启动协同规划者 (Planner → Executor)", "Start Planner (Planner → Executor)"),
+          () => {
+            launchPlannerTab({ spaceId: space?.id, folder, machine: space?.machine ?? null, installedAgents: installed });
+          },
+          "P",
+        ),
+      )
+      .child(
+        this.row(
+          "subagents",
+          svg("mods/plus-new-menu/assets/layers.svg").size(14).text_color(t.muted),
+          tr("子智能体与协同管理…", "Sub-agents & Collab Hub…"),
+          () => run("mod.open", { name: "plus-subagents" }),
+          "S",
         ),
       )
       .child(

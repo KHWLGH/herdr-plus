@@ -1,0 +1,14 @@
+{
+  "place": "none",
+  "title": "子智能体协同",
+  "focusable": true,
+  "overlay": { "kind": "dialog", "width": 980, "height": 640 },
+  "palette": [
+    {
+      "title": "打开子智能体与协同管理面板…",
+      "command": "mod.open",
+      "args": { "name": "plus-subagents" },
+      "words": "subagents collab planner executor explorer hc agents 子智能体 协同 规划者 执行者 浏览者"
+    }
+  ]
+}

@@ -127,6 +127,7 @@ if (Test-Path $KeysPath) {
   }
   $keysJson.global | Add-Member -MemberType NoteProperty -Name "ctrl-shift-n" -Value "mod.open:plus-space-new" -Force
   $keysJson.global | Add-Member -MemberType NoteProperty -Name "ctrl-shift-h" -Value "mod.open:plus-sessions" -Force
+  $keysJson.global | Add-Member -MemberType NoteProperty -Name "ctrl-shift-a" -Value "mod.open:plus-subagents" -Force
   $keysJson.global | Add-Member -MemberType NoteProperty -Name "ctrl-shift-m" -Value "mod.open:plus-machine-add" -Force
   $keysJson.global | Add-Member -MemberType NoteProperty -Name "ctrl-shift-k" -Value "mod.open:plus-picker" -Force
   $keysJson.global | Add-Member -MemberType NoteProperty -Name "ctrl-shift-p" -Value "mod.open:plus-palette" -Force
@@ -143,9 +144,14 @@ if (Test-Path $KeysPath) {
   }
   $keysJson.global | Add-Member -MemberType NoteProperty -Name "ctrl-shift-d" -Value $gitTabBinding -Force
   $keysJson.global | Add-Member -MemberType NoteProperty -Name "ctrl-shift-g" -Value $gitTabBinding -Force
+  if (-not $keysJson."layout:herdr-plus") {
+    $keysJson | Add-Member -MemberType NoteProperty -Name "layout:herdr-plus" -Value ([pscustomobject]@{})
+  }
+  $keysJson."layout:herdr-plus" | Add-Member -MemberType NoteProperty -Name "ctrl-shift-w" -Value "plus-tabs.close-tab" -Force
+  $keysJson."layout:herdr-plus" | Add-Member -MemberType NoteProperty -Name "ctrl-shift-x" -Value "plus-tabs.close-pane" -Force
   $jsonOut = $keysJson | ConvertTo-Json -Depth 10
   [System.IO.File]::WriteAllText($KeysPath, $jsonOut, [System.Text.UTF8Encoding]::new($false))
-  Write-Host "Updated keys.json (ctrl-shift-p/n/h/m/k, ctrl-,, ctrl-?, ctrl-shift-d/g)" -ForegroundColor Cyan
+  Write-Host "Updated keys.json (ctrl-shift-p/n/h/a/m/k, ctrl-,, ctrl-?, ctrl-shift-d/g, layout:herdr-plus ctrl-shift-w/x)" -ForegroundColor Cyan
 }
 
 # 5. Run herdr-app check on all deployed plus-* mods

@@ -17,16 +17,29 @@ import {
   playSound,
   props,
   closeOverlay,
+  knownAgents,
   notify,
   window,
   checking,
 } from "herdr";
 import { getLang, isEn, setLang, tr } from "./shared/i18n.js";
+import { withAlpha } from "./shared/utils.js";
+import {
+  checkCliCollabSkills,
+  findInstalledAgent,
+  formatCommandLine,
+  getCollabRoles,
+  resolveCliCommand,
+  setCollabRoles,
+  syncCliCollabSkills,
+  syncHcTemplates,
+} from "./shared/cli-collab.js";
 
 const I = (name) => `mods/plus-settings/assets/${name}.svg`;
 
 const SECTIONS = [
   { id: "look", zh: "外观与语言", en: "Look & Language", icon: "palette" },
+  { id: "collab", zh: "多 Agent 协作", en: "Multi-Agent", icon: "layers" },
   ...(window()?.platform === "macos" ? [{ id: "keyboard", zh: "键盘 (Option)", en: "Keyboard (Option)", icon: "keyboard" }] : []),
   { id: "machines", zh: "远程主机", en: "Machines", icon: "server" },
   { id: "alerts", zh: "通知与提示音", en: "Alerts & Sounds", icon: "bell" },
@@ -111,6 +124,9 @@ export default class PlusSettings extends View {
     this.machineResults = {};
     this.machineEdit = null;
     this.machineNotice = null;
+    this.installedClis = (shared("new-menu.agents")?.[""] ?? []).filter((a) => a.installed);
+    this.collabSkills = { claude: false, agents: false };
+    this.collabBusy = false;
     this.handle = cx.focus_handle();
     this.handle.focus();
     if (checking()) return;
@@ -118,6 +134,7 @@ export default class PlusSettings extends View {
     cx.spawn(async (cx) => {
       await this.load();
       if (this.section === "machines") await this.loadMachines();
+      if (this.section === "collab") await this.loadCollabInfo();
       cx.notify();
     });
     cx.timer.every(300, (cx) => {
@@ -210,6 +227,188 @@ export default class PlusSettings extends View {
       }
     }
     return { title: tr("未能写入 settings.json", "Failed to write settings.json"), body: String(error?.message ?? error) };
+  }
+
+  async loadCollabInfo() {
+    try {
+      const list = await knownAgents({});
+      this.installedClis = list.filter((a) => a.installed);
+    } catch {}
+    try {
+      this.collabSkills = await checkCliCollabSkills();
+    } catch {}
+  }
+
+  collab(t, cx) {
+    const roles = getCollabRoles(this.installedClis);
+    const cliChip = (role, cliObj, active, labelOverride = null, cliKeyOverride = undefined) => {
+      const targetKey = cliKeyOverride !== undefined ? cliKeyOverride : cliObj?.key;
+      const text = labelOverride ?? cliObj?.name ?? String(targetKey ?? "");
+      return h_flex()
+        .id(`st-col-${role}-${targetKey ?? "off"}`)
+        .h(28)
+        .px(10)
+        .gap(6)
+        .items_center()
+        .rounded(7)
+        .border_1()
+        .border_color(active ? t.accent : t.border)
+        .bg(active ? withAlpha(t.accent, "22") : t.raised)
+        .text_size(12.2)
+        .text_color(active ? t.foreground : t.muted)
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => {
+          setCollabRoles({ [role]: targetKey });
+          cx.notify();
+          if (role === "executor" || role === "explorer") {
+            cx.spawn(async (cx) => {
+              try {
+                await syncHcTemplates({ installedAgents: this.installedClis });
+              } catch {}
+              cx.notify();
+            });
+          }
+        })
+        .when(Boolean(cliObj?.icon), (el) =>
+          el.child(cliObj.tint ? svg(cliObj.icon).size(13).text_color(active ? t.accent : t.muted) : image(cliObj.icon).size(13)),
+        )
+        .child(text);
+    };
+
+    const roleGroup = (role, title, about, allowOff = false) => {
+      const cur = roles[role];
+      const selectedAg = cur ? findInstalledAgent(this.installedClis, cur) : null;
+      const previewCmd = selectedAg ? formatCommandLine(resolveCliCommand(selectedAg, role)) : null;
+      return v_flex()
+        .py(12)
+        .gap(8)
+        .border_b(1)
+        .border_color(t.border)
+        .child(div().text_size(14).text_color(t.foreground).child(title))
+        .child(div().text_size(12.5).line_height("18px").text_color(t.dim).child(about))
+        .child(
+          h_flex()
+            .gap(6)
+            .flex_wrap()
+            .when(allowOff, (el) => el.child(cliChip(role, null, !cur, tr("关闭（不启用）", "Off (Disabled)"), null)))
+            .children(
+              this.installedClis.map((a) => {
+                const active = Boolean(cur && findInstalledAgent([a], cur));
+                return cliChip(role, a, active);
+              }),
+            ),
+        )
+        .when(Boolean(previewCmd), (el) =>
+          el.child(
+            div()
+              .text_size(11.5)
+              .text_color(t.dim)
+              .child(tr(`适配命令：${previewCmd}（复用该 CLI 内部模型设置）`, `CLI command: ${previewCmd} (uses CLI's own model config)`)),
+          ),
+        );
+    };
+
+    const skillsOn = this.collabSkills.claude || this.collabSkills.agents;
+
+    return v_flex()
+      .w_full()
+      .child(this.heading(t, tr("CLI 角色绑定（不写死模型）", "CLI Role Binding (No Hardcoded Models)")))
+      .child(
+        roleGroup(
+          "planner",
+          tr("规划者 CLI (Planner)", "Planner CLI"),
+          tr("负责分析需求、拆解方案并通过 hc 将具体任务派发给执行者。", "Leads planning and delegates scoped tasks to Executor via hc."),
+          false,
+        ),
+      )
+      .child(
+        roleGroup(
+          "executor",
+          tr("执行者 CLI (Executor)", "Executor CLI"),
+          tr("自动同步到 herdr-core 模板 `executor.md`，供规划者随时通过 `hc run --bg executor` 调用。", "Synced to herdr-core template `executor.md` for `hc run --bg executor`."),
+          false,
+        ),
+      )
+      .child(
+        roleGroup(
+          "explorer",
+          tr("浏览者 CLI (Explorer · 可选)", "Explorer CLI (Optional)"),
+          tr("默认关闭以保持双角色极简；开启后自动生成只读模板 `explorer.md`。", "Disabled by default for minimal 2-role flow; enables read-only `explorer.md` when set."),
+          true,
+        ),
+      )
+      .child(this.heading(t, tr("模板与 CLI 原生 Skill 同步", "Templates & Native CLI Skills")))
+      .child(
+        this.row(
+          t,
+          tr("同步 hc 协作模板", "Sync hc Role Templates"),
+          tr("将当前 CLI 绑定写入 herdr-core templates 目录（executor.md / 可选 explorer.md）。", "Write current CLI bindings into herdr-core templates directory."),
+          this.button(t, "st-sync-tpl", this.collabBusy ? tr("同步中…", "Syncing…") : tr("立即同步", "Sync Now"), (_e, cx) => {
+            if (this.collabBusy) return;
+            this.collabBusy = true;
+            cx.notify();
+            cx.spawn(async (cx) => {
+              try {
+                const res = await syncHcTemplates({ installedAgents: this.installedClis });
+                notify({
+                  title: tr("已同步 hc 角色模板", "Synced hc templates"),
+                  body: `executor → ${res.execCmd}`,
+                  level: "success",
+                  timeout: 2400,
+                });
+              } catch (e) {
+                notify({ title: tr("同步失败", "Sync failed"), body: String(e?.message ?? e), level: "error" });
+              } finally {
+                this.collabBusy = false;
+                cx.notify();
+              }
+            });
+          }),
+        ),
+      )
+      .child(
+        this.row(
+          t,
+          tr("同步 CLI 原生协作 Skill", "Sync Native CLI Collab Skill"),
+          tr(
+            skillsOn
+              ? "已安装至 ~/.claude/skills 与 ~/.agents/skills，普通终端启动的 CLI 也可直接按 hc 协议派活。"
+              : "写入 ~/.claude/skills/herdr-collab 与 ~/.agents/skills/herdr-collab，让各 CLI 原生认识 hc 规划-执行协议。",
+            skillsOn
+              ? "Installed in ~/.claude/skills & ~/.agents/skills so normal CLI sessions know the hc protocol."
+              : "Installs herdr-collab skill into ~/.claude/skills & ~/.agents/skills for all CLIs.",
+          ),
+          this.button(
+            t,
+            "st-sync-skill",
+            skillsOn ? tr("重新同步 Skill", "Resync Skill") : tr("安装协作 Skill", "Install Skill"),
+            (_e, cx) => {
+              if (this.collabBusy) return;
+              this.collabBusy = true;
+              cx.notify();
+              cx.spawn(async (cx) => {
+                try {
+                  await syncCliCollabSkills();
+                  await syncHcTemplates({ installedAgents: this.installedClis });
+                  this.collabSkills = await checkCliCollabSkills();
+                  notify({
+                    title: tr("CLI 协作 Skill 同步完成", "CLI Collab Skills synced"),
+                    body: "~/.claude/skills & ~/.agents/skills",
+                    level: "success",
+                    timeout: 2600,
+                  });
+                } catch (e) {
+                  notify({ title: tr("同步失败", "Sync failed"), body: String(e?.message ?? e), level: "error" });
+                } finally {
+                  this.collabBusy = false;
+                  cx.notify();
+                }
+              });
+            },
+          ),
+        ),
+      );
   }
 
   close() {
@@ -1445,6 +1644,11 @@ export default class PlusSettings extends View {
                   await this.loadMachines();
                   cx.notify();
                 });
+              } else if (s.id === "collab") {
+                cx.spawn(async (cx) => {
+                  await this.loadCollabInfo();
+                  cx.notify();
+                });
               }
               cx.notify();
             })
@@ -1526,15 +1730,17 @@ export default class PlusSettings extends View {
                   .child(
                     this.section === "look"
                       ? this.look(t, cx)
-                      : this.section === "keyboard"
-                        ? this.keyboard(t)
-                        : this.section === "machines"
-                          ? this.machines(t)
-                          : this.section === "alerts"
-                            ? this.alerts(t)
-                            : this.section === "privacy"
-                              ? this.privacy(t)
-                              : this.updates(t),
+                      : this.section === "collab"
+                        ? this.collab(t, cx)
+                        : this.section === "keyboard"
+                          ? this.keyboard(t)
+                          : this.section === "machines"
+                            ? this.machines(t)
+                            : this.section === "alerts"
+                              ? this.alerts(t)
+                              : this.section === "privacy"
+                                ? this.privacy(t)
+                                : this.updates(t),
                   ),
               ),
           )

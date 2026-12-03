@@ -1,6 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { agents, spaces, terminals, run, hc, theme, settings, props, closeOverlay, openOverlay, shared, setShared, checking } from "herdr";
+import { agents, spaces, panes, terminals, run, hc, theme, settings, props, closeOverlay, openOverlay, shared, setShared, checking } from "herdr";
+import { closeTabKeepSpace, realTabsOfSpace } from "./shared/utils.js";
 import { tr } from "./shared/i18n.js";
 
 const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
@@ -81,22 +82,29 @@ export default class PlusPicker extends View {
       addrs.forEach(walk);
       return n;
     };
+    const allPanes = panes();
     const groups = spaces().map((w) => {
-      const ctxs = w.tabs
+      const realTabs = realTabsOfSpace(w, allPanes);
+      const ctxs = realTabs
         .map((ctx) => {
           const mine = all.filter((a) => a.tab === ctx.id);
           return { w, ctx, mine, team: teamOf(mine.map((a) => a.address)) };
         })
         .filter((c) => !f || [w.name, c.ctx.name, ...c.mine.map((a) => a.program?.name ?? "")].join(" ").toLowerCase().includes(f));
-      return { w, ctxs };
+      const isEmpty = realTabs.length === 0 && (!f || w.name.toLowerCase().includes(f));
+      return { w, ctxs, isEmpty };
     });
-    const busy = groups.filter((p) => p.w.status && p.ctxs.length);
-    const quiet = groups.filter((p) => !p.w.status && p.ctxs.length);
+    const busy = groups.filter((p) => p.w.status && (p.ctxs.length || p.isEmpty));
+    const quiet = groups.filter((p) => !p.w.status && (p.ctxs.length || p.isEmpty));
     busy.sort((a, b) => (b.w.status === "blocked") - (a.w.status === "blocked"));
     const out = [];
     const add = (p) => {
       out.push({ kind: "head", w: p.w });
-      for (const c of p.ctxs) out.push({ kind: "ctx", ...c });
+      if (p.ctxs.length) {
+        for (const c of p.ctxs) out.push({ kind: "ctx", ...c });
+      } else if (p.isEmpty) {
+        out.push({ kind: "empty-space", w: p.w });
+      }
     };
     busy.forEach(add);
     if (quiet.length) {
@@ -120,6 +128,7 @@ export default class PlusPicker extends View {
     }
     this.close();
     if (r.kind === "ctx") run("tab.select", { id: r.ctx.id });
+    else if (r.kind === "empty-space") run("space.select", { id: r.w.id });
     else if (r.kind === "new") run("tab.new");
     else if (r.kind === "space") {
       if (r.machine) run("space.new", { machine: r.machine });
@@ -199,6 +208,22 @@ export default class PlusPicker extends View {
           );
       }
       const on = r === sel;
+      if (r.kind === "empty-space") {
+        return h_flex()
+          .id(`pk-empty-${r.w.id}`)
+          .mx(4)
+          .px(10)
+          .h(32)
+          .rounded(7)
+          .gap(10)
+          .items_center()
+          .cursor_pointer()
+          .when(on, (el) => el.bg(t.hover))
+          .hover((s) => s.bg(t.hover))
+          .on_click(() => this.go(r))
+          .child(div().w(12).flex_none().text_color(t.dim).child("○"))
+          .child(div().flex_1().truncate().text_color(r.w.active ? t.foreground : t.muted).child(tr("空工作区 · 点击进入", "Empty workspace · Switch")));
+      }
       if (r.kind === "new" || r.kind === "space") {
         const label =
           r.kind === "new"
@@ -261,7 +286,7 @@ export default class PlusPicker extends View {
         else if (k === "d" && e.modifiers.control) {
           if (sel?.kind === "ctx") {
             this.close();
-            run("tab.close", { id: sel.ctx.id });
+            closeTabKeepSpace(sel.ctx.id);
           }
         } else return;
         cx.stop_propagation();

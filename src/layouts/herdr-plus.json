@@ -171,6 +171,16 @@
                           "docked": true
                         }
                       }
+                    },
+                    {
+                      "id": "subagents",
+                      "type": "block",
+                      "content": {
+                        "mod": "plus-subagents",
+                        "props": {
+                          "docked": true
+                        }
+                      }
                     }
                   ]
                 }

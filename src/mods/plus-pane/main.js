@@ -1,7 +1,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { panes, props, run, theme, layout, spaces } from "herdr";
-import { confirmIfNeeded, effectiveSpaceFolder, isPaneBusy, openInExplorer, shortPath, withAlpha } from "./shared/utils.js";
+import { closePaneKeepSpace, effectiveSpaceFolder, openInExplorer, shortPath, withAlpha } from "./shared/utils.js";
 import { tr } from "./shared/i18n.js";
 
 function paneFrame(node) {
@@ -59,7 +59,11 @@ export default class PlusPane extends View {
       "plus-diff": "Git",
       "plus-files": tr("文件", "Files"),
       "plus-changes": "Git",
+      "plus-sessions": tr("对话管理", "Sessions"),
+      "plus-subagents": tr("协同管理", "Sub-agents"),
+      "plus-empty": tr("工作区概览", "Workspace"),
     };
+    const isEmptyPane = p.mod === "plus-empty";
     const modTitle = p.mod ? (MOD_TITLES[p.mod] ?? p.mod.replace(/^plus-/, "")) : null;
     const name =
       p.name ||
@@ -115,7 +119,7 @@ export default class PlusPane extends View {
         ),
       )
       .when(st === "done", (el) => el.child(div().size(7).flex_none().rounded(4).bg(t.done)))
-      .when(this.hovered, (el) =>
+      .when(this.hovered && !isEmptyPane, (el) =>
         el
           .when(Boolean(cwd) && !machine, (x) =>
             x.child(this.btn(t, `ph-exp-${pane}`, "folder-open", tr("在资源管理器打开目录", "Open folder in Explorer"), () => openInExplorer(cwd, machine))),
@@ -124,16 +128,15 @@ export default class PlusPane extends View {
           .child(this.btn(t, `ph-d-${pane}`, "split-down", tr("向下分屏", "Split down"), () => run("pane.split", { direction: "down", pane })))
           .child(this.btn(t, `ph-z-${pane}`, p.zoomed ? "unzoom" : "zoom", p.zoomed ? tr("还原分屏", "Unzoom pane") : tr("最大化分屏", "Zoom pane"), () => run("pane.zoom", { pane })))
           .child(
-            this.btn(t, `ph-x-${pane}`, "close", tr("关闭分屏", "Close pane"), () =>
-              confirmIfNeeded({
-                busy: isPaneBusy(p),
-                title: tr("关闭运行中的分屏", "Close running pane"),
-                detail: tr("该分屏中有正在运行的 Agent 或程序，确定强制关闭吗？", "An agent or program is still running in this pane. Force close it?"),
-                confirmText: tr("确认关闭", "Close"),
-                command: { name: "pane.close", args: { pane } },
-              }),
-            ),
+            this.btn(t, `ph-x-${pane}`, "close", tr("关闭分屏", "Close pane"), () => closePaneKeepSpace(pane)),
           ),
+      )
+      .when(isEmptyPane, (el) =>
+        el.child(
+          this.btn(t, `ph-newtab-${pane}`, "plus", tr("新建标签页", "New tab"), () =>
+            run("tab.new", { space: ownerSpace?.id, ...(cwd ? { folder: cwd } : {}) }),
+          ),
+        ),
       );
   }
 }

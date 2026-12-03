@@ -158,9 +158,9 @@ export function isSpaceBusy(space, allPanes) {
 
 export function confirmIfNeeded({ busy, title, detail, confirmText = tr("确认继续", "Confirm"), command, sharedAction, onConfirm }) {
   if (!busy) {
-    if (command) run(command.name, command.args ?? {});
-    else if (sharedAction) setShared(sharedAction.key, sharedAction.value);
-    else if (onConfirm) onConfirm();
+    if (sharedAction?.key) setShared(sharedAction.key, sharedAction.value);
+    if (command?.name) run(command.name, command.args ?? {});
+    if (onConfirm) onConfirm();
     return;
   }
   openOverlay({
@@ -169,6 +169,206 @@ export function confirmIfNeeded({ busy, title, detail, confirmText = tr("确认�
     width: 430,
     height: 210,
     props: { title, detail, confirmText, command, sharedAction },
+  });
+}
+
+export const EMPTY_MOD = "plus-empty";
+
+export function isEmptyModTab(tab, allPanes) {
+  if (!tab) return false;
+  const ps = allPanes ?? panes();
+  if (ps.some((p) => p.tab === tab.id && p.mod === EMPTY_MOD)) return true;
+  const marked = shared("plus.empty.tabIds");
+  return Array.isArray(marked) && marked.includes(tab.id);
+}
+
+export function realTabsOfSpace(space, allPanes) {
+  const ps = allPanes ?? panes();
+  return (space?.tabs ?? []).filter((t) => !isEmptyModTab(t, ps));
+}
+
+export function emptyTabsOfSpace(space, allPanes) {
+  const ps = allPanes ?? panes();
+  return (space?.tabs ?? []).filter((t) => isEmptyModTab(t, ps));
+}
+
+export function preserveSpaceMetadataBeforeEmpty(space, allPanes) {
+  if (!space) return "";
+  const ps = allPanes ?? panes();
+  const folder = effectiveSpaceFolder(space, ps);
+  if (folder && !space.machine) {
+    setSpaceFolderOverride(space.id, folder);
+  }
+  if (!space.named && space.name && space.name !== "~") {
+    run("space.rename", { id: space.id, name: space.name });
+  }
+  return folder;
+}
+
+export function openEmptyTabInSpace(space, allPanes) {
+  if (!space) return;
+  const ps = allPanes ?? panes();
+  const folder = preserveSpaceMetadataBeforeEmpty(space, ps);
+  run("tab.new", {
+    name: tr("概览", "Home"),
+    space: space.id,
+    mod: EMPTY_MOD,
+    props: {
+      spaceId: space.id,
+      folder,
+      machine: space.machine ?? null,
+    },
+  });
+}
+
+export function closeTabKeepSpace(tabId = null, { skipConfirm = false } = {}) {
+  const sp = spaces();
+  const ps = panes();
+  let space = null;
+  let tab = null;
+  if (tabId) {
+    for (const s of sp) {
+      const hit = (s.tabs ?? []).find((t) => t.id === tabId);
+      if (hit) {
+        space = s;
+        tab = hit;
+        break;
+      }
+    }
+  } else {
+    space = sp.find((s) => s.active) ?? null;
+    tab = space?.tabs?.find((t) => t.active) ?? null;
+  }
+  if (!space || !tab) return;
+
+  if (isEmptyModTab(tab, ps)) {
+    notify({
+      title: tr("当前已处于空工作区界面", "Workspace has no open tabs"),
+      body: tr(
+        "如需关闭工作区，请使用左侧工作区右键菜单或界面右上角「关闭工作区」按钮",
+        "Use the workspace context menu or the Close Workspace button to close this workspace",
+      ),
+      level: "info",
+      timeout: 2400,
+    });
+    return;
+  }
+
+  const pinned = shared("plus.tabs.pinned") ?? [];
+  if (!skipConfirm && Array.isArray(pinned) && pinned.includes(tab.id)) {
+    notify({
+      title: tr("标签已固定", "Tab is pinned"),
+      body: tr("请先右键取消固定后再关闭", "Right-click to unpin before closing"),
+      level: "info",
+      timeout: 1800,
+    });
+    return;
+  }
+
+  const realTabs = realTabsOfSpace(space, ps);
+  const isLastReal = realTabs.length <= 1 && realTabs[0]?.id === tab.id;
+  const busy = !skipConfirm && isTabBusy(tab.id, ps);
+
+  if (busy) {
+    const lead = ps.find((p) => p.tab === tab.id && p.program?.agent) ?? ps.find((p) => p.tab === tab.id);
+    const label = tab.named ? tab.name : (lead?.program?.name ?? tab.name ?? tr("标签页", "Tab"));
+    confirmIfNeeded({
+      busy: true,
+      title: tr(`关闭运行中的标签页 "${label}"`, `Close running tab "${label}"`),
+      detail: tr(
+        "该标签页内存在正在运行的 Agent 或前台进程，确定关闭吗？（工作区将被保留）",
+        "This tab has a running agent or foreground process. Close anyway? (The workspace will be kept.)",
+      ),
+      confirmText: tr("确认关闭", "Close"),
+      sharedAction: {
+        key: "plus.tabs.forceClose",
+        value: { tabId: tab.id, at: Date.now() },
+      },
+    });
+    return;
+  }
+
+  if (isLastReal && emptyTabsOfSpace(space, ps).length === 0) {
+    openEmptyTabInSpace(space, ps);
+  }
+  run("tab.close", { id: tab.id, confirmed: true });
+}
+
+export function closePaneKeepSpace(paneId = null) {
+  const ps = panes();
+  const targetId = paneId ?? focused()?.pane ?? null;
+  if (!targetId) return;
+  const paneObj = ps.find((p) => p.pane === targetId);
+  if (!paneObj) return;
+  if (paneObj.mod === EMPTY_MOD) {
+    notify({
+      title: tr("当前已处于空工作区界面", "Workspace has no open tabs"),
+      body: tr(
+        "如需关闭工作区，请使用左侧工作区右键菜单或界面右上角「关闭工作区」按钮",
+        "Use the workspace context menu or the Close Workspace button to close this workspace",
+      ),
+      level: "info",
+      timeout: 2400,
+    });
+    return;
+  }
+  const tabPanes = ps.filter((p) => p.tab === paneObj.tab);
+  if (tabPanes.length <= 1) {
+    closeTabKeepSpace(paneObj.tab);
+    return;
+  }
+  confirmIfNeeded({
+    busy: isPaneBusy(paneObj),
+    title: tr("关闭运行中的分屏", "Close running pane"),
+    detail: tr("该分屏中有正在运行的 Agent 或程序，确定强制关闭吗？", "An agent or program is still running in this pane. Force close it?"),
+    confirmText: tr("确认关闭", "Close"),
+    command: { name: "pane.close", args: { pane: paneObj.pane } },
+  });
+}
+
+export function markSpaceExplicitClosing(spaceId) {
+  if (!spaceId) return;
+  const now = Date.now();
+  const explicit = { ...(shared("plus.spaces.explicitClosed") ?? {}) };
+  explicit[spaceId] = now;
+  // Prune entries older than 60s
+  for (const [k, ts] of Object.entries(explicit)) {
+    if (now - Number(ts) > 60000) delete explicit[k];
+  }
+  setShared("plus.spaces.explicitClosed", explicit);
+
+  const retained = shared("plus.spaces.retained");
+  if (retained && typeof retained === "object" && spaceId in retained) {
+    const nextRetained = { ...retained };
+    delete nextRetained[spaceId];
+    setShared("plus.spaces.retained", nextRetained);
+  }
+}
+
+export function closeWorkspaceExplicitly(spaceId = null) {
+  const sp = spaces();
+  const space = spaceId ? sp.find((s) => s.id === spaceId) : sp.find((s) => s.active);
+  if (!space) return;
+  const ps = panes();
+  const busy = isSpaceBusy(space, ps);
+  if (!busy) {
+    markSpaceExplicitClosing(space.id);
+    run("space.close", { id: space.id, confirmed: true });
+    return;
+  }
+  confirmIfNeeded({
+    busy: true,
+    title: tr(`关闭工作区 "${space.name ?? ""}"`, `Close Workspace "${space.name ?? ""}"`),
+    detail: tr(
+      "该工作区中存在正在运行的 Agent 或终端，关闭将终止其所有终端。",
+      "This workspace has running agents or terminals. Closing it will terminate all of them.",
+    ),
+    confirmText: tr("确认关闭", "Close"),
+    sharedAction: {
+      key: "plus.spaces.explicitCloseReq",
+      value: { id: space.id, at: Date.now() },
+    },
+    command: { name: "space.close", args: { id: space.id, confirmed: true } },
   });
 }
 
@@ -364,10 +564,10 @@ export function dockGitToSidebar({
   });
   run("layout.select", { stack: "panel-body", child: "changes" });
   run("layout.show", { id: "panel" });
-  if (targetSpace && (targetSpace.tabs ?? []).length > 1) {
+  if (targetSpace) {
     const ps = panes();
-    const gitTab = targetSpace.tabs.find((t) => ps.some((p) => p.tab === t.id && p.mod === "plus-diff"));
-    if (gitTab) run("tab.close", { id: gitTab.id, confirmed: true });
+    const gitTab = (targetSpace.tabs ?? []).find((t) => ps.some((p) => p.tab === t.id && p.mod === "plus-diff"));
+    if (gitTab) closeTabKeepSpace(gitTab.id, { skipConfirm: true });
   }
 }
 
@@ -402,10 +602,48 @@ export function dockSessionsToSidebar(spaceId = null) {
   const targetSpace = sp.find((s) => s.id === spaceId) ?? sp.find((s) => s.active);
   run("layout.select", { stack: "panel-body", child: "sessions" });
   run("layout.show", { id: "panel" });
-  if (targetSpace && (targetSpace.tabs ?? []).length > 1) {
+  if (targetSpace) {
     const ps = panes();
-    const sessTab = targetSpace.tabs.find((t) => ps.some((p) => p.tab === t.id && p.mod === "plus-sessions"));
-    if (sessTab) run("tab.close", { id: sessTab.id, confirmed: true });
+    const sessTab = (targetSpace.tabs ?? []).find((t) => ps.some((p) => p.tab === t.id && p.mod === "plus-sessions"));
+    if (sessTab) closeTabKeepSpace(sessTab.id, { skipConfirm: true });
+  }
+}
+
+export function openSubagentsTab(spaceId = null, extraProps = {}) {
+  const sp = spaces();
+  const targetSpace = sp.find((s) => s.id === spaceId) ?? sp.find((s) => s.active);
+  if (!targetSpace) return;
+  const root = layout();
+  const panel = findLayoutNode(root, "panel");
+  const panelBody = findLayoutNode(root, "panel-body");
+  if (panel && !panel.hidden && panelBody?.active === "subagents") {
+    run("layout.hide", { id: "panel" });
+  }
+  const ps = panes();
+  const existing = (targetSpace.tabs ?? []).find((t) =>
+    ps.some((p) => p.tab === t.id && p.mod === "plus-subagents"),
+  );
+  if (existing) {
+    run("tab.select", { id: existing.id });
+    return;
+  }
+  run("tab.new", {
+    name: tr("协同", "Sub-agents"),
+    space: targetSpace.id,
+    mod: "plus-subagents",
+    props: { spaceId: targetSpace.id, ...extraProps },
+  });
+}
+
+export function dockSubagentsToSidebar(spaceId = null) {
+  const sp = spaces();
+  const targetSpace = sp.find((s) => s.id === spaceId) ?? sp.find((s) => s.active);
+  run("layout.select", { stack: "panel-body", child: "subagents" });
+  run("layout.show", { id: "panel" });
+  if (targetSpace) {
+    const ps = panes();
+    const subTab = (targetSpace.tabs ?? []).find((t) => ps.some((p) => p.tab === t.id && p.mod === "plus-subagents"));
+    if (subTab) closeTabKeepSpace(subTab.id, { skipConfirm: true });
   }
 }
 

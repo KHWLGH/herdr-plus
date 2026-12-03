@@ -183,6 +183,24 @@ export default class PlusAgents extends View {
       .when(on, (el) => el.bg(t.raised))
       .hover((x) => x.bg(t.hover))
       .on_click(() => (this.listed.has(k.address) ? run("pane.focus", { terminal: k.address }) : this.peek(k.address)))
+      .on_mouse_down("right", (_e, cx) => {
+        cx.stop_propagation();
+        openOverlay({
+          mod: "plus-menu",
+          kind: "popup",
+          width: 240,
+          height: 300,
+          props: {
+            tab: "subagent",
+            target: {
+              terminal: k.address,
+              parent: k.parent ?? null,
+              hasPane: this.listed.has(k.address),
+              status: st,
+            },
+          },
+        });
+      })
       .children(
         s.lines.map((l) =>
           div()
@@ -297,6 +315,26 @@ export default class PlusAgents extends View {
           .when(a.focused, (el) => el.bg(t.selected))
           .hover((s) => s.bg(t.hover))
           .on_click(() => run("pane.focus", { pane: a.pane }))
+        .on_mouse_down("right", (_e, cx) => {
+          cx.stop_propagation();
+          const termObj = all.find((x) => x.address === a.address);
+          openOverlay({
+            mod: "plus-menu",
+            kind: "popup",
+            width: 240,
+            height: 300,
+            props: {
+              tab: "subagent",
+              target: {
+                terminal: a.address,
+                parent: termObj?.parent ?? null,
+                hasPane: true,
+                pane: a.pane,
+                status: a.status,
+              },
+            },
+          });
+        })
           .child(div().flex_1().min_w(0).whitespace_nowrap().text_right().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1)))
           .child(h_flex().w(14).flex_none().items_center().justify_center().child(this.status(t, a, true)));
       }
@@ -338,6 +376,26 @@ export default class PlusAgents extends View {
           cx.notify();
         })
         .on_click(() => run("pane.focus", { pane: a.pane }))
+        .on_mouse_down("right", (_e, cx) => {
+          cx.stop_propagation();
+          const termObj = all.find((x) => x.address === a.address);
+          openOverlay({
+            mod: "plus-menu",
+            kind: "popup",
+            width: 240,
+            height: 300,
+            props: {
+              tab: "subagent",
+              target: {
+                terminal: a.address,
+                parent: termObj?.parent ?? null,
+                hasPane: true,
+                pane: a.pane,
+                status: a.status,
+              },
+            },
+          });
+        })
         .when(Boolean(pic), (el) =>
           el.child(
             div()
@@ -430,15 +488,33 @@ export default class PlusAgents extends View {
             .justify_between()
             .child(div().text_size(11.5).font_medium().text_color(t.dim).child(tr("智能体", "Agents")))
             .child(
-              div()
-                .id("ag-sort")
-                .text_size(11)
-                .text_color(t.dim)
-                .cursor_pointer()
-                .hover((s) => s.text_color(t.foreground))
-                .on_click(() => openOverlay({ mod: "plus-agents", kind: "popup", width: 200, height: 140, props: { sortMenu: true } }))
-                .tooltip(tr(`智能体排序：${sort.zh}`, `Sort agents: ${sort.en}`))
-                .child(svg(`mods/plus-agents/assets/${sort.icon}.svg`).size(14)),
+              h_flex()
+                .gap(8)
+                .items_center()
+                .child(
+                  div()
+                    .id("ag-subagents-btn")
+                    .text_color(t.dim)
+                    .cursor_pointer()
+                    .hover((s) => s.text_color(t.foreground))
+                    .tooltip(tr("打开子智能体与 CLI 协同管理面板 (Ctrl+Shift+A)", "Open Sub-agents & CLI Collab panel (Ctrl+Shift+A)"))
+                    .on_click(() => {
+                      run("layout.select", { stack: "panel-body", child: "subagents" });
+                      run("layout.show", { id: "panel" });
+                    })
+                    .child(svg("mods/plus-agents/assets/layers.svg").size(13.5)),
+                )
+                .child(
+                  div()
+                    .id("ag-sort")
+                    .text_size(11)
+                    .text_color(t.dim)
+                    .cursor_pointer()
+                    .hover((s) => s.text_color(t.foreground))
+                    .on_click(() => openOverlay({ mod: "plus-agents", kind: "popup", width: 200, height: 140, props: { sortMenu: true } }))
+                    .tooltip(tr(`智能体排序：${sort.zh}`, `Sort agents: ${sort.en}`))
+                    .child(svg(`mods/plus-agents/assets/${sort.icon}.svg`).size(14)),
+                ),
             ),
         ),
       )

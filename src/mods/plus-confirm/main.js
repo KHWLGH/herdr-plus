@@ -12,10 +12,11 @@ export default class PlusConfirm extends View {
   yes() {
     const p = props() ?? {};
     closeOverlay(p.overlay);
+    if (p.sharedAction?.key) {
+      setShared(p.sharedAction.key, p.sharedAction.value);
+    }
     if (p.command?.name) {
       run(p.command.name, p.command.args ?? {});
-    } else if (p.sharedAction?.key) {
-      setShared(p.sharedAction.key, p.sharedAction.value);
     }
   }
 
