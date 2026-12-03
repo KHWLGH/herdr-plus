@@ -520,7 +520,7 @@ export default class PlusSessions extends View {
         : targetKey === "antigravity"
           ? ["agy"]
           : [targetKey];
-    const { argv } = buildInteractiveLaunch({ key: targetKey, run: runCmd }, { role: "executor", task: taskMsg });
+    const { argv } = buildInteractiveLaunch({ key: targetKey, run: runCmd }, { role: "interactive", task: taskMsg });
 
     this.handoffOpen = false;
     if (this.isOverlay) this.close();

@@ -221,7 +221,7 @@ export default class PlusSpaceNew extends View {
         ? this.agents.find((a) => a.key === this.launchKey)
         : null;
     const task = agent ? this.taskInput.value().trim() : "";
-    const launch = agent ? buildInteractiveLaunch(agent, { role: "executor", task }) : null;
+    const launch = agent ? buildInteractiveLaunch(agent, { role: "interactive", task }) : null;
     const spaceName = item.name || baseName(folder);
     closeOverlay(p.overlay);
     if (launch) {

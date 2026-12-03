@@ -33,8 +33,11 @@ import {
   checkCliCollabSkills,
   findInstalledAgent,
   getCollabRoles,
+  isAutoPlannerReviewEnabled,
   launchPlannerTab,
+  notifyPlannerForBlockedSubagent,
   sendMessageToTerminal,
+  setAutoPlannerReviewEnabled,
   setCollabRoles,
   spawnSubagentWorker,
   syncCliCollabSkills,
@@ -557,7 +560,7 @@ export default class PlusSubagents extends View {
     });
   }
 
-  iconBtn(t, id, iconName, tip, onClick) {
+  iconBtn(t, id, iconName, tip, onClick, { active = false } = {}) {
     return div()
       .id(id)
       .size(26)
@@ -566,7 +569,8 @@ export default class PlusSubagents extends View {
       .items_center()
       .justify_center()
       .rounded(6)
-      .text_color(t.muted)
+      .text_color(active ? t.accent : t.muted)
+      .when(active, (el) => el.bg(withAlpha(t.accent, "1c")))
       .cursor_pointer()
       .when(Boolean(tip), (el) => el.tooltip(tip))
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -826,6 +830,29 @@ export default class PlusSubagents extends View {
               .child(tr("直接派发子体", "Spawn Worker")),
           )
           .child(div().flex_1())
+          .child(
+            this.iconBtn(
+              t,
+              "sa-auto-review",
+              "shield",
+              isAutoPlannerReviewEnabled()
+                ? tr("需审查时自动通知规划者审核：已开启（点击关闭）", "Auto-notify Planner on approval prompts: ON (click to disable)")
+                : tr("需审查时自动通知规划者审核：已关闭（点击开启）", "Auto-notify Planner on approval prompts: OFF (click to enable)"),
+              (_e, cx) => {
+                const next = !isAutoPlannerReviewEnabled();
+                setAutoPlannerReviewEnabled(next);
+                notify({
+                  title: next
+                    ? tr("已开启：子体待审时自动通知规划者", "Enabled: Auto-notify Planner for review")
+                    : tr("已关闭：子体待审自动通知规划者", "Disabled: Auto-notify Planner for review"),
+                  level: "info",
+                  timeout: 2000,
+                });
+                cx.notify();
+              },
+              { active: isAutoPlannerReviewEnabled() },
+            ),
+          )
           .child(
             this.iconBtn(t, "sa-refresh", "refresh", tr("刷新列表与画面", "Refresh list & output"), (_e, cx) => {
               this.refreshHcList(cx);
@@ -1249,6 +1276,26 @@ export default class PlusSubagents extends View {
                   actBtn("sa-act-park", "archive", tr("收起后台", "Park"), () =>
                     run("terminal.park", { terminal: node.address }),
                   ),
+                ),
+              )
+              .when(live && node.status === "blocked" && Boolean(node.parent), (el) =>
+                el.child(
+                  actBtn("sa-act-planner-review", "shield", tr("通知规划者审核", "Ask Planner"), (_e, cx) => {
+                    cx.spawn(async (cx) => {
+                      const res = await notifyPlannerForBlockedSubagent(node, { force: true });
+                      notify({
+                        title: res?.ok
+                          ? tr("已通知规划者审核", "Notified Planner")
+                          : tr("通知规划者失败", "Failed to notify Planner"),
+                        body: res?.ok
+                          ? tr("规划者审核通过后将自动执行", "Planner will review and approve execution")
+                          : String(res?.error || res?.reason || ""),
+                        level: res?.ok ? "success" : "warning",
+                        timeout: 2400,
+                      });
+                      cx.timer.after(600, (cx) => this.refreshScreen(node.address, cx));
+                    });
+                  }),
                 ),
               )
               .when(live && node.status === "blocked", (el) =>

@@ -23,6 +23,7 @@ import {
   toSlash,
 } from "./shared/utils.js";
 import { tr } from "./shared/i18n.js";
+import { notifyPlannerForBlockedSubagent } from "./shared/cli-collab.js";
 
 function place(s, ps) {
   return effectiveSpaceFolder(s, ps);
@@ -231,6 +232,7 @@ function buildItems(p, git) {
       const hasPane = Boolean(paneObj || tg.hasPane);
       const parentAddr = termObj?.parent ?? tg.parent ?? null;
       const live = (termObj?.state ?? "live") === "live";
+      const isBlocked = (tg.status ?? termObj?.status) === "blocked";
 
       return [
         ...(live
@@ -239,6 +241,31 @@ function buildItems(p, git) {
                 label: tr("透视查看终端 (Peek)", "Peek Terminal"),
                 icon: "eye",
                 fn: () => openSubagentPeek(addr),
+              },
+            ]
+          : []),
+        ...(live && isBlocked && parentAddr
+          ? [
+              {
+                label: tr("通知规划者审核", "Ask Planner to Review"),
+                icon: "shield",
+                fn: () => {
+                  notifyPlannerForBlockedSubagent(
+                    { address: addr, name: termObj?.name, template: termObj?.template, parent: parentAddr },
+                    { force: true },
+                  ).then((res) => {
+                    notify({
+                      title: res?.ok
+                        ? tr("已通知规划者审核", "Notified Planner")
+                        : tr("通知规划者失败", "Failed to notify Planner"),
+                      body: res?.ok
+                        ? tr("规划者审核通过后将自动执行", "Planner will review and approve execution")
+                        : String(res?.error || res?.reason || ""),
+                      level: res?.ok ? "success" : "warning",
+                      timeout: 2400,
+                    });
+                  });
+                },
               },
             ]
           : []),

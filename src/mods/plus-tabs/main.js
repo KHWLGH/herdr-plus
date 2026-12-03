@@ -1,6 +1,6 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, terminals, run, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand, checking } from "herdr";
+import { agents, spaces, panes, terminals, run, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand, notify, checking } from "herdr";
 import {
   closePaneKeepSpace,
   closeTabKeepSpace,
@@ -11,8 +11,15 @@ import {
   openSessionsTab,
   openSubagentsTab,
   processPendingNewTabSpaces,
+  syncActiveDisplayTheme,
   withAlpha,
 } from "./shared/utils.js";
+import {
+  COLLAB_BLOCKED_NOTIFIED_KEY,
+  ensureCollabSkillsUpToDate,
+  isAutoPlannerReviewEnabled,
+  notifyPlannerForBlockedSubagent,
+} from "./shared/cli-collab.js";
 import { tr } from "./shared/i18n.js";
 
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
@@ -36,10 +43,17 @@ export default class PlusTabs extends View {
     this.scroll = ScrollHandle.new();
     this.lastForceCloseAt = shared("plus.tabs.forceClose")?.at ?? 0;
     this.handledPendingNewTabTokens = new Set();
+    this.blockedSince = new Map();
+    this.notifyingBlocked = new Set();
     try { this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}"); } catch { this.panels = {}; }
     if (!this.panels || typeof this.panels !== "object" || Array.isArray(this.panels)) this.panels = {};
     this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
     if (checking()) return;
+    syncActiveDisplayTheme(theme());
+    cx.spawn(async () => {
+      await ensureCollabSkillsUpToDate();
+    });
+    cx.timer.every(2000, (cx) => this.checkBlockedSubagents(cx));
     cx.spawn(async (cx) => {
       for (;;) {
         const cmd = await nextCommand();
@@ -100,11 +114,85 @@ export default class PlusTabs extends View {
     localStorage.setItem("panels", JSON.stringify(this.panels));
   }
 
+  checkBlockedSubagents(cx) {
+    if (checking()) return;
+    if (!isAutoPlannerReviewEnabled()) {
+      this.blockedSince.clear();
+      return;
+    }
+    const allTerms = terminals();
+    const allAgents = agents();
+    const liveSet = new Set(allTerms.filter((t) => t.state === "live").map((t) => t.address));
+    const statusByAddr = new Map(allAgents.map((a) => [a.address, a.status]));
+    const now = Date.now();
+    const blockedNow = new Set();
+
+    for (const tm of allTerms) {
+      if (tm.state !== "live" || !tm.parent || !liveSet.has(tm.parent)) continue;
+      const st = statusByAddr.get(tm.address) ?? tm.status;
+      if (st !== "blocked") continue;
+      blockedNow.add(tm.address);
+      if (!this.blockedSince.has(tm.address)) {
+        this.blockedSince.set(tm.address, now);
+        continue;
+      }
+      const elapsed = now - this.blockedSince.get(tm.address);
+      if (elapsed < 2500 || this.notifyingBlocked.has(tm.address)) continue;
+
+      this.notifyingBlocked.add(tm.address);
+      const snapshot = { address: tm.address, name: tm.name, template: tm.template, parent: tm.parent };
+      cx.spawn(async () => {
+        try {
+          const res = await notifyPlannerForBlockedSubagent(snapshot);
+          if (res?.ok) {
+            notify({
+              title: tr("已通知规划者审核", "Notified Planner to review"),
+              body: tr(
+                `子智能体「${res.labelName}」需要审核确认，已发送至规划者`,
+                `Sub-agent "${res.labelName}" needs approval; sent to Planner for review`,
+              ),
+              level: "info",
+              timeout: 2800,
+            });
+          }
+        } finally {
+          this.notifyingBlocked.delete(snapshot.address);
+        }
+      });
+    }
+
+    // Clear debounce & cooldown state once a sub-agent leaves blocked state
+    let prunedShared = false;
+    const prevNotified = shared(COLLAB_BLOCKED_NOTIFIED_KEY);
+    const nextNotified = prevNotified && typeof prevNotified === "object" ? { ...prevNotified } : null;
+    for (const addr of [...this.blockedSince.keys()]) {
+      if (!blockedNow.has(addr)) {
+        this.blockedSince.delete(addr);
+        if (nextNotified && addr in nextNotified) {
+          delete nextNotified[addr];
+          prunedShared = true;
+        }
+      }
+    }
+    if (nextNotified) {
+      for (const addr of Object.keys(nextNotified)) {
+        if (!liveSet.has(addr)) {
+          delete nextNotified[addr];
+          prunedShared = true;
+        }
+      }
+    }
+    if (prunedShared && nextNotified) {
+      setShared(COLLAB_BLOCKED_NOTIFIED_KEY, nextNotified);
+    }
+  }
+
   render() {
     const t = theme();
     const allSpaces = spaces();
     const allPanes = panes();
     if (!checking()) {
+      syncActiveDisplayTheme(t);
       processPendingNewTabSpaces(allSpaces, allPanes, this.handledPendingNewTabTokens);
     }
     const space = allSpaces.find((p) => p.active);

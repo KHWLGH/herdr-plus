@@ -1,9 +1,13 @@
+import { mkdir, writeFile } from "fs/promises";
 import {
+  appHome,
   home,
   shared,
   setShared,
   panes,
   spaces,
+  terminals,
+  theme,
   layout,
   focused,
   exec,
@@ -56,6 +60,108 @@ export function withAlpha(hex, alphaHex = "66") {
     return "#" + clean[1] + clean[1] + clean[2] + clean[2] + clean[3] + clean[3] + alphaHex;
   }
   return clean;
+}
+
+export function normalizeHexColor(hex) {
+  if (!hex || typeof hex !== "string") return "";
+  const clean = hex.trim();
+  if (!clean.startsWith("#")) return "";
+  let body = clean.slice(1);
+  if (body.length === 3) {
+    body = body[0] + body[0] + body[1] + body[1] + body[2] + body[2];
+  } else if (body.length === 8) {
+    body = body.slice(0, 6);
+  }
+  if (!/^[0-9a-fA-F]{6}$/.test(body)) return "";
+  return "#" + body.toLowerCase();
+}
+
+export function isLightHex(hex) {
+  const norm = normalizeHexColor(hex);
+  if (!norm) return false;
+  const r = parseInt(norm.slice(1, 3), 16);
+  const g = parseInt(norm.slice(3, 5), 16);
+  const b = parseInt(norm.slice(5, 7), 16);
+  return 0.299 * r + 0.587 * g + 0.114 * b >= 140;
+}
+
+let lastSyncedDisplaySig = "";
+
+export function syncActiveDisplayTheme(t = null) {
+  const cur = t ?? theme();
+  const fg = normalizeHexColor(cur?.foreground);
+  const bg = normalizeHexColor(cur?.background);
+  const cursor = normalizeHexColor(cur?.cursor) || fg;
+  if (!fg || !bg) return null;
+  const light = isLightHex(bg);
+  const sig = `${fg}|${bg}|${cursor}`;
+  const payload = { fg, bg, cursor, light, updated_at: Date.now() };
+  if (sig === lastSyncedDisplaySig) return payload;
+  lastSyncedDisplaySig = sig;
+  setShared("plus.display.theme", payload);
+  const ah = appHome();
+  if (ah) {
+    const dir = joinPath(ah, "data");
+    const file = joinPath(dir, "plus-display.json");
+    mkdir(dir, { recursive: true })
+      .then(() => writeFile(file, JSON.stringify(payload, null, 2) + "\n", "utf8"))
+      .catch(() => {});
+  }
+  return payload;
+}
+
+export function resolvePeekBackdrop(terminalAddr, t = null) {
+  const curTheme = t ?? theme();
+  const hostIsLight = isLightHex(curTheme?.background);
+  const overrides = shared("plus.peek.contrastOverrides") ?? {};
+  const manual = terminalAddr ? overrides[terminalAddr] : null;
+
+  if (manual === "dark") {
+    return { dark: true, themeOverride: hostIsLight ? "graphite" : null, auto: false, reason: "manual-dark" };
+  }
+  if (manual === "light") {
+    return { dark: false, themeOverride: hostIsLight ? null : "paper", auto: false, reason: "manual-light" };
+  }
+  if (shared("plus.peek.darkTerminal") === true) {
+    return { dark: true, themeOverride: hostIsLight ? "graphite" : null, auto: false, reason: "global-dark" };
+  }
+
+  const term = terminalAddr ? terminals().find((x) => x.address === terminalAddr) : null;
+  const hasPane = terminalAddr ? panes().some((p) => p.terminal === terminalAddr) : false;
+  const bornMode = String(term?.labels?.["herdr.display_mode"] || "").toLowerCase();
+
+  if (bornMode === "light") {
+    return {
+      dark: false,
+      themeOverride: hostIsLight ? null : "paper",
+      auto: !hostIsLight,
+      reason: "born-light",
+    };
+  }
+  if (bornMode === "dark") {
+    return {
+      dark: true,
+      themeOverride: hostIsLight ? "graphite" : null,
+      auto: hostIsLight,
+      reason: "born-dark",
+    };
+  }
+  // Plain `hc run --bg` terminals without explicit display colors receive Ghostty's dark #282c34 OSC 11 at startup.
+  // Automatically apply a dark terminal backdrop on light themes so dark-mode TUIs stay crisp and readable.
+  if (!hasPane && hostIsLight) {
+    return {
+      dark: true,
+      themeOverride: "graphite",
+      auto: true,
+      reason: "headless-default-dark",
+    };
+  }
+  return {
+    dark: !hostIsLight,
+    themeOverride: null,
+    auto: false,
+    reason: "host",
+  };
 }
 
 export function toSlash(p) {
@@ -798,7 +904,7 @@ export function dockSubagentsToSidebar(spaceId = null) {
 
 export function openSubagentPeek(terminalAddr) {
   if (!terminalAddr) return null;
-  const darkTerm = Boolean(shared("plus.peek.darkTerminal"));
+  const backdrop = resolvePeekBackdrop(terminalAddr);
   const termBlock = {
     id: "plus-peek-term",
     type: "block",
@@ -806,7 +912,7 @@ export function openSubagentPeek(terminalAddr) {
     radius: 8,
     border: { width: 1, color: "border" },
     terminal_padding: [16, 12],
-    ...(darkTerm ? { theme: "graphite" } : {}),
+    ...(backdrop.themeOverride ? { theme: backdrop.themeOverride } : {}),
     content: { terminal: terminalAddr },
   };
   return openOverlay({

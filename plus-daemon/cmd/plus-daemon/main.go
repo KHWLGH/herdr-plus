@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/hcspawn"
 	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/herd/identity"
 	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/herd/peercenter"
 	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/herd/reconciler"
@@ -118,6 +119,12 @@ func main() {
 			os.Exit(1)
 		}
 
+	case "spawn":
+		if err := runSpawnCmd(stateDir, args); err != nil {
+			writeJSONOrErr(err)
+			os.Exit(1)
+		}
+
 	default:
 		printUsage()
 		os.Exit(1)
@@ -140,7 +147,8 @@ Usage:
   plus-daemon sidecar status | install [--version v2.4.5]
   plus-daemon sessions list [--cwd <dir>] [--agent <id>] [--query <q>] [--include-archived] [--limit 200]
   plus-daemon sessions read --agent <id> --id <session_id> [--path <file>]
-  plus-daemon sessions delete --agent <id> --id <session_id> [--path <file>]`)
+  plus-daemon sessions delete --agent <id> --id <session_id> [--path <file>]
+  plus-daemon spawn [--name <name>] [--cwd <dir>] [--on <machine>] [--parent <t>|--no-parent] [--label k=v] [--fg #hex] [--bg #hex] -- <argv...>`)
 }
 
 func writeJSON(v any) {
@@ -859,6 +867,29 @@ func runServe(stateDir string, args []string) error {
 			timer.Reset(nextInterval())
 		}
 	}
+}
+
+func runSpawnCmd(stateDir string, args []string) error {
+	opts, err := hcspawn.ParseArgs(args)
+	if err != nil {
+		return err
+	}
+	res, err := hcspawn.Run(context.Background(), stateDir, opts)
+	if err != nil {
+		return err
+	}
+	out := map[string]any{
+		"ok":       true,
+		"terminal": res,
+	}
+	if addr, ok := res["address"].(string); ok && addr != "" {
+		out["address"] = addr
+	}
+	if name, ok := res["name"].(string); ok && name != "" {
+		out["name"] = name
+	}
+	writeJSON(out)
+	return nil
 }
 
 var bytes = struct {

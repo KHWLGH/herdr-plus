@@ -195,7 +195,7 @@ export default class PlusEmpty extends View {
       if (selfTabId) run("tab.close", { id: selfTabId, confirmed: true });
       return;
     }
-    const { argv } = buildInteractiveLaunch(ag, { role: "executor", task });
+    const { argv } = buildInteractiveLaunch(ag, { role: "interactive", task });
     run("tab.new", {
       name: ag.name,
       space: space.id,

@@ -15,7 +15,8 @@ import {
   notify,
   checking,
 } from "herdr";
-import { openSubagentPeek, shortPath, withAlpha } from "./shared/utils.js";
+import { openSubagentPeek, resolvePeekBackdrop, shortPath, withAlpha } from "./shared/utils.js";
+import { notifyPlannerForBlockedSubagent } from "./shared/cli-collab.js";
 import { tr } from "./shared/i18n.js";
 
 const I = (name) => `mods/plus-peek/assets/${name}.svg`;
@@ -159,7 +160,8 @@ export default class PlusPeek extends View {
     const parentLabel = parentDisplayName(term?.parent, allTerms, allPanes, allSpaces);
     const hasPane = allPanes.some((p) => p.terminal === addr);
     const keepTargetSpace = hasPane ? null : this.keepSpace(addr, term?.parent, allSpaces, allPanes, allTerms);
-    const darkTerm = Boolean(shared("plus.peek.darkTerminal"));
+    const backdrop = resolvePeekBackdrop(addr, t);
+    const darkTerm = backdrop.dark;
     const displayName = term?.name || term?.template || term?.program?.name || addr || "";
 
     const doKeep = (place) => {
@@ -278,10 +280,14 @@ export default class PlusPeek extends View {
               "pk-contrast",
               "palette",
               darkTerm
-                ? tr("终端背景：深色护眼（点击跟随主主题）", "Terminal backdrop: Dark (click to follow theme)")
-                : tr("终端背景：跟随主主题（点击切换深色护眼）", "Terminal backdrop: Theme (click for dark contrast)"),
+                ? backdrop.auto
+                  ? tr("终端背景：已自动适配深色（防黑底白字冲突，点击切换浅色）", "Terminal backdrop: Auto-Dark (prevents contrast clash, click for light)")
+                  : tr("终端背景：深色护眼（点击切换浅色）", "Terminal backdrop: Dark (click for light)")
+                : tr("终端背景：浅色 / 跟随主主题（点击切换深色）", "Terminal backdrop: Light / Theme (click for dark)"),
               () => {
-                setShared("plus.peek.darkTerminal", !darkTerm);
+                const overrides = { ...(shared("plus.peek.contrastOverrides") ?? {}) };
+                overrides[addr] = darkTerm ? "light" : "dark";
+                setShared("plus.peek.contrastOverrides", overrides);
                 openSubagentPeek(addr);
               },
               { active: darkTerm },
@@ -343,6 +349,40 @@ export default class PlusPeek extends View {
             .flex_none()
             .gap(5)
             .items_center()
+            .when(status === "blocked" && Boolean(term?.parent), (row) =>
+              row.child(
+                this.actionPill(
+                  t,
+                  "pk-ask-planner",
+                  "shield",
+                  tr("通知规划者审核", "Ask Planner"),
+                  (_e, cx) => {
+                    if (this.busyAction) return;
+                    this.busyAction = true;
+                    cx.notify();
+                    cx.spawn(async (cx) => {
+                      try {
+                        const res = await notifyPlannerForBlockedSubagent(term, { force: true });
+                        notify({
+                          title: res?.ok
+                            ? tr("已通知规划者审核", "Notified Planner")
+                            : tr("通知规划者失败", "Failed to notify Planner"),
+                          body: res?.ok
+                            ? tr("规划者将检查并审核通过后执行", "Planner will review and approve execution")
+                            : String(res?.error || res?.reason || ""),
+                          level: res?.ok ? "success" : "warning",
+                          timeout: 2400,
+                        });
+                      } finally {
+                        this.busyAction = false;
+                        cx.notify();
+                      }
+                    });
+                  },
+                  { tip: tr("将当前待确认提示发送给规划者审核，审核通过后自动执行", "Send this approval prompt to the Planner to review and approve") },
+                ),
+              ),
+            )
             .when(status === "blocked", (row) =>
               row.child(
                 this.actionPill(
