@@ -27,7 +27,7 @@ import {
   shortPath,
   withAlpha,
 } from "./shared/utils.js";
-import { tr } from "./shared/i18n.js";
+import { getLang, tr } from "./shared/i18n.js";
 import {
   checkCliCollabSkills,
   findInstalledAgent,
@@ -106,16 +106,9 @@ export default class PlusSubagents extends View {
     this.screenLoading = false;
     this.screenUpdatedAt = 0;
     this.sending = false;
-
-    this.spawnInput = InputState.new({
-      placeholder: tr("输入派发给子智能体的任务，按 Enter 启动…", "Enter task for sub-agent, press Enter to spawn…"),
-    });
-    this.spawnInput.on("submit", (_e, cx) => this.doSpawn(cx));
-
-    this.sendInput = InputState.new({
-      placeholder: tr("向选中终端发送补充指令 (hc send)…", "Send follow-up message (hc send)…"),
-    });
-    this.sendInput.on("submit", (_e, cx) => this.doSend(cx));
+    this.lang = getLang();
+    this.spawnInput = this.createSpawnInput("");
+    this.sendInput = this.createSendInput("");
 
     this.listScroll = ScrollHandle.new();
     this.screenScroll = ScrollHandle.new();
@@ -156,6 +149,24 @@ export default class PlusSubagents extends View {
         cx.notify();
       }
     });
+  }
+
+  createSpawnInput(value = "") {
+    const inp = InputState.new({
+      placeholder: tr("输入派发给子智能体的任务，按 Enter 启动…", "Enter task for sub-agent, press Enter to spawn…"),
+      value,
+    });
+    inp.on("submit", (_e, cx) => this.doSpawn(cx));
+    return inp;
+  }
+
+  createSendInput(value = "") {
+    const inp = InputState.new({
+      placeholder: tr("向选中终端发送补充指令 (hc send)…", "Send follow-up message (hc send)…"),
+      value,
+    });
+    inp.on("submit", (_e, cx) => this.doSend(cx));
+    return inp;
   }
 
   isCompact() {
@@ -1350,6 +1361,16 @@ export default class PlusSubagents extends View {
   }
 
   render(cx) {
+    const curLang = getLang();
+    if (curLang !== this.lang) {
+      this.lang = curLang;
+      const spVal = this.spawnInput?.value?.() ?? "";
+      this.spawnInput?.release?.();
+      this.spawnInput = this.createSpawnInput(spVal);
+      const sdVal = this.sendInput?.value?.() ?? "";
+      this.sendInput?.release?.();
+      this.sendInput = this.createSendInput(sdVal);
+    }
     const t = theme();
     const selReq = shared("plus.subagents.select");
     if (selReq?.terminal && selReq.at && selReq.at > this.lastSelectAt) {

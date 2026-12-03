@@ -30,7 +30,7 @@ import {
   toSlash,
   withAlpha,
 } from "./shared/utils.js";
-import { tr } from "./shared/i18n.js";
+import { getLang, tr } from "./shared/i18n.js";
 import { buildInteractiveLaunch } from "./shared/cli-collab.js";
 import {
   AGENT_DEFS,
@@ -88,35 +88,11 @@ export default class PlusSessions extends View {
 
     this.query = "";
     this.searchFocused = false;
-    this.searchInput = InputState.new({
-      placeholder: tr(
-        "搜索对话标题、提示词、项目名或分支…",
-        "Search title, prompt, project, or branch…",
-      ),
-    });
-    this.searchInput.on("focus", (_e, cx) => {
-      this.searchFocused = true;
-      cx.notify();
-    });
-    this.searchInput.on("blur", (_e, cx) => {
-      this.searchFocused = false;
-      cx.notify();
-    });
-    this.searchInput.on("change", (_e, cx) => {
-      this.query = this.searchInput.value();
-      this.selectedIdx = 0;
-      cx.notify();
-    });
-    this.searchInput.on("submit", (_e, cx) => {
-      const sel = this.currentSession();
-      if (sel) this.resumeSession(sel, { place: "tab" }, cx);
-    });
+    this.lang = getLang();
+    this.searchInput = this.createSearchInput("");
 
     this.renamingKey = null;
-    this.renameInput = InputState.new({
-      placeholder: tr("输入自定义备注标题…", "Custom session title…"),
-    });
-    this.renameInput.on("submit", (_e, cx) => this.commitRename(cx));
+    this.renameInput = this.createRenameInput("");
 
     this.sessions = [];
     this.agentStats = AGENT_DEFS.map((a) => ({ ...a, installed: false, count: 0 }));
@@ -162,6 +138,43 @@ export default class PlusSessions extends View {
         cx.notify();
       }
     });
+  }
+
+  createSearchInput(value = "") {
+    const inp = InputState.new({
+      placeholder: tr(
+        "搜索对话标题、提示词、项目名或分支…",
+        "Search title, prompt, project, or branch…",
+      ),
+      value,
+    });
+    inp.on("focus", (_e, cx) => {
+      this.searchFocused = true;
+      cx.notify();
+    });
+    inp.on("blur", (_e, cx) => {
+      this.searchFocused = false;
+      cx.notify();
+    });
+    inp.on("change", (_e, cx) => {
+      this.query = inp.value();
+      this.selectedIdx = 0;
+      cx.notify();
+    });
+    inp.on("submit", (_e, cx) => {
+      const sel = this.currentSession();
+      if (sel) this.resumeSession(sel, { place: "tab" }, cx);
+    });
+    return inp;
+  }
+
+  createRenameInput(value = "") {
+    const inp = InputState.new({
+      placeholder: tr("输入自定义备注标题…", "Custom session title…"),
+      value,
+    });
+    inp.on("submit", (_e, cx) => this.commitRename(cx));
+    return inp;
   }
 
   async loadMachines() {
@@ -1572,6 +1585,16 @@ export default class PlusSessions extends View {
   }
 
   render(cx) {
+    const curLang = getLang();
+    if (curLang !== this.lang) {
+      this.lang = curLang;
+      const qVal = this.searchInput?.value?.() ?? "";
+      this.searchInput?.release?.();
+      this.searchInput = this.createSearchInput(qVal);
+      const rVal = this.renameInput?.value?.() ?? "";
+      this.renameInput?.release?.();
+      this.renameInput = this.createRenameInput(rVal);
+    }
     const t = theme();
     const act = shared(ACTION_KEY);
     if (act && act.at && act.at !== this.lastActionAt && act.ownerId === this.instanceId) {

@@ -22,7 +22,7 @@ import {
   shortPath,
   withAlpha,
 } from "./shared/utils.js";
-import { tr } from "./shared/i18n.js";
+import { getLang, tr } from "./shared/i18n.js";
 import { agentDef, buildResumeArgv, listAllSessions } from "./shared/session-client.js";
 import {
   buildInteractiveLaunch,
@@ -84,21 +84,8 @@ export default class PlusEmpty extends View {
     this.pickingRole = null;
     this.launching = false;
     this.inputFocused = false;
-
-    this.taskInput = InputState.new({
-      placeholder: tr("输入首条任务指令（可选），回车启动…", "Optional initial prompt, press Enter to launch…"),
-    });
-    this.taskInput.on("focus", (_e, cx) => {
-      this.inputFocused = true;
-      cx.notify();
-    });
-    this.taskInput.on("blur", (_e, cx) => {
-      this.inputFocused = false;
-      cx.notify();
-    });
-    this.taskInput.on("submit", (_e, cx) => {
-      this.launchCurrent(cx);
-    });
+    this.lang = getLang();
+    this.taskInput = this.createTaskInput("");
 
     this.handle = cx.focus_handle();
     if (checking()) return;
@@ -115,6 +102,25 @@ export default class PlusEmpty extends View {
         cx.notify();
       }
     });
+  }
+
+  createTaskInput(value = "") {
+    const inp = InputState.new({
+      placeholder: tr("输入首条任务指令（可选），回车启动…", "Optional initial prompt, press Enter to launch…"),
+      value,
+    });
+    inp.on("focus", (_e, cx) => {
+      this.inputFocused = true;
+      cx.notify();
+    });
+    inp.on("blur", (_e, cx) => {
+      this.inputFocused = false;
+      cx.notify();
+    });
+    inp.on("submit", (_e, cx) => {
+      this.launchCurrent(cx);
+    });
+    return inp;
   }
 
   resolveSpace() {
@@ -365,6 +371,13 @@ export default class PlusEmpty extends View {
   }
 
   render() {
+    const curLang = getLang();
+    if (curLang !== this.lang) {
+      this.lang = curLang;
+      const val = this.taskInput?.value?.() ?? "";
+      this.taskInput?.release?.();
+      this.taskInput = this.createTaskInput(val);
+    }
     const t = theme();
     const space = this.resolveSpace();
     const folder = this.resolveFolder(space);
