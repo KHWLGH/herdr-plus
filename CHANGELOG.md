@@ -6,6 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.4.0] - 2026-12-04
+
+### Added
+
+- **Herdr 0.1.19+ Sheet layout.** A rounded floating Sheet joins the active tab to the pane with `program_background` and `foot-left.svg` / `foot-right.svg`. The Files, Sessions, Sub-agents, and Git toolbar buttons toggle bare docked panels on click. `Ctrl+Click` on Sessions, Sub-agents, or Git opens a fullscreen dual-pane tab. Under **Look & Language**, configure pane gaps (`off` / `4` / `8` / `12`), sidebar behavior (`rail` / `hide`), workspace marks (`letter` / `color`), agent helpers (`show` / `folded`), and the status bar (`show` / `hide`).
+- **New Tab launcher (`plus-empty`).** New project, worktree, and remote workspaces start on the compass tab. Launch the default terminal or an installed CLI in Single mode, or configure Planner, Executor, and Reviewer roles in Multi-CLI mode. Press Enter to launch with an optional prompt, or resume a recent session from the current workspace.
+- **Sub-agent collaboration hub (`plus-subagents`, `Ctrl+Shift+A`).** Use the docked panel, centered dialog, or fullscreen tab to bind roles, spawn workers, read live output (`hc read`), send follow-ups (`hc send`), and inspect approval history. Floating pickers in New Tab, the hub, and Multi-Agent settings let users choose available CLIs, models, reasoning effort, and supported execution modes. Live discovery (`plus-daemon models` / `climodels`) covers Claude Code, Codex, Antigravity (`agy`), OpenCode, and Pi.
+- **Out-of-band Reviewer, collaboration ledger, and MCP quick setup.** `plus-daemon review` (`hcreview`) checks blocked worker approvals through a deterministic fast path or a warm persistent Reviewer, independently of a busy Planner. Silent dispatch (`--no-notify`) keeps the Planner terminal clear while approval, rejection, and escalation toasts show the result. `plus-daemon collab <spawn|wait|read|send|close|checkpoint|brief|status|reset|mcp>` (`hccollab`) persists Planner state in a durable JSON Collaboration Ledger, attaches compact tool-response state anchors, serves a loopback MCP endpoint (`http://127.0.0.1:17502/mcp` and `plus-daemon mcp`) with one-click setup for Claude Code, Codex, Antigravity, and OpenCode, and supports manual Planner re-anchoring in the context menu and Sub-agents hub.
+- **Floating Sub-agent Peek (`plus-peek`).** Read live terminal output on an automatically contrasted backdrop with role and status badges, approve or reject prompts, steer the worker, or promote the terminal into a tab or split pane (`terminal.keep`).
+- **Offline native Mermaid (`mermaid-svg.js`).** The pure-JS renderer produces SVG 1.1 primitives for GPUI/resvg, with light/dark palettes, a zoom lightbox, a source toggle, and YAML frontmatter. Its 11 diagram families are `flowchart` / `graph` (including subgraphs, bidirectional and invisible edges, and `&` bundles), `xychart-beta`, `sequenceDiagram` (including nested `alt` / `else`), `stateDiagram`, `pie`, `classDiagram`, `erDiagram`, `mindmap`, `timeline`, `gantt`, and `gitGraph`.
+
+### Improved
+
+- **GitHub-style Markdown preview (`plus-viewer`, `md-github.js`, `md-engine.js`).** The pure-JS renderer adds Primer light/dark typography, heading slugs and anchors, HTML alignment, themed `<picture>` and `#gh-light-mode-only` / `#gh-dark-mode-only` media, all five GitHub alerts with Primer icons, and interactive `<details>` sections. It handles aligned, horizontally scrollable GFM and HTML tables, task and definition lists, nested blockquotes, YAML/TOML frontmatter tables, footnotes with backlinks, red/green diff highlighting, inline and display LaTeX, `<kbd>`, color chips, and emoji shortcodes. Use `Ctrl+F` to search the preview and `Ctrl+S` to save edits.
+- **Background work and Git status.** `perf-guard.js` shares a background task budget across mods and applies visibility checks and adaptive backoff under resource pressure. `git-cache.js` shares Git status across Changes, Diff, Files, and Spaces.
+- **Session scanning and recovery.** Added `plus-daemon sessions delete`, fresh-scan controls, and scanner tests. `session-client.js` uses HTTP timeouts and backs off before retrying and recovering the daemon connection.
+- **Sub-agent launches and live language switching.** `plus-daemon spawn` (`hcspawn`) matches the live Herdr foreground and background palette via display RPC. Windows dispatch and helpers prefer PowerShell 7 (`pwsh`) with a fallback when it is unavailable. Live bilingual switching covers all 24 `plus-*` mods, with 14 shared engines bundled on sync.
+
+### Fixed
+
+- Closing the last tab (`Ctrl+Shift+W`) or pane (`Ctrl+Shift+X`) returns to New Tab and preserves the workspace. Close the workspace itself from the sidebar.
+- Rebuild input placeholders asynchronously when switching languages and remove duplicate Sessions and Sub-agents entries.
+- Parse multiline HTML `<a>`, `<picture>`, and `<img>` elements and decode their entities correctly for linked badges and Star History. Normalize SVG view boxes and root backgrounds, handle `feDisplacementMap` compatibility, and fall back from embedded WOFF fonts for GPUI/resvg.
+
+---
+
 ## [0.3.0] - 2026-12-02
 
 ### Added

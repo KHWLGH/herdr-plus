@@ -1,43 +1,119 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="280" viewBox="0 0 760 280">
-  <rect width="760" height="280" rx="12" fill="#13161c"/>
-  <rect x="16" y="16" width="160" height="248" rx="8" fill="#1a1e26" stroke="#2d3340"/>
-  <text x="30" y="42" fill="#e5e9f0" font-family="sans-serif" font-size="13" font-weight="bold">Sidebar</text>
-  <rect x="28" y="56" width="136" height="84" rx="6" fill="#222731" stroke="#3b82f6"/>
-  <text x="40" y="78" fill="#93c5fd" font-family="sans-serif" font-size="12" font-weight="bold">plus-spaces</text>
-  <text x="40" y="98" fill="#9ca3af" font-family="sans-serif" font-size="10">• + Opens Project Modal</text>
-  <text x="40" y="114" fill="#9ca3af" font-family="sans-serif" font-size="10">• Windows ~ Path Fix</text>
-  <text x="40" y="130" fill="#9ca3af" font-family="sans-serif" font-size="10">• Bound Folder Sync</text>
-  <rect x="28" y="152" width="136" height="96" rx="6" fill="#222731" stroke="#2d3340"/>
-  <text x="40" y="174" fill="#e5e9f0" font-family="sans-serif" font-size="12" font-weight="bold">plus-agents</text>
-  <text x="40" y="194" fill="#34d399" font-family="sans-serif" font-size="10">● Claude / Codex / Agy</text>
-  <text x="40" y="212" fill="#9ca3af" font-family="sans-serif" font-size="10">• Sub-agent Tree</text>
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="900" height="400" viewBox="0 0 900 400" role="img" aria-labelledby="title description">
+  <title id="title">Herdr Plus workspace architecture</title>
+  <desc id="description">A left sidebar sits beside connected tabs and a Sheet containing workspace views and four docked panels. The status bar and Go companion services are shown below.</desc>
+  <rect width="900" height="400" rx="16" fill="#0d131d"/>
+  <rect x="0.5" y="0.5" width="899" height="399" rx="15.5" fill="none" stroke="#2c3b50"/>
 
-  <rect x="190" y="16" width="370" height="36" rx="8" fill="#1a1e26" stroke="#2d3340"/>
-  <rect x="200" y="22" width="68" height="24" rx="5" fill="#2b313e"/>
-  <text x="212" y="38" fill="#e5e9f0" font-family="sans-serif" font-size="11">Tab 1</text>
-  <rect x="274" y="22" width="68" height="24" rx="5" fill="#222731"/>
-  <text x="286" y="38" fill="#9ca3af" font-family="sans-serif" font-size="11">Diff</text>
-  <rect x="348" y="24" width="22" height="20" rx="5" fill="#3b82f6"/>
-  <text x="355" y="38" fill="#ffffff" font-family="sans-serif" font-size="13" font-weight="bold">+</text>
-  <text x="480" y="38" fill="#93c5fd" font-family="sans-serif" font-size="11">plus-tabs</text>
+  <g font-family="Arial, sans-serif" fill="#e8eff9">
+    <text x="20" y="33" font-size="22" font-weight="700">Herdr Plus workspace</text>
+    <text x="880" y="32" text-anchor="end" font-size="12" fill="#a7b7cc">Herdr Desktop 0.1.19+ · Sheet layout</text>
 
-  <rect x="190" y="62" width="370" height="202" rx="8" fill="#161920" stroke="#3b82f6"/>
-  <text x="206" y="88" fill="#e5e9f0" font-family="sans-serif" font-size="13" font-weight="bold">Main Workspace (Terminals · Viewer · IDE Diff)</text>
-  <rect x="206" y="102" width="164" height="146" rx="6" fill="#261a1e" stroke="#4c2329"/>
-  <text x="218" y="124" fill="#fca5a5" font-family="sans-serif" font-size="11">- Old Code (Side-by-Side)</text>
-  <text x="218" y="144" fill="#9ca3af" font-family="sans-serif" font-size="10">Intra-line word highlight</text>
-  <rect x="378" y="102" width="166" height="146" rx="6" fill="#182920" stroke="#234c33"/>
-  <text x="390" y="124" fill="#86efac" font-family="sans-serif" font-size="11">+ New Code + Inline Review</text>
-  <text x="390" y="144" fill="#9ca3af" font-family="sans-serif" font-size="10">Stage Hunk · Send to Agent</text>
+    <!-- Sidebar -->
+    <rect x="16" y="52" width="172" height="209" rx="10" fill="#141e2c" stroke="#2c3b50"/>
+    <text x="29" y="76" font-size="14" font-weight="700">Left sidebar</text>
+    <g font-family="monospace" font-size="12" fill="#9ec7ff">
+      <text x="29" y="102">plus-chrome</text>
+      <text x="29" y="147">plus-spaces</text>
+      <text x="29" y="211">plus-agents</text>
+    </g>
+    <g font-size="12" fill="#a7b7cc">
+      <text x="29" y="119">Rail / Hide toggle</text>
+      <text x="29" y="164">Workspace marks</text>
+      <text x="29" y="228">Agent status &amp; helpers</text>
+    </g>
+    <rect x="29" y="172" width="20" height="20" rx="4" fill="#233b58"/>
+    <text x="39" y="186" font-size="11" font-weight="700" text-anchor="middle" fill="#b9d8ff">A</text>
+    <rect x="54" y="172" width="20" height="20" rx="4" fill="#233b58"/>
+    <circle cx="64" cy="182" r="4" fill="#77dfca"/>
 
-  <rect x="574" y="16" width="170" height="248" rx="8" fill="#1a1e26" stroke="#2d3340"/>
-  <text x="588" y="42" fill="#e5e9f0" font-family="sans-serif" font-size="13" font-weight="bold">IDE Right Panel</text>
-  <rect x="586" y="56" width="146" height="90" rx="6" fill="#222731" stroke="#2d3340"/>
-  <text x="598" y="78" fill="#a78bfa" font-family="sans-serif" font-size="12" font-weight="bold">plus-files</text>
-  <text x="598" y="98" fill="#9ca3af" font-family="sans-serif" font-size="10">Fuzzy Search · Open Tab</text>
-  <text x="598" y="114" fill="#9ca3af" font-family="sans-serif" font-size="10">Markdown / Image / Code</text>
-  <rect x="586" y="158" width="146" height="92" rx="6" fill="#222731" stroke="#2d3340"/>
-  <text x="598" y="180" fill="#fbbf24" font-family="sans-serif" font-size="12" font-weight="bold">plus-changes</text>
-  <text x="598" y="200" fill="#9ca3af" font-family="sans-serif" font-size="10">Staged / Unstaged Split</text>
-  <text x="598" y="216" fill="#9ca3af" font-family="sans-serif" font-size="10">Stage / Unstage / Discard</text>
+    <!-- Tabs and Sheet share a continuous outline at the active tab. -->
+    <text x="203" y="63" font-size="11" fill="#a7b7cc">Connected Sheet tabs</text>
+    <text x="327" y="63" font-family="monospace" font-size="11" fill="#9ec7ff">plus-tabs · plus-new-menu</text>
+    <path d="M203 98 Q211 98 211 90 V80 Q211 72 219 72 H313 Q321 72 321 80 V90 Q321 98 329 98 H874 Q884 98 884 108 V251 Q884 261 874 261 H211 Q200 261 200 251 V108 Q200 100 203 98 Z" fill="#172334" stroke="#3b5473"/>
+    <text x="227" y="89" font-size="12" font-weight="700">Workspace</text>
+    <rect x="332" y="73" width="68" height="22" rx="5" fill="#141e2c"/>
+    <text x="346" y="88" font-size="12" fill="#a7b7cc">New Tab</text>
+    <rect x="405" y="73" width="22" height="22" rx="5" fill="#233b58"/>
+    <path d="M411 84 H421 M416 79 V89" fill="none" stroke="#b9d8ff" stroke-width="1.5" stroke-linecap="round"/>
+
+    <g font-size="12" text-anchor="middle">
+      <rect x="600" y="72" width="48" height="23" rx="5" fill="#233b58"/>
+      <text x="624" y="88" fill="#b9d8ff">Files</text>
+      <rect x="654" y="72" width="70" height="23" rx="5" fill="#141e2c"/>
+      <text x="689" y="88">Sessions</text>
+      <rect x="730" y="72" width="88" height="23" rx="5" fill="#141e2c"/>
+      <text x="774" y="88">Sub-agents</text>
+      <rect x="824" y="72" width="48" height="23" rx="5" fill="#141e2c"/>
+      <text x="848" y="88">Git</text>
+    </g>
+
+    <!-- Workspace surfaces -->
+    <text x="214" y="121" font-size="14" font-weight="700">Main Sheet workspace</text>
+    <g fill="#1e2e43" stroke="#324761">
+      <rect x="214" y="131" width="215" height="36" rx="6"/>
+      <rect x="438" y="131" width="215" height="36" rx="6"/>
+      <rect x="214" y="174" width="215" height="39" rx="6"/>
+      <rect x="438" y="174" width="215" height="39" rx="6"/>
+    </g>
+    <g font-size="12">
+      <text x="225" y="145" font-weight="700">Terminals</text>
+      <text x="225" y="159" fill="#a7b7cc">Shells and CLI agents</text>
+      <text x="449" y="145" font-weight="700">New Tab</text>
+      <text x="449" y="159" fill="#a7b7cc">Single or Multi-CLI launcher</text>
+      <text x="225" y="188" font-weight="700">Markdown viewer</text>
+      <text x="225" y="204" fill="#a7b7cc">GFM + native Mermaid SVG</text>
+      <text x="449" y="188" font-weight="700">Git review</text>
+      <text x="449" y="204" fill="#a7b7cc">IDE split diff + Git Graph</text>
+    </g>
+    <g font-family="monospace" font-size="11" text-anchor="end" fill="#9ec7ff">
+      <text x="641" y="145">plus-empty</text>
+      <text x="418" y="188">plus-viewer</text>
+      <text x="641" y="188">plus-diff</text>
+    </g>
+    <rect x="347" y="222" width="306" height="27" rx="6" fill="#173b3e" stroke="#38736e"/>
+    <circle cx="359" cy="235.5" r="3" fill="#77dfca"/>
+    <text x="370" y="240" font-size="12" font-weight="700">Floating Sub-agent Peek</text>
+    <text x="641" y="240" font-family="monospace" font-size="11" text-anchor="end" fill="#a9f1dd">plus-peek</text>
+
+    <!-- Bare right dock -->
+    <path d="M666 99 V260" stroke="#3b5473"/>
+    <text x="680" y="121" font-size="14" font-weight="700">IDE right panel stack</text>
+    <path d="M680 157 H870 M680 185 H870 M680 213 H870" stroke="#324761"/>
+    <g font-size="12">
+      <text x="680" y="147">Files</text>
+      <text x="680" y="175">Sessions</text>
+      <text x="680" y="203">Sub-agents</text>
+      <text x="680" y="231">Git changes</text>
+    </g>
+    <g font-family="monospace" font-size="11" text-anchor="end" fill="#9ec7ff">
+      <text x="870" y="147">plus-files</text>
+      <text x="870" y="175">plus-sessions</text>
+      <text x="870" y="203">plus-subagents</text>
+      <text x="870" y="231">plus-changes</text>
+    </g>
+
+    <!-- Status surface and daemon services -->
+    <rect x="16" y="272" width="868" height="25" rx="6" fill="#141e2c" stroke="#2c3b50"/>
+    <text x="29" y="289" font-family="monospace" font-size="12" fill="#9ec7ff">plus-status</text>
+    <text x="126" y="289" font-size="12" fill="#a7b7cc">Status bar · Machine and link latency · Workspace and agent status</text>
+
+    <rect x="16" y="309" width="868" height="75" rx="10" fill="#141e2c" stroke="#2c3b50"/>
+    <text x="29" y="330" font-family="monospace" font-size="12" fill="#9ec7ff">plus-daemon</text>
+    <text x="127" y="330" font-size="13" font-weight="700">Go companion service</text>
+    <path d="M190 339 V373 M364 339 V373 M538 339 V373 M711 339 V373" stroke="#2c3b50"/>
+    <g font-size="11.5" font-weight="700">
+      <text x="29" y="351">One-Herd P2P Mesh</text>
+      <text x="203" y="351">Session Indexer</text>
+      <text x="377" y="351">Out-of-Band Reviewer</text>
+      <text x="551" y="351">Live Model Discovery</text>
+      <text x="724" y="351">Collab Ledger &amp; MCP</text>
+    </g>
+    <g font-family="monospace" font-size="11" fill="#a7b7cc">
+      <text x="29" y="368">easytier-core --no-tun</text>
+      <text x="203" y="368">sessions</text>
+      <text x="377" y="368">hcreview</text>
+      <text x="551" y="368">climodels</text>
+      <text x="724" y="368">hccollab</text>
+    </g>
+  </g>
 </svg>
