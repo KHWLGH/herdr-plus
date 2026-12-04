@@ -257,8 +257,13 @@ func (s *Service) HCKeys(ctx context.Context, addr string, keys []string) error 
 }
 
 // HCList lists terminals via the persistent `hc connect` pipe.
-func (s *Service) HCList(ctx context.Context, all bool) ([]terminalInfo, error) {
+func (s *Service) HCList(ctx context.Context, all bool) ([]TerminalInfo, error) {
 	return s.hc.TerminalList(ctx, all)
+}
+
+// HCGet fetches metadata for a single terminal via the persistent `hc connect` pipe.
+func (s *Service) HCGet(ctx context.Context, addr string) (TerminalInfo, error) {
+	return s.hc.TerminalGet(ctx, addr)
 }
 
 // HCRun spawns a terminal via `terminal.run` over the persistent `hc connect` pipe.
@@ -359,7 +364,7 @@ func (s *Service) Review(ctx context.Context, opts Options) Result {
 		res.Parent = child.Parent
 	}
 
-	curStatus := extractStatusState(child.Status)
+	curStatus := ExtractStatusState(child.Status)
 	if child.State != "live" || (!opts.Force && curStatus != "blocked") {
 		s.clearAttempt(child.Address)
 		res.OK = true
@@ -533,7 +538,7 @@ func (s *Service) Review(ctx context.Context, opts Options) Result {
 
 	// Re-check status right before pressing keys to avoid racing with a manual approval
 	if latest, checkErr := s.hc.TerminalGet(runCtx, child.Address); checkErr == nil {
-		latestStatus := extractStatusState(latest.Status)
+		latestStatus := ExtractStatusState(latest.Status)
 		if latest.State != "live" || (!opts.Force && latestStatus != "blocked") {
 			s.clearAttempt(child.Address)
 			res.Decision = "skipped"
@@ -596,7 +601,7 @@ func (s *Service) Review(ctx context.Context, opts Options) Result {
 		case <-runCtx.Done():
 		}
 		if after, aErr := s.hc.TerminalGet(runCtx, child.Address); aErr == nil {
-			afterStatus = extractStatusState(after.Status)
+			afterStatus = ExtractStatusState(after.Status)
 			if after.State != "live" || afterStatus != "blocked" {
 				break
 			}
@@ -647,7 +652,7 @@ func (s *Service) markEscalated(addr, fp string) {
 	s.mu.Unlock()
 }
 
-func isManagedSubagent(t terminalInfo) bool {
+func isManagedSubagent(t TerminalInfo) bool {
 	if t.State != "live" {
 		return false
 	}
@@ -741,7 +746,7 @@ func (s *Service) StartWatcher(ctx context.Context) {
 			if firstSubagentCwd == "" && strings.TrimSpace(t.Cwd) != "" {
 				firstSubagentCwd = t.Cwd
 			}
-			status := extractStatusState(t.Status)
+			status := ExtractStatusState(t.Status)
 			if status != "blocked" {
 				delete(firstBlockedAt, t.Address)
 				s.clearAttempt(t.Address)

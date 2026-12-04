@@ -30,7 +30,7 @@ import {
   toSlash,
 } from "./shared/utils.js";
 import { tr } from "./shared/i18n.js";
-import { reviewBlockedSubagentInstant } from "./shared/cli-collab.js";
+import { reanchorPlannerTerminal, reviewBlockedSubagentInstant } from "./shared/cli-collab.js";
 
 function place(s, ps) {
   return effectiveSpaceFolder(s, ps);
@@ -323,6 +323,32 @@ function buildItems(p, git) {
                 icon: "archive",
                 cmd: "terminal.park",
                 args: { terminal: addr },
+              },
+            ]
+          : []),
+        ...(live && !parentAddr
+          ? [
+              {
+                label: tr("重锚协同上下文", "Re-anchor Collab Context"),
+                icon: "compass",
+                fn: () => {
+                  reanchorPlannerTerminal(addr).then((res) => {
+                    if (res?.ok) {
+                      notify({
+                        title: tr("已重锚协同上下文", "Re-anchored collab context"),
+                        body: termObj?.name || addr,
+                        level: "success",
+                        timeout: 2200,
+                      });
+                    } else {
+                      notify({
+                        title: tr("重锚失败", "Re-anchor failed"),
+                        body: String(res?.error || "failed"),
+                        level: "warning",
+                      });
+                    }
+                  });
+                },
               },
             ]
           : []),

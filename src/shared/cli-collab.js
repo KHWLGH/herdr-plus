@@ -6,16 +6,19 @@ import {
   daemonHcSend,
   ensureDaemonRunning,
   getCliModels,
+  getCollabBrief,
   postDaemonReview,
   postDaemonSpawn,
   prewarmReviewer,
+  syncCollabConfig,
+  syncCollabHooks,
   syncReviewerConfig,
 } from "./herd-client.js";
 import { tr } from "./i18n.js";
 
 export const COLLAB_ROLES_KEY = "plus.collab.roles";
 export const COLLAB_SKILL_SYNCED_KEY = "plus.collab.skillSyncedAt";
-export const COLLAB_SKILL_VERSION = 6;
+export const COLLAB_SKILL_VERSION = 7;
 export const COLLAB_SKILL_VER_KEY = "plus.collab.skillVersion";
 export const COLLAB_TPL_SYNCED_KEY = "plus.collab.templatesSyncedAt";
 export const COLLAB_TPL_SIG_KEY = "plus.collab.templatesSig";
@@ -121,7 +124,23 @@ function mapEffortForCli(cliKey, rawEffort) {
   return eff;
 }
 
-function stripConflictingFlags(argv, { stripModel = false, stripEffort = false, stripMode = false } = {}) {
+function flattenOneLine(str) {
+  return String(str ?? "")
+    .replace(/\r?\n+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function stripConflictingFlags(
+  argv,
+  {
+    stripModel = false,
+    stripEffort = false,
+    stripMode = false,
+    stripSystemPrompt = false,
+    stripSettings = false,
+  } = {},
+) {
   const out = [];
   for (let i = 0; i < argv.length; i++) {
     const a = String(argv[i] ?? "");
@@ -143,6 +162,25 @@ function stripConflictingFlags(argv, { stripModel = false, stripEffort = false, 
         continue;
       }
       if (/^(?:-c|--config)=model_reasoning_effort=/.test(a)) continue;
+    }
+    if (stripSystemPrompt) {
+      if (a === "--append-system-prompt") {
+        i++;
+        continue;
+      }
+      if (a.startsWith("--append-system-prompt=")) continue;
+      if ((a === "-c" || a === "--config") && i + 1 < argv.length && /^developer_instructions\s*=/.test(String(argv[i + 1] ?? "").trim())) {
+        i++;
+        continue;
+      }
+      if (/^(?:-c|--config)=developer_instructions=/.test(a)) continue;
+    }
+    if (stripSettings) {
+      if (a === "--settings") {
+        i++;
+        continue;
+      }
+      if (a.startsWith("--settings=")) continue;
     }
     if (stripMode) {
       if (
@@ -187,7 +225,12 @@ function stripConflictingFlags(argv, { stripModel = false, stripEffort = false, 
  * CLI launch adapter supporting per-role permissions, thinking effort, run mode, and per-role model overrides.
  * When `model` or `effort` is empty, respects the CLI tool's own default config.
  */
-export function resolveCliCommand(agentObj, role = "executor", model = "", { effort = "", mode = "" } = {}) {
+export function resolveCliCommand(
+  agentObj,
+  role = "executor",
+  model = "",
+  { effort = "", mode = "", systemPrompt = "", settingsFile = "" } = {},
+) {
   const key = normalizeCliKey(agentObj?.key || agentObj?.run?.[0] || "");
   const rawRun =
     Array.isArray(agentObj?.run) && agentObj.run.length
@@ -202,6 +245,8 @@ export function resolveCliCommand(agentObj, role = "executor", model = "", { eff
 
   const cleanModel = String(model ?? "").trim();
   const cleanEffort = mapEffortForCli(key, effort);
+  const cleanSystemPrompt = role === "planner" ? flattenOneLine(systemPrompt) : "";
+  const cleanSettingsFile = role === "planner" ? String(settingsFile ?? "").trim() : "";
   const explicitMode = String(mode ?? "").trim().toLowerCase();
   const effMode = role === "reviewer" ? "decision" : normalizeRunMode(role, explicitMode || "review");
   const shouldApplyMode = role === "reviewer" || role === "executor" || (role === "planner" && Boolean(explicitMode));
@@ -210,6 +255,8 @@ export function resolveCliCommand(agentObj, role = "executor", model = "", { eff
     stripModel: Boolean(cleanModel),
     stripEffort: Boolean(cleanEffort),
     stripMode: shouldApplyMode,
+    stripSystemPrompt: Boolean(cleanSystemPrompt),
+    stripSettings: Boolean(cleanSettingsFile),
   });
 
   if (key === "codex") {
@@ -218,6 +265,7 @@ export function resolveCliCommand(agentObj, role = "executor", model = "", { eff
       : [baseRun[0], "--no-daemon", ...baseRun.slice(1)];
     if (cleanModel) out.push("-m", cleanModel);
     if (cleanEffort) out.push("-c", `model_reasoning_effort=${cleanEffort}`);
+    if (cleanSystemPrompt) out.push("-c", `developer_instructions=${JSON.stringify(cleanSystemPrompt)}`);
     if (role === "reviewer") {
       out.push("-s", "read-only", "-a", "never");
     } else if (shouldApplyMode) {
@@ -234,6 +282,8 @@ export function resolveCliCommand(agentObj, role = "executor", model = "", { eff
     const out = [...baseRun];
     if (cleanModel) out.push("--model", cleanModel);
     if (cleanEffort) out.push("--effort", cleanEffort);
+    if (cleanSystemPrompt) out.push("--append-system-prompt", cleanSystemPrompt);
+    if (cleanSettingsFile) out.push("--settings", cleanSettingsFile);
     if (role === "reviewer") {
       out.push(
         "--permission-mode",
@@ -281,9 +331,9 @@ export function resolveCliCommand(agentObj, role = "executor", model = "", { eff
  */
 export function buildInteractiveLaunch(
   agentObj,
-  { role = "executor", model = "", effort = "", mode = "", task = "", singleLine = false } = {},
+  { role = "executor", model = "", effort = "", mode = "", task = "", singleLine = false, systemPrompt = "", settingsFile = "" } = {},
 ) {
-  const baseArgv = resolveCliCommand(agentObj, role, model, { effort, mode });
+  const baseArgv = resolveCliCommand(agentObj, role, model, { effort, mode, systemPrompt, settingsFile });
   let cleanTask = String(task ?? "").trim();
   if (!cleanTask) return { argv: baseArgv };
   const key = normalizeCliKey(agentObj?.key || baseArgv[0] || "");
@@ -396,6 +446,8 @@ export function getCollabRoles(installedAgents = []) {
   }
 
   const fastPath = obj.fastPath !== false;
+  const contextAnchor = obj.contextAnchor !== false;
+  const hooksOptOut = obj.hooksOptOut === true;
   const models = {
     planner: readRoleModelValue(obj, "planner"),
     executor: readRoleModelValue(obj, "executor"),
@@ -412,7 +464,48 @@ export function getCollabRoles(installedAgents = []) {
     reviewer: "decision",
   };
 
-  return { planner, executor, reviewer, reviewerEnabled, fastPath, models, efforts, modes };
+  return { planner, executor, reviewer, reviewerEnabled, fastPath, contextAnchor, hooksOptOut, models, efforts, modes };
+}
+
+export function buildCollabDaemonConfig(roles = null, installedAgents = []) {
+  const r = roles ?? getCollabRoles(installedAgents);
+  const findRun = (cliKey) => {
+    const hit = findInstalledAgent(installedAgents, cliKey);
+    return Array.isArray(hit?.run) && hit.run.length ? hit.run : undefined;
+  };
+  return {
+    planner: {
+      cli: normalizeCliKey(r.planner),
+      model: r.models?.planner || "",
+      effort: r.efforts?.planner || "",
+      mode: r.modes?.planner || "",
+      ...(findRun(r.planner) ? { run: findRun(r.planner) } : {}),
+    },
+    executor: {
+      cli: normalizeCliKey(r.executor),
+      model: r.models?.executor || "",
+      effort: r.efforts?.executor || "",
+      mode: r.modes?.executor || "review",
+      ...(findRun(r.executor) ? { run: findRun(r.executor) } : {}),
+    },
+    reviewer: {
+      cli: normalizeCliKey(r.reviewer),
+      model: r.models?.reviewer || "",
+      effort: r.efforts?.reviewer || "",
+      mode: "decision",
+      ...(findRun(r.reviewer) ? { run: findRun(r.reviewer) } : {}),
+    },
+    reviewer_enabled: r.reviewerEnabled !== false,
+    anchor: {
+      enabled: r.contextAnchor !== false,
+      min_steps: 14,
+      step_stride: 16,
+      min_turns: 5,
+      turn_stride: 4,
+      cooldown_sec: 90,
+      compact_anchor: true,
+    },
+  };
 }
 
 export function setCollabRoles(patch) {
@@ -458,6 +551,7 @@ export function setCollabRoles(patch) {
     effort: resolved.efforts.reviewer || "",
     fast_path: resolved.fastPath,
   }).catch(() => {});
+  syncCollabConfig(buildCollabDaemonConfig(resolved)).catch(() => {});
 
   return resolved;
 }
@@ -667,6 +761,10 @@ export function buildHerdrCollabSkillMd({
   reviewerEnabled = true,
   windows = isWindows(),
 } = {}) {
+  const pd = windows ? '& "$env:USERPROFILE\\.herdr\\bin\\plus-daemon.exe"' : '"$HOME/.herdr/bin/plus-daemon"';
+  const execCollabWin = `& "$env:USERPROFILE\\.herdr\\bin\\plus-daemon.exe" collab spawn executor --name <short-slug> "<single-line task>"`;
+  const revCollabWin = `& "$env:USERPROFILE\\.herdr\\bin\\plus-daemon.exe" collab spawn reviewer --name <short-slug> "<single-line task>"`;
+  const execCollabUnix = `"$HOME/.herdr/bin/plus-daemon" collab spawn executor --name <short-slug> "<single-line task>"`;
   const execCmdWin = buildDirectRoleLaunchHint(executorAgent ?? { key: "codex", run: ["codex", "--no-daemon"] }, "executor", {
     model: executorModel,
     effort: executorEffort,
@@ -702,43 +800,45 @@ export function buildHerdrCollabSkillMd({
     "When running inside a Herdr terminal (Windows PowerShell: `$env:HC_TERMINAL_ID`; Unix/macOS: `$HC_TERMINAL_ID`), you can act as **Planner** and delegate bounded work to CLI-bound sub-agents via `hc` while the **Reviewer** automatically handles blocked approval gates out-of-band.",
     "",
     "## Available Roles",
-    "- `executor`: Implementation & verification worker CLI (configured for automatic workspace execution with optional per-role model override).",
+    "- `executor`: Implementation & verification worker CLI (automatically resolves your latest configured CLI, model, effort, and sandbox mode).",
     ...(reviewerEnabled
-      ? ["- `reviewer` *(enabled by default)*: Independent Reviewer CLI — handles fast-path + warm out-of-band approval gating when workers block, and can also be spawned read-only (`--label role=reviewer`) to review git diffs/changes."]
+      ? ["- `reviewer` *(enabled by default)*: Independent Reviewer CLI — handles fast-path + warm out-of-band approval gating when workers block, and can also be spawned read-only (`collab spawn reviewer`) to review git diffs/changes."]
       : ["- `reviewer` *(currently disabled in settings)*: Independent read-only approval & diff Reviewer CLI."]),
-    "- Run `hc templates --json` to inspect configured templates (on Windows, prefer `plus-daemon spawn` / direct `-- <cli>` argv rather than template names when `sh` is absent).",
     "",
     "## Critical Reliability Rules (Learned from Production Runs)",
-    "1. **Theme-Matched Sub-Agent Spawning (`plus-daemon spawn` preferred, `hc run --bg` fallback)**:",
-    "   - Always prefer `plus-daemon spawn` over raw `hc run --bg`: it passes Herdr's live light/dark terminal palette, suppresses disruptive `<hc>` parent notes (`--no-notify`), and links `--parent $HC_TERMINAL_ID`:",
+    "1. **Live-Config Sub-Agent Spawning (`plus-daemon collab spawn` preferred, `plus-daemon spawn` / `hc run --bg` remote fallback)**:",
+    "   - Always prefer `plus-daemon collab spawn`: it reads live configured roles/models from `plus-daemon`, matches Herdr's light/dark theme, auto-offloads long/multiline tasks to spec files, sets `--no-notify --label auto_review=reviewer`, and links `--parent $HC_TERMINAL_ID`:",
+    "     ```powershell",
+    `     ${execCollabWin}`,
+    ...(reviewerEnabled ? [`     # Reviewer (read-only diff/quality review):`, `     ${revCollabWin}`] : []),
+    "     ```",
+    "   - On macOS/Linux (or local Unix hosts):",
+    "     ```sh",
+    `     ${execCollabUnix}`,
+    "     ```",
+    "   - Direct `plus-daemon spawn` / remote fallback (when on a remote SSH host without local daemon):",
     "     ```powershell",
     `     ${execCmdWin}`,
-    ...(revCmdWin ? [`     # Reviewer (read-only diff/quality review):`, `     ${revCmdWin}`] : []),
+    ...(revCmdWin ? [`     ${revCmdWin}`] : []),
     "     ```",
-    "   - On macOS/Linux (or remote Unix hosts):",
-    "     ```sh",
-    `     ${execCmdUnix}`,
-    "     ```",
-    "   - If `plus-daemon` is absent on a remote host, fall back to `hc run --bg --no-notify --name <slug> --cwd <repo> --label role=executor --label auto_review=reviewer -- <cli-argv> \"<single-line task>\"`.",
-    "2. **Always Use Short Single-Line Launch & Follow-up Prompts (< 350 chars, ZERO line breaks)**:",
-    "   - Windows `.cmd`/`.bat` CLI wrappers (`codex.cmd`, `claude.cmd`) **reject any argument containing newlines** (`can't take an argument with a line break`).",
-    "   - Large inline pastes (> ~800 chars) into `hc send` can fold into an unsubmitted `[Pasted Content ...]` draft in TUI composers (returning `{\"started\":false,\"status\":\"idle\"}`).",
-    "   - **Best Practice**: For multi-step or multi-file tasks, write the detailed specification to a scratch/temp markdown file first, then dispatch a short 1-line pointer:",
-    '     `"Read and execute <abs-spec-path>. Stay strictly within the listed files, run <verify-cmd>, do not spawn sub-agents, and output a concise final summary."`',
+    "     Unix fallback: `" + execCmdUnix + "` or `hc run --bg --no-notify --name <slug> --cwd <repo> --label role=executor --label auto_review=reviewer -- <cli-argv> \"<single-line task>\"`.",
+    "2. **Always Use Short Single-Line Prompts (< 350 chars, ZERO line breaks) or `--spec <file>`**:",
+    "   - Windows `.cmd`/`.bat` CLI wrappers reject arguments containing newlines, and large inline pastes (> ~800 chars) into `hc send` can fold into an unsubmitted draft.",
+    "   - Pass `--spec <abs-spec-path>` to `collab spawn`, or pass a 1-line pointer (`\"Read and execute <abs-spec-path>. Stay strictly within the listed files, run <verify-cmd>, do not spawn sub-agents, and output a concise final summary.\"`).",
     "3. **Do NOT Require Sandboxed Workers to Run `hc send` on Completion**:",
-    "   - Sandboxed CLIs (such as Codex workspace-write sandbox) cannot access `hc.exe` outside the repo and will stall on an approval dialog (`status: blocked`) if told to run `hc send`.",
-    "   - Instead, tell workers to output a concise final summary directly in their response and end their turn. `hc wait --children any` automatically wakes up when a child transitions to `done`, `blocked`, or `error`, and you inspect output with `hc read --lines 80 <name>`.",
-    "4. **Event-Driven Wait Loop (`--children any`) & Daemon-Managed Reviewer**:",
-    "   - **Always wait with `--children any` in a loop** (NOT `--children all`) until all workers finish, so you react immediately whenever ANY child hits `done`, `error`, or an escalated `blocked`:",
+    "   - Sandboxed CLIs cannot access `hc.exe` outside the repo and will stall on an approval dialog if told to run `hc send`. Let workers output a concise final summary directly and end their turn.",
+    "4. **Event-Driven Wait Loop (`--children any`) & Compact Read**:",
+    "   - **Always wait with `--children any` in a loop** (NOT `--children all`) until all workers finish:",
     "     ```powershell",
     "     hc wait --children any --timeout 300",
     "     ```",
-    "   - `plus-daemon` continuously watches `hc connect` events (`events.subscribe`) and resolves blocked sub-agents via deterministic fast-path (<20ms) + warm persistent Reviewer worker (zero session bloat, bounded context). Only high-risk or repeated-unblock prompts escalate to human confirmation.",
+    `   - Inspect finished output concisely without flooding Planner context using \`${pd} collab read <name>\` (ANSI-stripped & bounded; fallback \`hc read --lines 80 <name>\`).`,
+    `   - After long conversations or compaction, refresh your live role bindings and active worker list anytime with \`${pd} collab brief\`.`,
     "5. **Follow-up & Draft Recovery (`hc send --json`)**:",
     "   ```powershell",
     '   hc send --json <name> "Read and apply the 2 follow-up fixes in <spec-path>, run tests, and summarize."',
     "   ```",
-    "   - Check the JSON response: if `\"started\": false`, press Enter once with `hc keys <name> enter` and re-check `hc read --lines 30 <name>`. Clean up finished workers with `" + (windows ? "hc kill <name>; hc rm <name>" : "hc kill <name> && hc rm <name>") + "`.",
+    "   - Check the JSON response: if `\"started\": false`, press Enter once with `hc keys <name> enter` and re-check `collab read <name>`. Clean up finished workers with `" + (windows ? "hc kill <name>; hc rm <name>" : "hc kill <name> && hc rm <name>") + "`.",
     "6. **Modern Shell Standard (PowerShell 7 `pwsh` / Herdr `hc`, No PowerShell 5.1)**:",
     windows
       ? "   - On Windows, prefer **PowerShell 7 (`pwsh`)** or Herdr `hc` terminals; do NOT invoke legacy `powershell.exe` (5.1)."
@@ -1003,6 +1103,37 @@ export async function checkCliCollabSkills({ on = null } = {}) {
   return { claude: false, agents: false };
 }
 
+export function buildPlannerSystemPrompt({
+  executorName = "Executor",
+  reviewerName = null,
+  executorModel = "",
+  reviewerModel = "",
+  reviewerEnabled = true,
+  windows = isWindows(),
+  remote = false,
+} = {}) {
+  const execDesc = executorModel ? `${executorName} (${executorModel})` : executorName;
+  const revDesc = reviewerName ? (reviewerModel ? `${reviewerName} (${reviewerModel})` : reviewerName) : "";
+  const pd = windows ? '& "$env:USERPROFILE\\.herdr\\bin\\plus-daemon.exe"' : '"$HOME/.herdr/bin/plus-daemon"';
+  const cleanup = windows ? "hc kill <name>; hc rm <name>" : "hc kill <name> && hc rm <name>";
+  const spawnCmd = remote
+    ? "hc run --bg --no-notify --name <slug> --label role=executor --label auto_review=reviewer"
+    : `${pd} collab spawn executor --name <slug> <1-line-task>`;
+  const readCmd = remote ? "hc read --lines 80 <name>" : `${pd} collab read <name>`;
+  return flattenOneLine(
+    [
+      "You are the Planner inside a Herdr terminal.",
+      `Delegate code edits/verification to Executor (${execDesc})${reviewerEnabled && revDesc ? ` and read-only diff audits to Reviewer (${revDesc})` : ""}.`,
+      `Spawn: ${spawnCmd} (or --spec <file> for long specs).`,
+      "Wait in a loop with hc wait --children any --timeout 300 (never --children all).",
+      `Read results with ${readCmd}; do not instruct sandboxed workers to run hc send; clean up finished workers with ${cleanup}.`,
+      windows ? "On Windows use pwsh or Herdr terminals, never legacy powershell.exe 5.1." : "",
+    ]
+      .filter(Boolean)
+      .join(" "),
+  );
+}
+
 export function buildPlannerBootstrapTask({
   userTask = "",
   executorAgent = null,
@@ -1021,21 +1152,8 @@ export function buildPlannerBootstrapTask({
   const win = !machine && isWindows();
   const termVar = win ? "$env:HC_TERMINAL_ID" : "$HC_TERMINAL_ID";
   const cleanupCmd = win ? "hc kill <name>; hc rm <name>" : "hc kill <name> && hc rm <name>";
+  const pd = win ? '& "$env:USERPROFILE\\.herdr\\bin\\plus-daemon.exe"' : '"$HOME/.herdr/bin/plus-daemon"';
   const cwdHint = folder ? ` --cwd "${folder.replace(/"/g, '\\"')}"` : "";
-  const execLaunch = buildDirectRoleLaunchHint(
-    executorAgent ?? { key: executorName, run: null },
-    "executor",
-    { model: executorModel, effort: executorEffort, mode: executorMode, cwdHint, windows: win },
-  );
-  const revLaunch = reviewerEnabled && reviewerName
-    ? buildDirectRoleLaunchHint(reviewerAgent ?? { key: reviewerName, run: null }, "reviewer", {
-        model: reviewerModel,
-        effort: reviewerEffort,
-        mode: "decision",
-        cwdHint,
-        windows: win,
-      })
-    : null;
 
   const execDesc = executorModel ? `${executorName} (${executorModel})` : executorName;
   const revDesc = reviewerName ? (reviewerModel ? `${reviewerName} (${reviewerModel})` : reviewerName) : "";
@@ -1043,24 +1161,52 @@ export function buildPlannerBootstrapTask({
   const lines = [
     "[Herdr Multi-CLI Planner Mode]",
     `You are acting as the **Planner** in Herdr terminal ${termVar}.`,
-    `- Executor CLI: ${execDesc} (auto-executes workspace edits & verification).`,
-    ...(reviewerEnabled && revDesc
-      ? [`- Reviewer CLI: ${revDesc} (enabled by default — handles instant daemon-backed approval review + optional read-only diff/code review).`]
-      : []),
-    "- Spawn background workers (uses plus-daemon spawn to match Herdr's live light/dark terminal theme):",
-    `  \`${execLaunch}\``,
-    ...(revLaunch ? [`  (Reviewer sub-agent for read-only diff review: \`${revLaunch}\`)`] : []),
-    "- Reliability & Auto-Review Rules:",
-    "  1. Keep every spawn task and `hc send` message **short & single-line (< 350 chars, zero newlines)**. For detailed/multi-file specs, write a scratch markdown file first and pass a 1-line pointer (`\"Read and execute <spec-path>. Stay strictly within the listed files, run <verify-cmd>, do not spawn sub-agents, and output a concise summary.\"`).",
-    "  2. Do NOT tell sandboxed workers (e.g. Codex) to run `hc send` on completion — let them output a concise final summary and end their turn. Wait in a loop with **`hc wait --children any --timeout 300`** (NOT `--children all`) until all workers finish.",
-    "  3. **Daemon-Managed Out-of-Band Reviewer (Zero Planner Interruption)**: Sub-agents spawned with `--no-notify --label auto_review=reviewer` never inject `<hc>` notes into your input; `plus-daemon` continuously watches `events.subscribe`, resolves safe prompts via deterministic fast-path (<20ms) and complex prompts via a warm Reviewer worker (zero session bloat, bounded context). If `hc wait --children any` wakes you on an escalated `blocked` child, inspect with `hc read --lines 40 <child>` and ask the human user if truly destructive.",
-    "  4. Inspect finished results with `hc read --lines 80 <name>`. For follow-ups use `hc send --json <name> \"<short 1-line msg>\"`: if `started` is `false`, submit with `hc keys <name> enter`. Clean up accepted workers with `" + cleanupCmd + "`.",
-    ...(win
-      ? [
-          "  5. Shell standard on Windows: use PowerShell 7 (`pwsh`) or Herdr `hc` terminals (never invoke legacy `powershell.exe` 5.1); remind sub-agents to use `pwsh` / Herdr tools rather than Windows PowerShell 5.1.",
-        ]
-      : []),
+    `- Executor: ${execDesc} | Reviewer: ${reviewerEnabled && revDesc ? `${revDesc} (auto-gate ON)` : "disabled"}.`,
   ];
+
+  if (!machine) {
+    lines.push(
+      `- Spawn Executor (live config + theme-matched): \`${pd} collab spawn executor --name <slug> "<1-line task>"\` (or \`--spec <abs-spec-path>\` for multi-file specs).`,
+    );
+    if (reviewerEnabled && revDesc) {
+      lines.push(`- Spawn Reviewer (read-only diff audit): \`${pd} collab spawn reviewer --name <slug> "<1-line task>"\`.`);
+    }
+    lines.push(
+      "- Wait & Inspect: run `hc wait --children any --timeout 300` in a loop (never `--children all`), inspect with `" +
+        pd +
+        " collab read <name>` (compact ANSI-stripped output), and refresh live roles anytime with `" +
+        pd +
+        " collab brief`.",
+    );
+  } else {
+    const execLaunch = buildDirectRoleLaunchHint(
+      executorAgent ?? { key: executorName, run: null },
+      "executor",
+      { model: executorModel, effort: executorEffort, mode: executorMode, cwdHint, windows: win },
+    );
+    const revLaunch = reviewerEnabled && reviewerName
+      ? buildDirectRoleLaunchHint(reviewerAgent ?? { key: reviewerName, run: null }, "reviewer", {
+          model: reviewerModel,
+          effort: reviewerEffort,
+          mode: "decision",
+          cwdHint,
+          windows: win,
+        })
+      : null;
+    lines.push(
+      `- Spawn Executor: \`${execLaunch}\``,
+      ...(revLaunch ? [`- Spawn Reviewer: \`${revLaunch}\``] : []),
+      "- Wait & Inspect: loop `hc wait --children any --timeout 300` (never `--children all`) and inspect with `hc read --lines 80 <name>`.",
+    );
+  }
+
+  lines.push(
+    "- Guardrails: keep inline prompts single-line (< 350 chars, zero newlines; use `--spec` or a scratch markdown file for complex specs), do NOT tell sandboxed workers to run `hc send`, follow up with `hc send --json <name> \"<1-line msg>\"` (`hc keys <name> enter` if `started: false`), and clean up with `" +
+      cleanupCmd +
+      "`." +
+      (win ? " On Windows, use `pwsh` or Herdr terminals (never `powershell.exe` 5.1)." : ""),
+  );
+
   const cleanTask = String(userTask ?? "").trim();
   if (cleanTask) {
     lines.push("", "User Task:", cleanTask);
@@ -1102,24 +1248,37 @@ export async function launchPlannerTab({
 
   const execAg = findInstalledAgent(installed, roles.executor) ?? plannerAg;
   const revAg = roles.reviewer ? findInstalledAgent(installed, roles.reviewer) : null;
+  const plannerCliKey = normalizeCliKey(plannerAg.key);
+  let claudeSettingsPath = "";
 
   if (!targetMachine) {
-    ensureDaemonRunning()
-      .then((ok) => {
-        if (ok) {
-          syncReviewerConfig({
-            enabled: roles.reviewerEnabled,
-            cli: normalizeCliKey(roles.reviewer),
-            model: roles.models?.reviewer || "",
-            effort: roles.efforts?.reviewer || "",
-            fast_path: roles.fastPath,
-          }).catch(() => {});
-          if (roles.reviewerEnabled) {
-            prewarmReviewer(targetFolder).catch(() => {});
+    try {
+      const ok = await ensureDaemonRunning();
+      if (ok) {
+        syncReviewerConfig({
+          enabled: roles.reviewerEnabled,
+          cli: normalizeCliKey(roles.reviewer),
+          model: roles.models?.reviewer || "",
+          effort: roles.efforts?.reviewer || "",
+          fast_path: roles.fastPath,
+        }).catch(() => {});
+        syncCollabConfig(buildCollabDaemonConfig(roles, installed)).catch(() => {});
+        if (roles.reviewerEnabled) {
+          prewarmReviewer(targetFolder).catch(() => {});
+        }
+        if (roles.contextAnchor !== false) {
+          const targets = ["claude-session"];
+          if (!roles.hooksOptOut) {
+            if (plannerCliKey === "antigravity") targets.push("agy");
+            else if (plannerCliKey === "codex") targets.push("codex");
+          }
+          const hookSt = await syncCollabHooks(targets).catch(() => null);
+          if (plannerCliKey === "claude" && hookSt?.claude_session_path) {
+            claudeSettingsPath = hookSt.claude_session_path;
           }
         }
-      })
-      .catch(() => {});
+      }
+    } catch {}
   }
 
   try {
@@ -1135,6 +1294,16 @@ export async function launchPlannerTab({
       timeout: 3500,
     });
   }
+
+  const systemPrompt = buildPlannerSystemPrompt({
+    executorName: execAg?.name || roles.executor,
+    reviewerName: revAg ? revAg.name || roles.reviewer : null,
+    executorModel: roles.models?.executor || "",
+    reviewerModel: roles.models?.reviewer || "",
+    reviewerEnabled: roles.reviewerEnabled,
+    windows: !targetMachine && isWindows(),
+    remote: Boolean(targetMachine),
+  });
 
   const task = buildPlannerBootstrapTask({
     userTask,
@@ -1157,6 +1326,8 @@ export async function launchPlannerTab({
     effort: roles.efforts?.planner || "",
     mode: roles.modes?.planner || "review",
     task,
+    systemPrompt,
+    settingsFile: plannerCliKey === "claude" ? claudeSettingsPath : "",
   });
 
   const modelSuffix = roles.models?.planner ? ` · ${formatModelShortLabel(plannerAg.key, roles.models.planner)}` : "";
@@ -1168,6 +1339,28 @@ export async function launchPlannerTab({
   });
 
   return { ok: true, planner: plannerAg, executor: execAg, reviewer: revAg };
+}
+
+export async function reanchorPlannerTerminal(addr, { installedAgents = [] } = {}) {
+  const cleanAddr = String(addr ?? "").trim();
+  if (!cleanAddr) return { ok: false, error: "missing-terminal" };
+  let text = "";
+  try {
+    const res = await getCollabBrief(cleanAddr, false);
+    if (res?.ok && res.brief) {
+      text = String(res.brief).trim();
+    }
+  } catch {}
+  if (!text) {
+    const roles = getCollabRoles(installedAgents);
+    const execDesc = roles.models?.executor ? `${roles.executor}(${roles.models.executor})` : roles.executor;
+    const revDesc = roles.models?.reviewer ? `${roles.reviewer}(${roles.models.reviewer})` : roles.reviewer;
+    const win = isWindows();
+    const pd = win ? '& "$env:USERPROFILE\\.herdr\\bin\\plus-daemon.exe"' : '"$HOME/.herdr/bin/plus-daemon"';
+    const cleanup = win ? "hc kill <name>; hc rm <name>" : "hc kill <name> && hc rm <name>";
+    text = `[Herdr Planner Context] Terminal ${cleanAddr} | Role: Planner. Live roles: executor=${execDesc}, reviewer=${revDesc} (${roles.reviewerEnabled ? "auto-gate ON" : "OFF"}). Spawn: ${pd} collab spawn executor --name <slug> "<1-line task>" | Wait: hc wait --children any --timeout 300 | Read: ${pd} collab read <name> | Cleanup: ${cleanup}. Do not instruct sandboxed workers to run hc send.`;
+  }
+  return await sendMessageToTerminal(cleanAddr, text);
 }
 
 export function sanitizeHcName(raw, prefix = "exec") {

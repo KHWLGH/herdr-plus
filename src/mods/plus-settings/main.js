@@ -29,7 +29,7 @@ import * as herdrMod from "herdr";
 import { getLang, isEn, setLang, tr } from "./shared/i18n.js";
 import { backoffMultiplier, isWindowVisible } from "./shared/perf-guard.js";
 import { withAlpha } from "./shared/utils.js";
-import { getReviewerStatus, resetReviewerWorker } from "./shared/herd-client.js";
+import { getCollabHooksStatus, getReviewerStatus, removeCollabHooks, resetReviewerWorker, syncCollabHooks } from "./shared/herd-client.js";
 import {
   checkCliCollabSkills,
   findInstalledAgent,
@@ -175,7 +175,9 @@ export default class PlusSettings extends View {
     this.wslListError = null;
     this.installedClis = (shared("new-menu.agents")?.[""] ?? []).filter((a) => a.installed);
     this.collabSkills = { claude: false, agents: false };
+    this.collabHooks = null;
     this.collabBusy = false;
+    this.hooksBusy = false;
     this.modelsLoading = false;
     this.reviewerStatus = null;
     this.collabGuard = createPopupToggleGuard();
@@ -304,6 +306,9 @@ export default class PlusSettings extends View {
     } catch {}
     try {
       this.reviewerStatus = await getReviewerStatus();
+    } catch {}
+    try {
+      this.collabHooks = await getCollabHooksStatus();
     } catch {}
   }
 
@@ -743,6 +748,18 @@ export default class PlusSettings extends View {
     const reviewerEngineRows = [
       this.row(
         t,
+        tr("长上下文协同锚定", "Long-Context Collab Anchor"),
+        tr(
+          "仅在规划者（Planner）模式且发生压缩或上下文较长时轻量注入当前角色与子体状态；短会话与普通终端完全零打扰。",
+          "Only in Planner mode after compaction or long context, injects a compact collab anchor & live worker status; silent on short sessions and normal tabs.",
+        ),
+        this.toggle(t, "st-col-anchor", roles.contextAnchor !== false, (_e, cx) => {
+          setCollabRoles({ contextAnchor: !(roles.contextAnchor !== false) });
+          cx.notify();
+        }),
+      ),
+      this.row(
+        t,
         tr("确定性快路径（安全操作秒批）", "Deterministic Fast-Path"),
         tr("在调用模型前先以规则引擎 <20ms 处理工作区信任、只读/测试白名单及高危命令升级。", "Handles workspace trust, safe read/test commands, and dangerous blacklists in <20ms before invoking the Reviewer LLM."),
         this.toggle(t, "st-rev-fastpath", roles.fastPath, (_e, cx) => {
@@ -831,6 +848,71 @@ export default class PlusSettings extends View {
             });
           },
         ),
+      ),
+      this.row(
+        t,
+        tr("CLI 生命周期 Hook（防长上下文遗忘）", "CLI Lifecycle Hooks (Anti-Drift)"),
+        tr(
+          `Claude: 会话级免改全局配置 · Agy: ${this.collabHooks?.agy_installed ? "已安装" : "未安装"} · Codex: ${this.collabHooks?.codex_installed ? "已安装" : "未安装"}（普通会话 <10ms 空返回）。`,
+          `Claude: session-only (no global edit) · Agy: ${this.collabHooks?.agy_installed ? "Installed" : "Not installed"} · Codex: ${this.collabHooks?.codex_installed ? "Installed" : "Not installed"} (<10ms no-op outside Planner).`,
+        ),
+        h_flex()
+          .gap(6)
+          .items_center()
+          .child(
+            this.button(
+              t,
+              "st-hooks-sync",
+              this.hooksBusy ? tr("处理中…", "Working…") : tr("同步 Hook", "Sync Hooks"),
+              (_e, cx) => {
+                if (this.hooksBusy) return;
+                this.hooksBusy = true;
+                cx.notify();
+                cx.spawn(async (cx) => {
+                  try {
+                    setCollabRoles({ hooksOptOut: false });
+                    const st = await syncCollabHooks(["claude-session", "agy", "codex"]);
+                    if (st) this.collabHooks = st;
+                    notify({
+                      title: st ? tr("CLI 协同 Hook 已同步", "CLI Collab Hooks synced") : tr("plus-daemon 未运行", "plus-daemon unavailable"),
+                      level: st ? "success" : "warning",
+                      timeout: 2400,
+                    });
+                  } finally {
+                    this.hooksBusy = false;
+                    cx.notify();
+                  }
+                });
+              },
+            ),
+          )
+          .child(
+            this.button(
+              t,
+              "st-hooks-rm",
+              tr("移除 Hook", "Remove Hooks"),
+              (_e, cx) => {
+                if (this.hooksBusy) return;
+                this.hooksBusy = true;
+                cx.notify();
+                cx.spawn(async (cx) => {
+                  try {
+                    setCollabRoles({ hooksOptOut: true });
+                    const st = await removeCollabHooks(["agy", "codex"]);
+                    if (st) this.collabHooks = st;
+                    notify({
+                      title: st ? tr("已移除 Agy/Codex 全局 Hook", "Removed Agy/Codex global hooks") : tr("plus-daemon 未运行", "plus-daemon unavailable"),
+                      level: st ? "info" : "warning",
+                      timeout: 2400,
+                    });
+                  } finally {
+                    this.hooksBusy = false;
+                    cx.notify();
+                  }
+                });
+              },
+            ),
+          ),
       ),
     ];
     return v_flex().w_full().gap(26)

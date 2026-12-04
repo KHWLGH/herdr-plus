@@ -57,19 +57,22 @@ type Result struct {
 	ElapsedMs      int64    `json:"elapsed_ms"`
 }
 
-type terminalInfo struct {
+// TerminalInfo holds terminal metadata returned by `hc connect` (`terminal.list` / `terminal.get`).
+type TerminalInfo struct {
 	Address  string            `json:"address"`
 	Name     string            `json:"name"`
 	Template string            `json:"template"`
 	Cwd      string            `json:"cwd"`
 	Parent   string            `json:"parent"`
 	State    string            `json:"state"`
+	Turn     int               `json:"turn,omitempty"`
 	Argv     []string          `json:"argv"`
 	Labels   map[string]string `json:"labels"`
 	Status   any               `json:"status"`
 }
 
-func extractStatusState(raw any) string {
+// ExtractStatusState normalizes the terminal status state string from `hc` JSON payloads.
+func ExtractStatusState(raw any) string {
 	switch v := raw.(type) {
 	case string:
 		return strings.ToLower(strings.TrimSpace(v))
@@ -326,7 +329,7 @@ func ParseArgs(args []string) (Options, error) {
 }
 
 // BuildReviewPrompt constructs a concise, high-signal security & scope review prompt for the Reviewer CLI.
-func BuildReviewPrompt(child terminalInfo, childScreen string, parentScreen string) string {
+func BuildReviewPrompt(child TerminalInfo, childScreen string, parentScreen string) string {
 	var b strings.Builder
 	b.WriteString("[herdr-reviewer] You are the independent approval Reviewer for a Herdr background sub-agent.\n")
 	b.WriteString("Do NOT call any tools or run any commands. Read the context below and reply ONLY with one raw JSON object (no markdown fences, no extra prose).\n\n")

@@ -199,13 +199,13 @@ func (c *HCClient) Call(ctx context.Context, method string, params any) (json.Ra
 }
 
 // TerminalList fetches all live (or all) terminals via `terminal.list`.
-func (c *HCClient) TerminalList(ctx context.Context, all bool) ([]terminalInfo, error) {
+func (c *HCClient) TerminalList(ctx context.Context, all bool) ([]TerminalInfo, error) {
 	raw, err := c.Call(ctx, "terminal.list", map[string]any{"all": all})
 	if err != nil {
 		return nil, err
 	}
 	var out struct {
-		Terminals []terminalInfo `json:"terminals"`
+		Terminals []TerminalInfo `json:"terminals"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, err
@@ -214,14 +214,14 @@ func (c *HCClient) TerminalList(ctx context.Context, all bool) ([]terminalInfo, 
 }
 
 // TerminalGet fetches metadata for a single terminal via `terminal.get`.
-func (c *HCClient) TerminalGet(ctx context.Context, addr string) (terminalInfo, error) {
+func (c *HCClient) TerminalGet(ctx context.Context, addr string) (TerminalInfo, error) {
 	raw, err := c.Call(ctx, "terminal.get", map[string]any{"terminal": addr})
 	if err != nil {
-		return terminalInfo{}, err
+		return TerminalInfo{}, err
 	}
-	var info terminalInfo
+	var info TerminalInfo
 	if err := json.Unmarshal(raw, &info); err != nil {
-		return terminalInfo{}, err
+		return TerminalInfo{}, err
 	}
 	return info, nil
 }

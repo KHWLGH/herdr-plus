@@ -3,6 +3,7 @@ package sessions
 import (
 	"bufio"
 	"bytes"
+	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
@@ -87,6 +88,273 @@ type ListResult struct {
 	Sessions []SessionSummary    `json:"sessions"`
 	Scanned  int                 `json:"scanned"`
 	TookMs   int64               `json:"took_ms"`
+}
+
+const maxSummaryEntries = 2000
+const maxAgentFiles = 300
+
+type fileVersion struct {
+	mtime time.Time
+	size  int64
+}
+
+func versionOf(info os.FileInfo) fileVersion {
+	return fileVersion{mtime: info.ModTime(), size: info.Size()}
+}
+
+type summaryVersion struct {
+	file, annotation       fileVersion
+	project, display, name string
+	annotationPath         string
+	hintTimestamp          int64
+	archived               bool
+}
+
+type summaryKey struct {
+	agent AgentKind
+	path  string
+	id    string
+}
+
+func canonicalSessionPath(path string) string {
+	if path == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	path = filepath.Clean(path)
+	if runtime.GOOS == "windows" {
+		path = strings.ToLower(path)
+	}
+	return path
+}
+
+type summaryEntry struct {
+	key     summaryKey
+	version summaryVersion
+	summary SessionSummary
+}
+
+var summaryCache = struct {
+	sync.RWMutex
+	entries    map[summaryKey]*list.Element
+	lru        list.List
+	generation uint64
+}{entries: make(map[summaryKey]*list.Element)}
+
+func summaryGeneration() uint64 {
+	summaryCache.RLock()
+	defer summaryCache.RUnlock()
+	return summaryCache.generation
+}
+
+// InvalidateCache clears cached summaries and auxiliary file metadata.
+func InvalidateCache() {
+	summaryCache.Lock()
+	summaryCache.generation++
+	clear(summaryCache.entries)
+	summaryCache.lru.Init()
+	summaryCache.Unlock()
+	claudeHistory.clear()
+	codexIndex.clear()
+	antigravityHistory.clear()
+	reviewerSessions.clear()
+}
+
+func evictSession(agent AgentKind, id, path string) {
+	path = canonicalSessionPath(path)
+	summaryCache.Lock()
+	defer summaryCache.Unlock()
+	summaryCache.generation++ // An in-flight parser may still hold a version of the deleted file.
+	for key, elem := range summaryCache.entries {
+		entry := elem.Value.(summaryEntry)
+		if key.agent == agent && ((id != "" && entry.summary.ID == id) ||
+			(path != "" && key.path == path && (key.id == "" || id == key.id))) {
+			delete(summaryCache.entries, key)
+			summaryCache.lru.Remove(elem)
+		}
+	}
+}
+
+func rememberSummary(entry summaryEntry, generation uint64) {
+	summaryCache.Lock()
+	defer summaryCache.Unlock()
+	if generation != summaryCache.generation {
+		return
+	}
+	if elem := summaryCache.entries[entry.key]; elem != nil {
+		elem.Value = entry
+		summaryCache.lru.MoveToFront(elem)
+		return
+	}
+	summaryCache.entries[entry.key] = summaryCache.lru.PushFront(entry)
+	if summaryCache.lru.Len() > maxSummaryEntries {
+		oldest := summaryCache.lru.Back()
+		delete(summaryCache.entries, oldest.Value.(summaryEntry).key)
+		summaryCache.lru.Remove(oldest)
+	}
+}
+
+func findCachedSummary(agent AgentKind, id, path string) (SessionSummary, bool) {
+	path = canonicalSessionPath(path)
+	summaryCache.RLock()
+	defer summaryCache.RUnlock()
+	if path != "" {
+		elem := summaryCache.entries[summaryKey{agent: agent, path: path}]
+		if elem != nil && elem.Value.(summaryEntry).summary.ID != "" {
+			return elem.Value.(summaryEntry).summary, true
+		}
+	}
+	if id != "" {
+		if elem := summaryCache.entries[summaryKey{agent: agent, id: id}]; elem != nil {
+			summary := elem.Value.(summaryEntry).summary
+			if path == "" || canonicalSessionPath(summary.FilePath) == path {
+				return summary, true
+			}
+		}
+		if path == "" {
+			for elem := summaryCache.lru.Front(); elem != nil; elem = elem.Next() {
+				entry := elem.Value.(summaryEntry)
+				if entry.key.agent == agent && entry.summary.ID == id {
+					return entry.summary, true
+				}
+			}
+		}
+	}
+	return SessionSummary{}, false
+}
+
+type summaryJob struct {
+	key     summaryKey
+	version summaryVersion
+	parse   func() SessionSummary
+}
+
+func parseSummaries(jobs []summaryJob, generation uint64, indexNames map[string]string) []SessionSummary {
+	results := make([]SessionSummary, len(jobs))
+	misses := make([]int, 0, len(jobs))
+	summaryCache.Lock()
+	for i, job := range jobs {
+		if elem := summaryCache.entries[job.key]; elem != nil {
+			entry := elem.Value.(summaryEntry)
+			version := job.version
+			version.name = indexNames[entry.summary.ID]
+			if version == entry.version {
+				results[i] = entry.summary
+				summaryCache.lru.MoveToFront(elem)
+				continue
+			}
+		}
+		misses = append(misses, i)
+	}
+	summaryCache.Unlock()
+
+	queue := make(chan int, len(misses))
+	for _, i := range misses {
+		queue <- i
+	}
+	close(queue)
+	var workers sync.WaitGroup
+	for i := 0; i < min(8, len(misses)); i++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for i := range queue {
+				job := jobs[i]
+				summary := job.parse()
+				job.version.name = indexNames[summary.ID]
+				rememberSummary(summaryEntry{job.key, job.version, summary}, generation)
+				results[i] = summary
+			}
+		}()
+	}
+	workers.Wait()
+	out := results[:0]
+	for _, summary := range results {
+		if summary.ID != "" {
+			out = append(out, summary)
+		}
+	}
+	return out
+}
+
+type hintFileEntry[T any] struct {
+	version fileVersion
+	value   T
+}
+
+type hintFileCache[T any] struct {
+	mu      sync.Mutex
+	entries map[string]hintFileEntry[T]
+}
+
+func (c *hintFileCache[T]) clear() {
+	c.mu.Lock()
+	clear(c.entries)
+	c.mu.Unlock()
+}
+
+func (c *hintFileCache[T]) load(path string, parse func(*os.File) (T, error)) T {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := canonicalSessionPath(path)
+	var zero T
+	info, err := os.Stat(path)
+	if err != nil {
+		delete(c.entries, key)
+		return zero
+	}
+	version := versionOf(info)
+	if entry, ok := c.entries[key]; ok && version == entry.version {
+		return entry.value
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return zero
+	}
+	defer f.Close()
+	value, err := parse(f)
+	if err == nil {
+		if c.entries == nil || len(c.entries) >= 32 {
+			c.entries = make(map[string]hintFileEntry[T])
+		}
+		c.entries[key] = hintFileEntry[T]{version, value}
+	}
+	return value
+}
+
+type sessionFile struct {
+	path     string
+	version  fileVersion
+	archived bool
+}
+
+func newestSessionFiles(files []sessionFile) []sessionFile {
+	sort.SliceStable(files, func(i, j int) bool {
+		return files[i].version.mtime.After(files[j].version.mtime)
+	})
+	return files[:min(len(files), maxAgentFiles)]
+}
+
+func collectSessionFiles(root, extension string) []sessionFile {
+	var files []sessionFile
+	_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err == nil && !entry.IsDir() && strings.HasSuffix(entry.Name(), extension) {
+			if info, err := sessionFileInfo(path, entry); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+				files = append(files, sessionFile{path: path, version: versionOf(info)})
+			}
+		}
+		return nil
+	})
+	return files
+}
+
+func sessionFileInfo(path string, entry os.DirEntry) (os.FileInfo, error) {
+	if entry.Type()&os.ModeSymlink != 0 {
+		return os.Stat(path)
+	}
+	return entry.Info()
 }
 
 func normSlash(p string) string {
@@ -222,14 +490,10 @@ func checkAgentBinary(bin string) bool {
 		return entry.installed
 	}
 
-	agentBinaryCache.Lock()
-	defer agentBinaryCache.Unlock()
-	entry = agentBinaryCache.entries[bin]
-	if time.Now().Before(entry.expiresAt) {
-		return entry.installed
-	}
 	installed := findAgentBinary(bin)
-	agentBinaryCache.entries[bin] = agentBinaryEntry{installed, time.Now().Add(60 * time.Second)}
+	agentBinaryCache.Lock()
+	agentBinaryCache.entries[bin] = agentBinaryEntry{installed, time.Now().Add(5 * time.Minute)}
+	agentBinaryCache.Unlock()
 	return installed
 }
 
@@ -275,34 +539,39 @@ func ListAll(opts ListOptions) ListResult {
 		opts.Limit = 250
 	}
 
-	var (
-		mu       sync.Mutex
-		all      []SessionSummary
-		counts   = make(map[AgentKind]int)
-		wg       sync.WaitGroup
-		wantKind = strings.ToLower(strings.TrimSpace(opts.Agent))
-	)
-
-	runAdapter := func(kind AgentKind, fn func(string) []SessionSummary) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			items := fn(homeDir)
-			mu.Lock()
-			counts[kind] = len(items)
-			if wantKind == "" || wantKind == "all" || wantKind == string(kind) {
-				all = append(all, items...)
-			}
-			mu.Unlock()
-		}()
+	agentsMeta := []AgentAvailability{
+		{Key: string(AgentClaude), Name: "Claude Code", Binary: "claude"},
+		{Key: string(AgentCodex), Name: "Codex", Binary: "codex"},
+		{Key: string(AgentAntigravity), Name: "Antigravity", Binary: "agy"},
+		{Key: string(AgentPi), Name: "Pi", Binary: "pi"},
+		{Key: string(AgentOpenCode), Name: "OpenCode", Binary: "opencode"},
 	}
-
-	runAdapter(AgentClaude, scanClaudeSessions)
-	runAdapter(AgentCodex, scanCodexSessions)
-	runAdapter(AgentAntigravity, scanAntigravitySessions)
-	runAdapter(AgentPi, scanPiSessions)
-	runAdapter(AgentOpenCode, scanOpenCodeSessions)
+	adapters := []func(string) []SessionSummary{
+		scanClaudeSessions, scanCodexSessions, scanAntigravitySessions, scanPiSessions, scanOpenCodeSessions,
+	}
+	wantKind := strings.ToLower(strings.TrimSpace(opts.Agent))
+	results := make([][]SessionSummary, len(agentsMeta))
+	var wg sync.WaitGroup
+	for i := range agentsMeta {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			agentsMeta[i].Installed = checkAgentBinary(agentsMeta[i].Binary)
+		}(i)
+		if wantKind == "" || wantKind == "all" || wantKind == agentsMeta[i].Key {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				results[i] = adapters[i](homeDir)
+			}(i)
+		}
+	}
 	wg.Wait()
+	var all []SessionSummary
+	for i, items := range results {
+		agentsMeta[i].Count = len(items)
+		all = append(all, items...)
+	}
 
 	scannedTotal := len(all)
 	q := strings.ToLower(strings.TrimSpace(opts.Query))
@@ -323,7 +592,7 @@ func ListAll(opts ListOptions) ListResult {
 		filtered = append(filtered, s)
 	}
 
-	sort.Slice(filtered, func(i, j int) bool {
+	sort.SliceStable(filtered, func(i, j int) bool {
 		if filtered[i].Pinned != filtered[j].Pinned {
 			return filtered[i].Pinned
 		}
@@ -331,14 +600,6 @@ func ListAll(opts ListOptions) ListResult {
 	})
 	if len(filtered) > opts.Limit {
 		filtered = filtered[:opts.Limit]
-	}
-
-	agentsMeta := []AgentAvailability{
-		{Key: string(AgentClaude), Name: "Claude Code", Binary: "claude", Installed: checkAgentBinary("claude"), Count: counts[AgentClaude]},
-		{Key: string(AgentCodex), Name: "Codex", Binary: "codex", Installed: checkAgentBinary("codex"), Count: counts[AgentCodex]},
-		{Key: string(AgentAntigravity), Name: "Antigravity", Binary: "agy", Installed: checkAgentBinary("agy"), Count: counts[AgentAntigravity]},
-		{Key: string(AgentPi), Name: "Pi", Binary: "pi", Installed: checkAgentBinary("pi"), Count: counts[AgentPi]},
-		{Key: string(AgentOpenCode), Name: "OpenCode", Binary: "opencode", Installed: checkAgentBinary("opencode"), Count: counts[AgentOpenCode]},
 	}
 
 	return ListResult{
@@ -354,12 +615,14 @@ func ListAll(opts ListOptions) ListResult {
 // ============================================================================
 
 type claudeHistHint struct {
-	project   string
-	display   string
-	timestamp int64
+	project string
+	display string
 }
 
+var claudeHistory hintFileCache[map[string]claudeHistHint]
+
 func scanClaudeSessions(homeDir string) []SessionSummary {
+	generation := summaryGeneration()
 	claudeRoot := filepath.Join(homeDir, ".claude")
 	projectsDir := filepath.Join(claudeRoot, "projects")
 	projEntries, err := os.ReadDir(projectsDir)
@@ -367,8 +630,8 @@ func scanClaudeSessions(homeDir string) []SessionSummary {
 		return nil
 	}
 
-	hints := make(map[string]claudeHistHint)
-	if hf, err := os.Open(filepath.Join(claudeRoot, "history.jsonl")); err == nil {
+	hints := claudeHistory.load(filepath.Join(claudeRoot, "history.jsonl"), func(hf *os.File) (map[string]claudeHistHint, error) {
+		hints := make(map[string]claudeHistHint)
 		sc := bufio.NewScanner(hf)
 		sc.Buffer(make([]byte, 64*1024), 512*1024)
 		for sc.Scan() {
@@ -376,7 +639,6 @@ func scanClaudeSessions(homeDir string) []SessionSummary {
 				SessionID string `json:"sessionId"`
 				Project   string `json:"project"`
 				Display   string `json:"display"`
-				Timestamp int64  `json:"timestamp"`
 			}
 			if json.Unmarshal(sc.Bytes(), &row) == nil && row.SessionID != "" {
 				prev := hints[row.SessionID]
@@ -386,60 +648,53 @@ func scanClaudeSessions(homeDir string) []SessionSummary {
 				if prev.display == "" && row.Display != "" && !strings.HasPrefix(row.Display, "/") {
 					prev.display = row.Display
 				}
-				if row.Timestamp > prev.timestamp {
-					prev.timestamp = row.Timestamp
-				}
 				hints[row.SessionID] = prev
 			}
 		}
-		hf.Close()
-	}
+		return hints, sc.Err()
+	})
 
-	type fileJob struct {
-		path  string
-		mtime int64
-		size  int64
-	}
-	var jobs []fileJob
+	var files []sessionFile
 	for _, pe := range projEntries {
 		if !pe.IsDir() {
 			continue
 		}
 		subDir := filepath.Join(projectsDir, pe.Name())
-		files, err := os.ReadDir(subDir)
+		entries, err := os.ReadDir(subDir)
 		if err != nil {
 			continue
 		}
-		for _, fe := range files {
+		for _, fe := range entries {
 			name := fe.Name()
 			if fe.IsDir() || !strings.HasSuffix(name, ".jsonl") || strings.HasPrefix(name, "agent-") {
 				continue
 			}
-			info, err := fe.Info()
-			if err != nil || info.Size() == 0 {
+			path := filepath.Join(subDir, name)
+			info, err := sessionFileInfo(path, fe)
+			if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
 				continue
 			}
-			jobs = append(jobs, fileJob{
-				path:  filepath.Join(subDir, name),
-				mtime: info.ModTime().UnixMilli(),
-				size:  info.Size(),
-			})
+			files = append(files, sessionFile{path: path, version: versionOf(info)})
 		}
 	}
-	sort.Slice(jobs, func(i, j int) bool { return jobs[i].mtime > jobs[j].mtime })
-	if len(jobs) > 300 {
-		jobs = jobs[:300]
+	var jobs []summaryJob
+	for _, file := range newestSessionFiles(files) {
+		file := file
+		id := strings.TrimSuffix(filepath.Base(file.path), ".jsonl")
+		hint := hints[id]
+		jobs = append(jobs, summaryJob{
+			key:     summaryKey{agent: AgentClaude, path: canonicalSessionPath(file.path)},
+			version: summaryVersion{file: file.version, project: hint.project, display: hint.display},
+			parse: func() SessionSummary {
+				sum := parseClaudeFileSummary(file.path, id, file.version.mtime.UnixMilli(), file.version.size, hint)
+				if sum.MessageCount == 0 && sum.Title == "" {
+					return SessionSummary{}
+				}
+				return sum
+			},
+		})
 	}
-
-	out := make([]SessionSummary, 0, len(jobs))
-	for _, jb := range jobs {
-		baseID := strings.TrimSuffix(filepath.Base(jb.path), ".jsonl")
-		sum := parseClaudeFileSummary(jb.path, baseID, jb.mtime, jb.size, hints[baseID])
-		if sum.MessageCount > 0 || sum.Title != "" {
-			out = append(out, sum)
-		}
-	}
-	return out
+	return parseSummaries(jobs, generation, nil)
 }
 
 func extractClaudeMessageText(raw json.RawMessage) string {
@@ -581,15 +836,17 @@ func parseClaudeFileSummary(path, id string, mtime, size int64, hint claudeHistH
 // ============================================================================
 
 var codexRolloutUUIDRe = regexp.MustCompile(`([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.jsonl$`)
+var codexIndex hintFileCache[map[string]string]
 
 func scanCodexSessions(homeDir string) []SessionSummary {
+	generation := summaryGeneration()
 	codexRoot := filepath.Join(homeDir, ".codex")
 	if st, err := os.Stat(codexRoot); err != nil || !st.IsDir() {
 		return nil
 	}
 
-	indexNames := make(map[string]string)
-	if idxFile, err := os.Open(filepath.Join(codexRoot, "session_index.jsonl")); err == nil {
+	indexNames := codexIndex.load(filepath.Join(codexRoot, "session_index.jsonl"), func(idxFile *os.File) (map[string]string, error) {
+		indexNames := make(map[string]string)
 		sc := bufio.NewScanner(idxFile)
 		sc.Buffer(make([]byte, 64*1024), 512*1024)
 		for sc.Scan() {
@@ -601,62 +858,40 @@ func scanCodexSessions(homeDir string) []SessionSummary {
 				indexNames[row.ID] = row.ThreadName
 			}
 		}
-		idxFile.Close()
-	}
+		return indexNames, sc.Err()
+	})
 
-	type codexFile struct {
-		path     string
-		mtime    int64
-		size     int64
-		archived bool
+	active := collectSessionFiles(filepath.Join(codexRoot, "sessions"), ".jsonl")
+	archived := collectSessionFiles(filepath.Join(codexRoot, "archived_sessions"), ".jsonl")
+	for i := range archived {
+		archived[i].archived = true
 	}
-	var files []codexFile
-	collectDir := func(root string, archived bool) {
-		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
-			if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") {
-				return nil
-			}
-			info, err := d.Info()
-			if err != nil || info.Size() == 0 {
-				return nil
-			}
-			files = append(files, codexFile{
-				path:     p,
-				mtime:    info.ModTime().UnixMilli(),
-				size:     info.Size(),
-				archived: archived,
-			})
-			return nil
+	files := append(active, archived...)
+
+	var jobs []summaryJob
+	for _, file := range newestSessionFiles(files) {
+		file := file
+		jobs = append(jobs, summaryJob{
+			key:     summaryKey{agent: AgentCodex, path: canonicalSessionPath(file.path)},
+			version: summaryVersion{file: file.version, archived: file.archived},
+			parse: func() SessionSummary {
+				return parseCodexFileSummary(file.path, file.version.mtime.UnixMilli(), file.version.size, file.archived, indexNames)
+			},
 		})
 	}
-	collectDir(filepath.Join(codexRoot, "sessions"), false)
-	collectDir(filepath.Join(codexRoot, "archived_sessions"), true)
+	return parseSummaries(jobs, generation, indexNames)
+}
 
-	sort.Slice(files, func(i, j int) bool { return files[i].mtime > files[j].mtime })
-	if len(files) > 300 {
-		files = files[:300]
+func codexFileID(path string) string {
+	if m := codexRolloutUUIDRe.FindStringSubmatch(filepath.Base(path)); len(m) == 2 {
+		return m[1]
 	}
-
-	out := make([]SessionSummary, 0, len(files))
-	for _, cf := range files {
-		sum := parseCodexFileSummary(cf.path, cf.mtime, cf.size, cf.archived, indexNames)
-		if sum.ID != "" {
-			out = append(out, sum)
-		}
-	}
-	return out
+	return strings.TrimSuffix(filepath.Base(path), ".jsonl")
 }
 
 func parseCodexFileSummary(path string, mtime, size int64, archived bool, indexNames map[string]string) SessionSummary {
-	id := ""
-	if m := codexRolloutUUIDRe.FindStringSubmatch(filepath.Base(path)); len(m) == 2 {
-		id = m[1]
-	} else {
-		id = strings.TrimSuffix(filepath.Base(path), ".jsonl")
-	}
-
 	sum := SessionSummary{
-		ID:        id,
+		ID:        codexFileID(path),
 		Agent:     AgentCodex,
 		FilePath:  path,
 		CreatedAt: mtime,
@@ -824,61 +1059,66 @@ func unescapePbtxtString(s string) string {
 	return out.String()
 }
 
+var reviewerSessions hintFileCache[map[string]bool]
+
 func loadHiddenReviewerSessionIDs(homeDir string) map[string]bool {
-	out := make(map[string]bool)
 	stateDir := strings.TrimSpace(os.Getenv("HERDR_PLUS_DAEMON_HOME"))
 	if stateDir == "" && homeDir != "" {
 		stateDir = filepath.Join(homeDir, ".herdr", "plus-daemon")
 	}
 	if stateDir == "" {
-		return out
+		return nil
 	}
-	raw, err := os.ReadFile(filepath.Join(stateDir, "reviewer_sessions.json"))
-	if err != nil {
-		return out
-	}
-	var doc struct {
-		IDs map[string]int64 `json:"ids"`
-	}
-	if json.Unmarshal(raw, &doc) == nil {
+	return reviewerSessions.load(filepath.Join(stateDir, "reviewer_sessions.json"), func(f *os.File) (map[string]bool, error) {
+		var doc struct {
+			IDs map[string]int64 `json:"ids"`
+		}
+		if err := json.NewDecoder(f).Decode(&doc); err != nil {
+			return nil, err
+		}
+		out := make(map[string]bool, len(doc.IDs))
 		for id := range doc.IDs {
 			if id != "" {
 				out[id] = true
 			}
 		}
-	}
-	return out
+		return out, nil
+	})
 }
 
+type agyHint struct {
+	workspace string
+	display   string
+	ts        int64
+}
+
+type agyConversation struct {
+	id             string
+	annotationPath string
+	transcriptPath string
+	version        fileVersion
+	hint           agyHint
+}
+
+var antigravityHistory hintFileCache[map[string]agyHint]
+
 func scanAntigravitySessions(homeDir string) []SessionSummary {
+	generation := summaryGeneration()
 	hiddenReviewerIDs := loadHiddenReviewerSessionIDs(homeDir)
 	roots := []string{
 		filepath.Join(homeDir, ".gemini", "antigravity-cli"),
 		filepath.Join(homeDir, ".gemini", "antigravity"),
 	}
-	type agyHint struct {
-		workspace string
-		display   string
-		ts        int64
-	}
-	type conversation struct {
-		id             string
-		annotationPath string
-		transcriptPath string
-		mtime          time.Time
-		size           int64
-		hint           agyHint
-	}
 	seen := make(map[string]bool)
-	var candidates []conversation
+	var candidates []agyConversation
 
 	for _, root := range roots {
 		if st, err := os.Stat(root); err != nil || !st.IsDir() {
 			continue
 		}
 
-		hints := make(map[string]agyHint)
-		if hf, err := os.Open(filepath.Join(root, "history.jsonl")); err == nil {
+		hints := antigravityHistory.load(filepath.Join(root, "history.jsonl"), func(hf *os.File) (map[string]agyHint, error) {
+			hints := make(map[string]agyHint)
 			sc := bufio.NewScanner(hf)
 			sc.Buffer(make([]byte, 64*1024), 512*1024)
 			for sc.Scan() {
@@ -902,8 +1142,8 @@ func scanAntigravitySessions(homeDir string) []SessionSummary {
 					hints[row.ConversationID] = h
 				}
 			}
-			hf.Close()
-		}
+			return hints, sc.Err()
+		})
 
 		brainDir := filepath.Join(root, "brain")
 		entries, err := os.ReadDir(brainDir)
@@ -920,7 +1160,7 @@ func scanAntigravitySessions(homeDir string) []SessionSummary {
 			}
 			transcriptPath := filepath.Join(brainDir, id, ".system_generated", "logs", "transcript.jsonl")
 			tInfo, err := os.Stat(transcriptPath)
-			if err != nil {
+			if err != nil || tInfo.IsDir() {
 				// Fallback to brain dir mtime if conversation exists in annotations/conversations
 				bInfo, bErr := e.Info()
 				if bErr != nil {
@@ -933,104 +1173,120 @@ func scanAntigravitySessions(homeDir string) []SessionSummary {
 				transcriptPath = ""
 			}
 			seen[id] = true
-			candidates = append(candidates, conversation{
+			candidates = append(candidates, agyConversation{
 				id:             id,
 				annotationPath: filepath.Join(root, "annotations", id+".pbtxt"),
 				transcriptPath: transcriptPath,
-				mtime:          tInfo.ModTime(),
-				size:           tInfo.Size(),
+				version:        versionOf(tInfo),
 				hint:           hints[id],
 			})
 		}
 	}
 
-	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].mtime.After(candidates[j].mtime) })
-	const maxConversations = 300
-	var out []SessionSummary
-	for _, cand := range candidates[:min(len(candidates), maxConversations)] {
-		id, transcriptPath, h := cand.id, cand.transcriptPath, cand.hint
-		mtime := cand.mtime.UnixMilli()
-		if h.ts > mtime {
-			mtime = h.ts
+	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].version.mtime.After(candidates[j].version.mtime) })
+	var jobs []summaryJob
+	for _, cand := range candidates[:min(len(candidates), maxAgentFiles)] {
+		cand := cand
+		key := summaryKey{agent: AgentAntigravity, path: canonicalSessionPath(cand.transcriptPath)}
+		if key.path == "" {
+			key.id = cand.id
 		}
-
-		sum := SessionSummary{
-			ID:        id,
-			Agent:     AgentAntigravity,
-			Cwd:       h.workspace,
-			FilePath:  transcriptPath,
-			CreatedAt: mtime,
-			UpdatedAt: mtime,
-			SizeBytes: cand.size,
+		version := summaryVersion{
+			file: cand.version, annotationPath: cand.annotationPath,
+			project: cand.hint.workspace, display: cand.hint.display, hintTimestamp: cand.hint.ts,
 		}
-
-		// Read annotations/<id>.pbtxt if present
-		if annRaw, err := os.ReadFile(cand.annotationPath); err == nil {
-			annStr := string(annRaw)
-			if m := pbtxtTitleRe.FindStringSubmatch(annStr); len(m) == 2 {
-				sum.Title = firstLineTitle(unescapePbtxtString(m[1]), "")
-			}
-			sum.Archived = strings.Contains(annStr, "archived:true") || strings.Contains(annStr, "archived: true")
-			sum.Pinned = strings.Contains(annStr, "pinned:true") || strings.Contains(annStr, "pinned: true")
-			sum.Starred = strings.Contains(annStr, "starred:true") || strings.Contains(annStr, "starred: true")
+		if info, err := os.Stat(cand.annotationPath); err == nil && !info.IsDir() {
+			version.annotation = versionOf(info)
 		}
+		jobs = append(jobs, summaryJob{key: key, version: version, parse: func() SessionSummary {
+			return parseAntigravitySummary(cand)
+		}})
+	}
+	return parseSummaries(jobs, generation, nil)
+}
 
-		var firstUser string
-		if transcriptPath != "" {
-			if tf, err := os.Open(transcriptPath); err == nil {
-				sc := bufio.NewScanner(io.LimitReader(tf, 96*1024))
-				sc.Buffer(make([]byte, 32*1024), 512*1024)
-				lines := 0
-				for sc.Scan() {
-					lines++
-					b := sc.Bytes()
-					var step struct {
-						Source    string `json:"source"`
-						Type      string `json:"type"`
-						CreatedAt any    `json:"created_at"`
-						Model     string `json:"model"`
-						Content   string `json:"content"`
+func parseAntigravitySummary(cand agyConversation) SessionSummary {
+	id, transcriptPath, h := cand.id, cand.transcriptPath, cand.hint
+	mtime := cand.version.mtime.UnixMilli()
+	if h.ts > mtime {
+		mtime = h.ts
+	}
+
+	sum := SessionSummary{
+		ID:        id,
+		Agent:     AgentAntigravity,
+		Cwd:       h.workspace,
+		FilePath:  transcriptPath,
+		CreatedAt: mtime,
+		UpdatedAt: mtime,
+		SizeBytes: cand.version.size,
+	}
+
+	// Read annotations/<id>.pbtxt if present
+	if annRaw, err := os.ReadFile(cand.annotationPath); err == nil {
+		annStr := string(annRaw)
+		if m := pbtxtTitleRe.FindStringSubmatch(annStr); len(m) == 2 {
+			sum.Title = firstLineTitle(unescapePbtxtString(m[1]), "")
+		}
+		sum.Archived = strings.Contains(annStr, "archived:true") || strings.Contains(annStr, "archived: true")
+		sum.Pinned = strings.Contains(annStr, "pinned:true") || strings.Contains(annStr, "pinned: true")
+		sum.Starred = strings.Contains(annStr, "starred:true") || strings.Contains(annStr, "starred: true")
+	}
+
+	var firstUser string
+	if transcriptPath != "" {
+		if tf, err := os.Open(transcriptPath); err == nil {
+			sc := bufio.NewScanner(io.LimitReader(tf, 96*1024))
+			sc.Buffer(make([]byte, 32*1024), 512*1024)
+			lines := 0
+			for sc.Scan() {
+				lines++
+				b := sc.Bytes()
+				var step struct {
+					Source    string `json:"source"`
+					Type      string `json:"type"`
+					CreatedAt any    `json:"created_at"`
+					Model     string `json:"model"`
+					Content   string `json:"content"`
+				}
+				if json.Unmarshal(b, &step) == nil {
+					if ts := parseFlexibleMillis(step.CreatedAt); ts > 0 && lines == 1 {
+						sum.CreatedAt = ts
 					}
-					if json.Unmarshal(b, &step) == nil {
-						if ts := parseFlexibleMillis(step.CreatedAt); ts > 0 && lines == 1 {
-							sum.CreatedAt = ts
-						}
-						if step.Model != "" && sum.Model == "" {
-							sum.Model = step.Model
-						}
-						isUser := strings.Contains(strings.ToLower(step.Source), "user") || strings.EqualFold(step.Type, "user_input")
-						isModel := (strings.EqualFold(step.Source, "model") || strings.EqualFold(step.Source, "assistant")) && !strings.EqualFold(step.Type, "generic")
-						if isUser || isModel {
-							sum.MessageCount++
-						}
-						if isUser && firstUser == "" && step.Content != "" {
-							firstUser = cleanPromptText(step.Content)
-						}
+					if step.Model != "" && sum.Model == "" {
+						sum.Model = step.Model
 					}
-					if lines >= 25 && firstUser != "" && sum.Model != "" {
-						break
+					isUser := strings.Contains(strings.ToLower(step.Source), "user") || strings.EqualFold(step.Type, "user_input")
+					isModel := (strings.EqualFold(step.Source, "model") || strings.EqualFold(step.Source, "assistant")) && !strings.EqualFold(step.Type, "generic")
+					if isUser || isModel {
+						sum.MessageCount++
+					}
+					if isUser && firstUser == "" && step.Content != "" {
+						firstUser = cleanPromptText(step.Content)
 					}
 				}
-				tf.Close()
+				if lines >= 25 && firstUser != "" && sum.Model != "" {
+					break
+				}
 			}
+			tf.Close()
 		}
-
-		if firstUser == "" && h.display != "" {
-			firstUser = cleanPromptText(h.display)
-		}
-		if strings.Contains(firstUser, "[herdr-reviewer]") ||
-			strings.Contains(sum.Title, "[herdr-reviewer]") ||
-			strings.Contains(h.display, "[herdr-reviewer]") {
-			continue
-		}
-		sum.Preview = firstUser
-		if sum.Title == "" {
-			sum.Title = firstLineTitle(firstUser, "Antigravity "+shortID(id))
-		}
-		sum.Project = baseProjectName(sum.Cwd)
-		out = append(out, sum)
 	}
-	return out
+
+	if firstUser == "" && h.display != "" {
+		firstUser = cleanPromptText(h.display)
+	}
+	if strings.Contains(firstUser, "[herdr-reviewer]") ||
+		strings.Contains(sum.Title, "[herdr-reviewer]") ||
+		strings.Contains(h.display, "[herdr-reviewer]") {
+		return SessionSummary{}
+	}
+	sum.Preview = firstUser
+	if sum.Title == "" {
+		sum.Title = firstLineTitle(firstUser, "Antigravity "+shortID(id))
+	}
+	sum.Project = baseProjectName(sum.Cwd)
+	return sum
 }
 
 // ============================================================================
@@ -1038,6 +1294,7 @@ func scanAntigravitySessions(homeDir string) []SessionSummary {
 // ============================================================================
 
 func scanPiSessions(homeDir string) []SessionSummary {
+	generation := summaryGeneration()
 	piBase := os.Getenv("PI_CODING_AGENT_DIR")
 	if piBase == "" {
 		piBase = filepath.Join(homeDir, ".pi", "agent")
@@ -1047,105 +1304,101 @@ func scanPiSessions(homeDir string) []SessionSummary {
 		return nil
 	}
 
-	var files []string
-	_ = filepath.WalkDir(sessRoot, func(p string, d os.DirEntry, err error) error {
-		if err == nil && !d.IsDir() && strings.HasSuffix(d.Name(), ".jsonl") {
-			files = append(files, p)
-		}
-		return nil
-	})
-
-	var out []SessionSummary
-	for _, fp := range files {
-		info, err := os.Stat(fp)
-		if err != nil || info.Size() == 0 {
-			continue
-		}
-		mtime := info.ModTime().UnixMilli()
-		f, err := os.Open(fp)
-		if err != nil {
-			continue
-		}
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 64*1024), 2*1024*1024)
-
-		sum := SessionSummary{
-			ID:        strings.TrimSuffix(filepath.Base(fp), ".jsonl"),
-			Agent:     AgentPi,
-			FilePath:  fp,
-			CreatedAt: mtime,
-			UpdatedAt: mtime,
-			SizeBytes: info.Size(),
-		}
-		parentChildren := make(map[string]int)
-		var sessionName, firstUser string
-		lineIdx := 0
-		for sc.Scan() {
-			lineIdx++
-			var node struct {
-				Type      string `json:"type"`
-				ID        string `json:"id"`
-				ParentID  string `json:"parentId"`
-				Cwd       string `json:"cwd"`
-				Name      string `json:"name"`
-				ModelID   string `json:"modelId"`
-				Timestamp any    `json:"timestamp"`
-				Message   *struct {
-					Role    string          `json:"role"`
-					Content json.RawMessage `json:"content"`
-				} `json:"message"`
-			}
-			if json.Unmarshal(sc.Bytes(), &node) != nil {
-				continue
-			}
-			if node.ParentID != "" {
-				parentChildren[node.ParentID]++
-				if parentChildren[node.ParentID] > 1 {
-					sum.Branched = true
-				}
-			}
-			switch node.Type {
-			case "session":
-				if node.ID != "" {
-					sum.ID = node.ID
-				}
-				if node.Cwd != "" {
-					sum.Cwd = node.Cwd
-				}
-				if ts := parseFlexibleMillis(node.Timestamp); ts > 0 {
-					sum.CreatedAt = ts
-				}
-			case "session_info":
-				if node.Name != "" {
-					sessionName = node.Name
-				}
-			case "model_change":
-				if node.ModelID != "" {
-					sum.Model = node.ModelID
-				}
-			case "message":
-				if node.Message != nil {
-					if node.Message.Role == "user" || node.Message.Role == "assistant" {
-						sum.MessageCount++
-					}
-					if node.Message.Role == "user" && firstUser == "" {
-						firstUser = cleanPromptText(extractClaudeMessageText(node.Message.Content))
-					}
-				}
-			}
-		}
-		f.Close()
-
-		sum.Preview = firstUser
-		if sessionName != "" {
-			sum.Title = firstLineTitle(sessionName, sum.ID)
-		} else {
-			sum.Title = firstLineTitle(firstUser, "Pi Session "+shortID(sum.ID))
-		}
-		sum.Project = baseProjectName(sum.Cwd)
-		out = append(out, sum)
+	var jobs []summaryJob
+	for _, file := range newestSessionFiles(collectSessionFiles(sessRoot, ".jsonl")) {
+		file := file
+		jobs = append(jobs, summaryJob{
+			key:     summaryKey{agent: AgentPi, path: canonicalSessionPath(file.path)},
+			version: summaryVersion{file: file.version},
+			parse: func() SessionSummary {
+				return parsePiSummary(file)
+			},
+		})
 	}
-	return out
+	return parseSummaries(jobs, generation, nil)
+}
+
+func parsePiSummary(file sessionFile) SessionSummary {
+	fp, mtime := file.path, file.version.mtime.UnixMilli()
+	f, err := os.Open(fp)
+	if err != nil {
+		return SessionSummary{}
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 2*1024*1024)
+
+	sum := SessionSummary{
+		ID:        strings.TrimSuffix(filepath.Base(fp), ".jsonl"),
+		Agent:     AgentPi,
+		FilePath:  fp,
+		CreatedAt: mtime,
+		UpdatedAt: mtime,
+		SizeBytes: file.version.size,
+	}
+	parentChildren := make(map[string]int)
+	var sessionName, firstUser string
+	for sc.Scan() {
+		var node struct {
+			Type      string `json:"type"`
+			ID        string `json:"id"`
+			ParentID  string `json:"parentId"`
+			Cwd       string `json:"cwd"`
+			Name      string `json:"name"`
+			ModelID   string `json:"modelId"`
+			Timestamp any    `json:"timestamp"`
+			Message   *struct {
+				Role    string          `json:"role"`
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(sc.Bytes(), &node) != nil {
+			continue
+		}
+		if node.ParentID != "" {
+			parentChildren[node.ParentID]++
+			if parentChildren[node.ParentID] > 1 {
+				sum.Branched = true
+			}
+		}
+		switch node.Type {
+		case "session":
+			if node.ID != "" {
+				sum.ID = node.ID
+			}
+			if node.Cwd != "" {
+				sum.Cwd = node.Cwd
+			}
+			if ts := parseFlexibleMillis(node.Timestamp); ts > 0 {
+				sum.CreatedAt = ts
+			}
+		case "session_info":
+			if node.Name != "" {
+				sessionName = node.Name
+			}
+		case "model_change":
+			if node.ModelID != "" {
+				sum.Model = node.ModelID
+			}
+		case "message":
+			if node.Message != nil {
+				if node.Message.Role == "user" || node.Message.Role == "assistant" {
+					sum.MessageCount++
+				}
+				if node.Message.Role == "user" && firstUser == "" {
+					firstUser = cleanPromptText(extractClaudeMessageText(node.Message.Content))
+				}
+			}
+		}
+	}
+	sum.Preview = firstUser
+	if sessionName != "" {
+		sum.Title = firstLineTitle(sessionName, sum.ID)
+	} else {
+		sum.Title = firstLineTitle(firstUser, "Pi Session "+shortID(sum.ID))
+	}
+	sum.Project = baseProjectName(sum.Cwd)
+	return sum
 }
 
 // ============================================================================
@@ -1168,10 +1421,18 @@ func openCodeDataDirs(homeDir string) []string {
 }
 
 func scanOpenCodeSessions(homeDir string) []SessionSummary {
+	generation := summaryGeneration()
 	seen := make(map[string]bool)
+	seenDirs := make(map[string]bool)
 	var out []SessionSummary
+	var files []sessionFile
 
 	for _, dir := range openCodeDataDirs(homeDir) {
+		key := canonicalSessionPath(dir)
+		if seenDirs[key] {
+			continue
+		}
+		seenDirs[key] = true
 		// A) Generation-2 SQLite `opencode.db`
 		dbPath := filepath.Join(dir, "opencode.db")
 		if st, err := os.Stat(dbPath); err == nil && !st.IsDir() {
@@ -1179,66 +1440,75 @@ func scanOpenCodeSessions(homeDir string) []SessionSummary {
 				if !seen[item.ID] {
 					seen[item.ID] = true
 					out = append(out, item)
+					key := summaryKey{agent: AgentOpenCode, id: item.ID}
+					rememberSummary(summaryEntry{key: key, summary: item}, generation)
 				}
 			}
 		}
 
 		// B) Generation-1 JSON tree `storage/session/**/*.json`
 		sessDir := filepath.Join(dir, "storage", "session")
-		if st, err := os.Stat(sessDir); err == nil && st.IsDir() {
-			_ = filepath.WalkDir(sessDir, func(p string, d os.DirEntry, err error) error {
-				if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".json") {
-					return nil
-				}
-				raw, err := os.ReadFile(p)
-				if err != nil {
-					return nil
-				}
-				var rec struct {
-					ID        string `json:"id"`
-					ParentID  string `json:"parentID"`
-					Title     string `json:"title"`
-					Directory string `json:"directory"`
-					Time      struct {
-						Created  int64 `json:"created"`
-						Updated  int64 `json:"updated"`
-						Archived int64 `json:"archived"`
-					} `json:"time"`
-				}
-				if json.Unmarshal(raw, &rec) != nil || rec.ID == "" || rec.ParentID != "" || seen[rec.ID] {
-					return nil
-				}
-				seen[rec.ID] = true
-				info, _ := d.Info()
-				var sz int64
-				if info != nil {
-					sz = info.Size()
-				}
-				updated := parseFlexibleMillis(rec.Time.Updated)
-				created := parseFlexibleMillis(rec.Time.Created)
-				if updated == 0 && info != nil {
-					updated = info.ModTime().UnixMilli()
-				}
-				if created == 0 {
-					created = updated
-				}
-				out = append(out, SessionSummary{
-					ID:        rec.ID,
-					Agent:     AgentOpenCode,
-					Title:     firstLineTitle(rec.Title, "OpenCode "+shortID(rec.ID)),
-					Cwd:       rec.Directory,
-					Project:   baseProjectName(rec.Directory),
-					FilePath:  p,
-					CreatedAt: created,
-					UpdatedAt: updated,
-					Archived:  rec.Time.Archived > 0,
-					SizeBytes: sz,
-				})
-				return nil
-			})
+		files = append(files, collectSessionFiles(sessDir, ".json")...)
+	}
+	var jobs []summaryJob
+	for _, file := range newestSessionFiles(files) {
+		file := file
+		jobs = append(jobs, summaryJob{
+			key:     summaryKey{agent: AgentOpenCode, path: canonicalSessionPath(file.path)},
+			version: summaryVersion{file: file.version},
+			parse: func() SessionSummary {
+				return parseOpenCodeJSONSummary(file)
+			},
+		})
+	}
+	for _, item := range parseSummaries(jobs, generation, nil) {
+		if !seen[item.ID] {
+			seen[item.ID] = true
+			out = append(out, item)
 		}
 	}
 	return out
+}
+
+func parseOpenCodeJSONSummary(file sessionFile) SessionSummary {
+	raw, err := os.ReadFile(file.path)
+	if err != nil {
+		return SessionSummary{}
+	}
+	var rec struct {
+		ID        string `json:"id"`
+		ParentID  string `json:"parentID"`
+		Title     string `json:"title"`
+		Directory string `json:"directory"`
+		Time      struct {
+			Created  int64 `json:"created"`
+			Updated  int64 `json:"updated"`
+			Archived int64 `json:"archived"`
+		} `json:"time"`
+	}
+	if json.Unmarshal(raw, &rec) != nil || rec.ID == "" || rec.ParentID != "" {
+		return SessionSummary{}
+	}
+	updated := parseFlexibleMillis(rec.Time.Updated)
+	created := parseFlexibleMillis(rec.Time.Created)
+	if updated == 0 {
+		updated = file.version.mtime.UnixMilli()
+	}
+	if created == 0 {
+		created = updated
+	}
+	return SessionSummary{
+		ID:        rec.ID,
+		Agent:     AgentOpenCode,
+		Title:     firstLineTitle(rec.Title, "OpenCode "+shortID(rec.ID)),
+		Cwd:       rec.Directory,
+		Project:   baseProjectName(rec.Directory),
+		FilePath:  file.path,
+		CreatedAt: created,
+		UpdatedAt: updated,
+		Archived:  rec.Time.Archived > 0,
+		SizeBytes: file.version.size,
+	}
 }
 
 func queryOpenCodeSQLiteSummaries(dbPath string) []SessionSummary {
@@ -1321,14 +1591,14 @@ print(json.dumps(out))
 	return out
 }
 
-func findPythonBinary() string {
+var findPythonBinary = sync.OnceValue(func() string {
 	for _, name := range []string{"python3", "python"} {
 		if p, err := exec.LookPath(name); err == nil {
 			return p
 		}
 	}
 	return ""
-}
+})
 
 // ============================================================================
 // Transcript Reader & Session Delete
@@ -1338,21 +1608,52 @@ func ReadTranscript(agentStr, sessionID, explicitPath string, maxTurns int) (*Se
 	if maxTurns <= 0 {
 		maxTurns = 120
 	}
-	// Resolve session summary first if path is omitted
-	var summary SessionSummary
-	res := ListAll(ListOptions{Agent: agentStr, IncludeArchive: true, Limit: 500})
-	for _, s := range res.Sessions {
-		if s.ID == sessionID || (explicitPath != "" && s.FilePath == explicitPath) {
-			summary = s
-			break
+	agent := AgentKind(strings.ToLower(strings.TrimSpace(agentStr)))
+	switch agent {
+	case AgentClaude, AgentCodex, AgentAntigravity, AgentPi, AgentOpenCode:
+	default:
+		return nil, fmt.Errorf("unsupported agent %q", agent)
+	}
+
+	summary, found := findCachedSummary(agent, sessionID, explicitPath)
+	if !found && explicitPath == "" {
+		res := ListAll(ListOptions{Agent: string(agent), IncludeArchive: true, Limit: 500})
+		for _, s := range res.Sessions {
+			if s.ID == sessionID {
+				summary, found = s, true
+				break
+			}
 		}
 	}
-	if summary.ID == "" {
+	if !found {
+		if sessionID == "" && explicitPath != "" {
+			switch agent {
+			case AgentClaude, AgentPi:
+				sessionID = strings.TrimSuffix(filepath.Base(explicitPath), ".jsonl")
+			case AgentCodex:
+				sessionID = codexFileID(explicitPath)
+			case AgentAntigravity:
+				sessionID = filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(explicitPath))))
+			}
+		}
 		summary = SessionSummary{
 			ID:       sessionID,
-			Agent:    AgentKind(strings.ToLower(agentStr)),
+			Agent:    agent,
 			Title:    sessionID,
 			FilePath: explicitPath,
+		}
+		if explicitPath != "" {
+			if info, err := os.Stat(explicitPath); err == nil {
+				summary.CreatedAt = info.ModTime().UnixMilli()
+				summary.UpdatedAt = summary.CreatedAt
+				summary.SizeBytes = info.Size()
+				if agent == AgentOpenCode && strings.HasSuffix(explicitPath, ".json") {
+					parsed := parseOpenCodeJSONSummary(sessionFile{path: explicitPath, version: versionOf(info)})
+					if parsed.ID != "" {
+						summary = parsed
+					}
+				}
+			}
 		}
 	}
 	targetPath := explicitPath
@@ -1364,13 +1665,13 @@ func ReadTranscript(agentStr, sessionID, explicitPath string, maxTurns int) (*Se
 	var err error
 	switch summary.Agent {
 	case AgentClaude:
-		turns, err = readClaudeTurns(targetPath)
+		turns, err = readClaudeTurns(targetPath, maxTurns)
 	case AgentCodex:
-		turns, err = readCodexTurns(targetPath)
+		turns, err = readCodexTurns(targetPath, maxTurns)
 	case AgentAntigravity:
-		turns, err = readAntigravityTurns(targetPath)
+		turns, err = readAntigravityTurns(targetPath, maxTurns)
 	case AgentPi:
-		turns, err = readPiTurns(targetPath)
+		turns, err = readPiTurns(targetPath, maxTurns)
 	case AgentOpenCode:
 		turns, err = readOpenCodeTurns(summary.ID, targetPath)
 	default:
@@ -1385,17 +1686,49 @@ func ReadTranscript(agentStr, sessionID, explicitPath string, maxTurns int) (*Se
 	return &SessionDetail{Summary: summary, Turns: turns}, nil
 }
 
-func readClaudeTurns(path string) ([]TranscriptTurn, error) {
-	if path == "" {
-		return nil, errors.New("missing claude session file path")
-	}
+func readJSONLTurns(path string, maxTurns int, parse func(*bufio.Scanner) []TranscriptTurn) ([]TranscriptTurn, error) {
+	const tailBytes = 2 * 1024 * 1024
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	scan := func(r io.Reader) ([]TranscriptTurn, error) {
+		sc := bufio.NewScanner(r)
+		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		turns := parse(sc)
+		if maxTurns > 0 && len(turns) > maxTurns {
+			turns = turns[len(turns)-maxTurns:]
+		}
+		return turns, sc.Err()
+	}
+	if info, err := f.Stat(); err == nil && maxTurns > 0 && info.Size() > tailBytes {
+		if _, err := f.Seek(info.Size()-tailBytes, io.SeekStart); err != nil {
+			return nil, err
+		}
+		tail := bufio.NewReader(f)
+		if _, err := tail.ReadBytes('\n'); err != nil && err != io.EOF {
+			return nil, err
+		}
+		turns, err := scan(tail)
+		if err != nil || len(turns) > 0 {
+			return turns, err
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return nil, err
+		}
+	}
+	return scan(f)
+}
+
+func readClaudeTurns(path string, maxTurns int) ([]TranscriptTurn, error) {
+	if path == "" {
+		return nil, errors.New("missing claude session file path")
+	}
+	return readJSONLTurns(path, maxTurns, parseClaudeTurns)
+}
+
+func parseClaudeTurns(sc *bufio.Scanner) []TranscriptTurn {
 	var turns []TranscriptTurn
 	for sc.Scan() {
 		var entry struct {
@@ -1457,20 +1790,17 @@ func readClaudeTurns(path string) ([]TranscriptTurn, error) {
 		}
 		turns = append(turns, turn)
 	}
-	return turns, nil
+	return turns
 }
 
-func readCodexTurns(path string) ([]TranscriptTurn, error) {
+func readCodexTurns(path string, maxTurns int) ([]TranscriptTurn, error) {
 	if path == "" {
 		return nil, errors.New("missing codex rollout path")
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	return readJSONLTurns(path, maxTurns, parseCodexTurns)
+}
+
+func parseCodexTurns(sc *bufio.Scanner) []TranscriptTurn {
 	var turns []TranscriptTurn
 	for sc.Scan() {
 		var env struct {
@@ -1522,20 +1852,17 @@ func readCodexTurns(path string) ([]TranscriptTurn, error) {
 			Timestamp: parseFlexibleMillis(env.Timestamp),
 		})
 	}
-	return turns, nil
+	return turns
 }
 
-func readAntigravityTurns(path string) ([]TranscriptTurn, error) {
+func readAntigravityTurns(path string, maxTurns int) ([]TranscriptTurn, error) {
 	if path == "" {
 		return nil, nil
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	return readJSONLTurns(path, maxTurns, parseAntigravityTurns)
+}
+
+func parseAntigravityTurns(sc *bufio.Scanner) []TranscriptTurn {
 	var turns []TranscriptTurn
 	for sc.Scan() {
 		var step struct {
@@ -1587,20 +1914,17 @@ func readAntigravityTurns(path string) ([]TranscriptTurn, error) {
 			Timestamp: parseFlexibleMillis(step.CreatedAt),
 		})
 	}
-	return turns, nil
+	return turns
 }
 
-func readPiTurns(path string) ([]TranscriptTurn, error) {
+func readPiTurns(path string, maxTurns int) ([]TranscriptTurn, error) {
 	if path == "" {
 		return nil, errors.New("missing pi session path")
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	return readJSONLTurns(path, maxTurns, parsePiTurns)
+}
+
+func parsePiTurns(sc *bufio.Scanner) []TranscriptTurn {
 	var turns []TranscriptTurn
 	for sc.Scan() {
 		var node struct {
@@ -1659,7 +1983,7 @@ func readPiTurns(path string) ([]TranscriptTurn, error) {
 		}
 		turns = append(turns, turn)
 	}
-	return turns, nil
+	return turns
 }
 
 func readOpenCodeTurns(sessionID, path string) ([]TranscriptTurn, error) {
@@ -1805,9 +2129,14 @@ func pruneJSONLBySubstring(jsonlPath, needle string) {
 	}
 }
 
-func DeleteSession(agentStr, sessionID, explicitPath string) error {
+func DeleteSession(agentStr, sessionID, explicitPath string) (err error) {
 	kind := AgentKind(strings.ToLower(strings.TrimSpace(agentStr)))
 	sessionID = strings.TrimSpace(sessionID)
+	defer func() {
+		if err == nil {
+			evictSession(kind, sessionID, explicitPath)
+		}
+	}()
 	homeDir, _ := os.UserHomeDir()
 
 	switch kind {
@@ -2026,5 +2355,3 @@ func shortID(id string) string {
 	}
 	return id[:8]
 }
-
-var _ = io.EOF

@@ -2,6 +2,7 @@ import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextView, ScrollHandle } from "gpui-base";
 import { mkdir, writeFile } from "fs/promises";
 import {
+  agents,
   appHome,
   spaces,
   panes,
@@ -31,7 +32,7 @@ import {
   withAlpha,
 } from "./shared/utils.js";
 import { getLang, tr } from "./shared/i18n.js";
-import { isPanelTabVisible, isWindowVisible, lruSet, withBgSlot } from "./shared/perf-guard.js";
+import { isPanelTabVisible, isWindowActive, isWindowVisible, lruSet, withBgSlot } from "./shared/perf-guard.js";
 import { buildInteractiveLaunch } from "./shared/cli-collab.js";
 import {
   AGENT_DEFS,
@@ -98,6 +99,13 @@ export default class PlusSessions extends View {
     this.renameInput = this.createRenameInput("");
 
     this.sessions = [];
+    this.sessionsRev = 0;
+    this.lastReloadAt = 0;
+    this.pendingReload = false;
+    this.lastAgentSig = "";
+    this.lastWsFolder = "";
+    this.visCacheKey = "";
+    this.visCacheList = [];
     this.agentStats = AGENT_DEFS.map((a) => ({ ...a, installed: false, count: 0 }));
     this.loading = true;
     this.loadedOnce = false;
@@ -109,7 +117,10 @@ export default class PlusSessions extends View {
     this.selectedIdx = 0;
     this.selectedKey = null;
     this.transcriptCache = new Map();
+    this.detailRequests = new Map();
+    this.detailReqGen = 0;
     this.loadingDetailKey = null;
+    this.turnLimit = 24;
     this.expandedThinking = new Set();
     this.handoffOpen = false;
     this.copiedTag = null;
@@ -123,6 +134,7 @@ export default class PlusSessions extends View {
       this.loading = false;
       return;
     }
+    cx.timer.every(3000, (cx) => this.refreshIfDue(cx));
 
     if (this.isOverlay) {
       cx.timer.after(150, () => this.searchInput.focus());
@@ -136,7 +148,7 @@ export default class PlusSessions extends View {
       for (;;) {
         const cmd = await nextCommand();
         if (cmd === "focus") this.handle.focus();
-        else if (cmd === "refresh") await this.reload(cx);
+        else if (cmd === "refresh") await this.reload(cx, { fresh: true });
         cx.notify();
       }
     });
@@ -215,6 +227,23 @@ export default class PlusSessions extends View {
     return effectiveSpaceFolder(active, panes());
   }
 
+  agentSig() {
+    return (agents() ?? []).map((a) => `${a.address}:${a.status}:${a.seq}`).join("|");
+  }
+
+  refreshIfDue(cx) {
+    if (!this.isVisible() || !isWindowVisible() || this.reloading) return;
+    const sig = this.agentSig();
+    const ws = this.scope === "workspace" ? toSlash(this.activeWorkspaceFolder()).toLowerCase() : "";
+    const agentChanged = sig !== this.lastAgentSig;
+    const workspaceChanged = this.scope === "workspace" && ws !== this.lastWsFolder;
+    if (agentChanged || workspaceChanged || Date.now() - this.lastReloadAt >= (isWindowActive() ? 4000 : 8000)) {
+      this.lastAgentSig = sig;
+      this.lastWsFolder = ws;
+      this.reload(cx, { silent: true, fresh: agentChanged });
+    }
+  }
+
   recomputeAgentCounts(installedMap = null) {
     this.agentStats = AGENT_DEFS.map((def) => {
       const prev = this.agentStats.find((x) => x.key === def.key);
@@ -231,40 +260,63 @@ export default class PlusSessions extends View {
     }
   }
 
-  async reload(cx) {
-    if (this.reloading) return;
+  async reload(cx, { silent = false, fresh = false } = {}) {
+    if (this.reloading) {
+      this.pendingReload = {
+        silent: this.pendingReload ? this.pendingReload.silent && silent : silent,
+        fresh: Boolean(this.pendingReload?.fresh || fresh),
+      };
+      return;
+    }
     if (!isWindowVisible() || !this.isVisible()) {
       this.loading = false;
       this.wasVisible = false;
       return;
     }
     this.reloading = true;
-    this.loading = true;
     this.error = null;
+    if (!silent && this.sessions.length === 0) {
+      this.loading = true;
+      cx.notify();
+    }
     const machine = this.machine;
     const cache = this.transcriptCache;
-    cx.notify();
+    const scope = this.scope;
+    const rev = this.sessionsRev;
+    const agentSig = this.agentSig();
+    const cwd = scope === "workspace" ? this.activeWorkspaceFolder() : "";
+    const ws = toSlash(cwd).toLowerCase();
+    const isCurrent = () => cache === this.transcriptCache && scope === this.scope && rev === this.sessionsRev;
     try {
-      const cwd = this.scope === "workspace" ? this.activeWorkspaceFolder() : "";
-      const { skipped, value: res } = await withBgSlot(() => {
-        if (!isWindowVisible() || !this.isVisible()) {
-          this.wasVisible = false;
-          return;
-        }
-        if (cache !== this.transcriptCache) return;
-        return listAllSessions({ cwd, agent: "", query: "", includeArchived: true, limit: 260, on: machine });
-      }, { priority: "normal", maxHoldMs: 12000, label: "sessions.list" });
-      if (skipped || !res || cache !== this.transcriptCache) return;
+      const list = () => listAllSessions({ cwd, includeArchived: true, limit: 260, on: machine, fresh });
+      let res;
+      if (machine) {
+        const slot = await withBgSlot(() => {
+          if (isCurrent() && isWindowVisible() && this.isVisible()) return list();
+        }, { priority: "normal", maxHoldMs: 12000, label: "sessions.list" });
+        res = slot.value;
+      } else {
+        res = await list();
+      }
+      if (!res || !isCurrent()) return;
       this.sessions = res.sessions ?? [];
+      this.sessionsRev++;
+      this.lastReloadAt = Date.now();
+      this.lastAgentSig = agentSig;
+      this.lastWsFolder = ws;
+      this.visCacheKey = "";
       const byKey = new Map((res.agents ?? []).map((a) => [a.key, a]));
       this.recomputeAgentCounts(byKey);
       this.loadedOnce = true;
+      this.ensureSelectionLoaded(cx);
     } catch (e) {
-      if (cache === this.transcriptCache) this.error = String(e?.message ?? e);
+      if (isCurrent()) this.error = String(e?.message ?? e);
     } finally {
       this.loading = false;
       this.reloading = false;
-      if (cache !== this.transcriptCache) this.reload(cx);
+      const nextOpts = this.pendingReload;
+      this.pendingReload = false;
+      if (nextOpts || cache !== this.transcriptCache) this.reload(cx, nextOpts || {});
       cx.notify();
     }
   }
@@ -313,35 +365,47 @@ export default class PlusSessions extends View {
     cx?.notify();
   }
 
-  visibleSessions() {
-    const stars = this.starredSet();
-    const titles = this.customTitles();
+  sessionPreferences() {
+    const starsArr = shared(STARRED_KEY);
+    const titlesObj = this.customTitles();
+    return { starsSet: new Set(Array.isArray(starsArr) ? starsArr : []), titlesObj };
+  }
+
+  visibleSessions({ starsSet, titlesObj } = this.sessionPreferences()) {
     const q = this.query.trim().toLowerCase();
     const wsFolder = this.scope === "workspace" ? toSlash(this.activeWorkspaceFolder()).toLowerCase() : "";
+    const key = JSON.stringify([
+      this.sessionsRev, this.scope, this.agentFilter, this.starredOnly, this.includeArchived,
+      q, wsFolder, [...starsSet], titlesObj,
+    ]);
+    if (key === this.visCacheKey) return this.visCacheList;
 
     const filtered = this.sessions.filter((s) => {
       if (!this.includeArchived && s.archived) return false;
       if (this.agentFilter !== "all" && s.agent !== this.agentFilter) return false;
       const k = sessionKey(s);
-      if (this.starredOnly && !stars.has(k) && !s.starred && !s.pinned) return false;
+      if (this.starredOnly && !starsSet.has(k) && !s.starred && !s.pinned) return false;
       if (wsFolder) {
         const scwd = toSlash(s.cwd || "").toLowerCase();
         if (!scwd || (scwd !== wsFolder && !scwd.startsWith(wsFolder + "/"))) return false;
       }
       if (q) {
-        const title = titles[k] || s.title || "";
+        const title = titlesObj[k] || s.title || "";
         const hay = `${title} ${s.preview || ""} ${s.project || ""} ${s.cwd || ""} ${s.git_branch || ""} ${s.model || ""} ${s.id} ${s.agent}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
 
-    return filtered.sort((a, b) => {
-      const sa = stars.has(sessionKey(a)) || a.pinned ? 1 : 0;
-      const sb = stars.has(sessionKey(b)) || b.pinned ? 1 : 0;
+    filtered.sort((a, b) => {
+      const sa = starsSet.has(sessionKey(a)) || a.pinned ? 1 : 0;
+      const sb = starsSet.has(sessionKey(b)) || b.pinned ? 1 : 0;
       if (sa !== sb) return sb - sa;
       return (b.updated_at || 0) - (a.updated_at || 0);
     });
+    this.visCacheKey = key;
+    this.visCacheList = filtered;
+    return filtered;
   }
 
   currentSession(list = this.visibleSessions()) {
@@ -355,19 +419,22 @@ export default class PlusSessions extends View {
     }
     this.selectedIdx = Math.max(0, Math.min(this.selectedIdx, list.length - 1));
     const chosen = list[this.selectedIdx] ?? null;
-    this.selectedKey = chosen ? sessionKey(chosen) : null;
+    const key = chosen ? sessionKey(chosen) : null;
+    if (key !== this.selectedKey) this.turnLimit = 24;
+    this.selectedKey = key;
     return chosen;
   }
 
   selectSession(s, idx, cx, openMobileDetail = false) {
     this.selectedIdx = idx;
+    if (sessionKey(s) !== this.selectedKey) this.turnLimit = 24;
     this.selectedKey = sessionKey(s);
     this.handoffOpen = false;
     this.confirmDeleteKey = null;
     if (openMobileDetail && this.isCompact()) {
       this.mobileStep = "detail";
     }
-    this.ensureSelectionLoaded(cx);
+    this.ensureSelectionLoaded(cx, s);
     cx?.notify();
   }
 
@@ -377,11 +444,16 @@ export default class PlusSessions extends View {
     if (!sel) return;
     const k = sessionKey(sel);
     const cache = this.transcriptCache;
-    if (cache.has(k)) {
-      lruSet(cache, k, cache.get(k), 20);
+    const cached = cache.get(k);
+    const version = `${sel.updated_at || 0}:${sel.size_bytes || 0}:${sel.message_count || 0}`;
+    if (cached?.version === version) {
+      lruSet(cache, k, cached, 24);
       return;
     }
-    if (this.loadingDetailKey !== null) return;
+    if (this.detailRequests.get(k)?.version === version) return;
+    const gen = ++this.detailReqGen;
+    const request = { version };
+    this.detailRequests.set(k, request);
     const machine = this.machine;
     this.loadingDetailKey = k;
     cx.spawn(async (cx) => {
@@ -390,11 +462,13 @@ export default class PlusSessions extends View {
         const detail = await readSessionTranscript(sel, { on: machine, maxMessages: 100 }).catch((e) => ({
           summary: sel, turns: [], error: String(e?.message ?? e),
         }));
-        if (cache === this.transcriptCache && this.sessions.some((s) => sessionKey(s) === k)) {
-          lruSet(cache, k, detail, 20);
+        if (cache === this.transcriptCache && this.detailRequests.get(k) === request &&
+            (gen === this.detailReqGen || this.selectedKey === k)) {
+          lruSet(cache, k, { version, detail }, 24);
         }
       } finally {
-        this.loadingDetailKey = null;
+        if (this.detailRequests.get(k) === request) this.detailRequests.delete(k);
+        if (gen === this.detailReqGen) this.loadingDetailKey = null;
         cx.notify();
       }
     });
@@ -530,7 +604,7 @@ export default class PlusSessions extends View {
 
   async handoffToAgent(s, targetKey, cx) {
     const k = sessionKey(s);
-    const detail = this.transcriptCache.get(k) ?? (await readSessionTranscript(s, { on: this.machine, maxMessages: 60 }));
+    const detail = this.transcriptCache.get(k)?.detail ?? (await readSessionTranscript(s, { on: this.machine, maxMessages: 60 }));
     const promptText = buildCrossAgentHandoffPrompt(detail);
 
     if (targetKey === "active-terminal") {
@@ -592,7 +666,7 @@ export default class PlusSessions extends View {
   async exportMarkdown(s, cx) {
     try {
       const k = sessionKey(s);
-      const detail = this.transcriptCache.get(k) ?? (await readSessionTranscript(s, { on: this.machine, maxMessages: 200 }));
+      const detail = this.transcriptCache.get(k)?.detail ?? (await readSessionTranscript(s, { on: this.machine, maxMessages: 200 }));
       const md = formatSessionMarkdown(detail);
       const exportDir = `${appHome()}/data/exports`;
       await mkdir(exportDir, { recursive: true });
@@ -636,17 +710,23 @@ export default class PlusSessions extends View {
 
   executeDelete(s, cx) {
     const k = sessionKey(s);
+    const machine = this.machine;
     cx.spawn(async (cx) => {
       try {
-        await deleteSessionRecord(s, { on: this.machine });
-        this.transcriptCache.delete(k);
-        this.sessions = this.sessions.filter((x) => sessionKey(x) !== k);
-        if (this.selectedKey === k) {
-          this.selectedKey = null;
-          if (this.isCompact()) this.mobileStep = "list";
+        if (!await deleteSessionRecord(s, { on: machine })) throw new Error(tr("删除失败", "Delete failed"));
+        if (machine === this.machine) {
+          this.transcriptCache.delete(k);
+          this.detailRequests.delete(k);
+          this.sessions = this.sessions.filter((x) => sessionKey(x) !== k);
+          this.sessionsRev++;
+          if (this.selectedKey === k) {
+            this.selectedKey = null;
+            if (this.isCompact()) this.mobileStep = "list";
+          }
+          this.recomputeAgentCounts();
+          this.ensureSelectionLoaded(cx);
+          this.reload(cx, { silent: true, fresh: true });
         }
-        this.recomputeAgentCounts();
-        this.ensureSelectionLoaded(cx);
         notify({ title: tr("已删除对话记录", "Conversation deleted"), level: "info", timeout: 1800 });
       } catch (e) {
         notify({
@@ -701,7 +781,7 @@ export default class PlusSessions extends View {
       this.resumeSession(list[this.selectedIdx], { place }, cx);
       cx.stop_propagation();
     } else if ((e.key === "r" || e.key === "R") && (e.modifiers?.control || e.modifiers?.platform)) {
-      this.reload(cx);
+      this.reload(cx, { fresh: true });
       cx.stop_propagation();
     }
   }
@@ -855,7 +935,7 @@ export default class PlusSessions extends View {
               .cursor_pointer()
               .tooltip(tr("刷新对话列表 (Ctrl+R)", "Refresh conversations (Ctrl+R)"))
               .hover((s) => s.bg(t.hover).text_color(t.foreground))
-              .on_click((_e, cx) => this.reload(cx))
+              .on_click((_e, cx) => this.reload(cx, { fresh: true }))
               .child(
                 this.loading
                   ? svg(I("spinner")).size(13).text_color(t.working).spin(900)
@@ -899,10 +979,12 @@ export default class PlusSessions extends View {
               this.scope === "all",
               tr("全部项目", "All Projects"),
               (_e, cx) => {
+                if (this.scope === "all") return;
                 this.scope = "all";
                 this.rowLimit = ROW_PAGE_SIZE;
                 this.selectedIdx = 0;
                 cx.notify();
+                this.reload(cx, { silent: this.sessions.length > 0 });
               },
             ),
           )
@@ -912,10 +994,12 @@ export default class PlusSessions extends View {
               this.scope === "workspace",
               tr("当前目录", "Current Dir"),
               (_e, cx) => {
+                if (this.scope === "workspace") return;
                 this.scope = "workspace";
                 this.rowLimit = ROW_PAGE_SIZE;
                 this.selectedIdx = 0;
                 cx.notify();
+                this.reload(cx, { silent: this.sessions.length > 0 });
               },
               this.activeWorkspaceFolder() || tr("过滤当前工作区目录", "Filter by current workspace folder"),
             ),
@@ -962,7 +1046,10 @@ export default class PlusSessions extends View {
                     this.machine = m;
                     this.rowLimit = ROW_PAGE_SIZE;
                     this.sessions = [];
+                    this.sessionsRev++;
                     this.transcriptCache = new Map();
+                    this.detailRequests.clear();
+                    this.loadingDetailKey = null;
                     this.loadedOnce = false;
                     this.selectedIdx = 0;
                     this.selectedKey = null;
@@ -1019,11 +1106,11 @@ export default class PlusSessions extends View {
       );
   }
 
-  renderSessionRow(t, s, idx, isSelected, compact) {
+  renderSessionRow(t, s, idx, isSelected, compact, starsSet, titlesObj) {
     const def = agentDef(s.agent);
     const k = sessionKey(s);
-    const isStarred = this.starredSet().has(k) || s.starred || s.pinned;
-    const title = this.displayTitle(s);
+    const isStarred = starsSet.has(k) || s.starred || s.pinned;
+    const title = titlesObj[k] || s.title || s.id || "";
 
     return v_flex()
       .id(`sess-row-${idx}-${s.id}`)
@@ -1180,9 +1267,11 @@ export default class PlusSessions extends View {
     const def = agentDef(s.agent);
     const k = sessionKey(s);
     const isStarred = this.starredSet().has(k) || s.starred || s.pinned;
-    const detail = this.transcriptCache.get(k);
+    const detail = this.transcriptCache.get(k)?.detail;
     const turns = detail?.turns ?? [];
-    const loadingTurns = this.loadingDetailKey === k && !detail;
+    const visibleTurns = turns.slice(-this.turnLimit);
+    const earlierCount = turns.length - visibleTurns.length;
+    const loadingTurns = !detail && (this.loadingDetailKey === k || this.detailRequests.has(k));
     const resumeCmd = formatResumeCommand(s);
     const installedAgents = this.agentStats.filter((a) => a.installed);
 
@@ -1506,6 +1595,23 @@ export default class PlusSessions extends View {
           .gap(10)
           .overflow_y_scrollbar()
           .track_scroll(this.detailScroll)
+          .when(earlierCount > 0, (el) =>
+            el.child(
+              div()
+                .id("sess-show-earlier")
+                .p(8)
+                .rounded(6)
+                .text_size(12)
+                .text_color(t.muted)
+                .cursor_pointer()
+                .hover((st) => st.bg(t.hover).text_color(t.foreground))
+                .on_click((_e, cx) => {
+                  this.turnLimit += 30;
+                  cx.notify();
+                })
+                .child(tr(`显示更早的 ${earlierCount} 条消息…`, `Show ${earlierCount} earlier messages…`)),
+            ),
+          )
           .when(loadingTurns, (el) =>
             el.child(
               h_flex()
@@ -1543,7 +1649,8 @@ export default class PlusSessions extends View {
             ),
           )
           .children(
-            turns.map((turn, i) => {
+            visibleTurns.map((turn, idx) => {
+              const i = earlierCount + idx;
               const isUser = turn.role === "user";
               const thinkKey = `${k}#${i}`;
               const showThink = this.expandedThinking.has(thinkKey);
@@ -1643,7 +1750,10 @@ export default class PlusSessions extends View {
     const visible = this.isVisible() && isWindowVisible();
     const becameVisible = visible && !this.wasVisible;
     this.wasVisible = visible;
-    if (!checking() && becameVisible && !this.loadedOnce) this.loadInitialData(cx);
+    if (!checking() && becameVisible) {
+      if (!this.loadedOnce) this.loadInitialData(cx);
+      else this.reload(cx, { silent: true });
+    }
     if (!checking() && this.lang !== getLang() && !this.rebuildingInput && cx?.spawn) {
       this.rebuildingInput = true;
       cx.spawn(async (cx) => {
@@ -1677,7 +1787,8 @@ export default class PlusSessions extends View {
     }
 
     const compact = this.isCompact();
-    const list = this.visibleSessions();
+    const prefs = this.sessionPreferences();
+    const list = this.visibleSessions(prefs);
     const selected = this.currentSession(list);
     if (visible) this.ensureSelectionLoaded(cx, selected);
 
@@ -1712,7 +1823,7 @@ export default class PlusSessions extends View {
           .when(!this.loading && list.length === 0, (el) => el.child(this.renderEmptyHint(t)))
           .children(
             list.slice(0, this.rowLimit).map((s, idx) =>
-              this.renderSessionRow(t, s, idx, selected && sessionKey(s) === sessionKey(selected), compact),
+              this.renderSessionRow(t, s, idx, selected && sessionKey(s) === sessionKey(selected), compact, prefs.starsSet, prefs.titlesObj),
             ),
           )
           .when(list.length > this.rowLimit, (el) =>

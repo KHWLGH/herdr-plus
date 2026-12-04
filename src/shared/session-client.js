@@ -1,8 +1,34 @@
-import { exec, home, shared } from "herdr";
-import { daemonExePath } from "./herd-client.js";
+import { exec, home } from "herdr";
+import { daemonExePath, ensureDaemonRunning } from "./herd-client.js";
 import { baseName, isWindows, joinPath, shortPath, toNativePath, toSlash } from "./utils.js";
 
 const ADMIN_BASE = "http://127.0.0.1:17502";
+let daemonHttpDeadUntil = 0;
+
+async function fetchWithTimeout(url, opts = {}, timeoutMs = 3000) {
+  const controller = typeof AbortController === "function" && typeof setTimeout === "function" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    return await fetch(url, controller ? { ...opts, signal: controller.signal } : opts);
+  } finally {
+    if (timer !== null && typeof clearTimeout === "function") clearTimeout(timer);
+  }
+}
+
+async function fetchSessionsHTTP(path, opts, timeoutMs) {
+  try {
+    const res = await fetchWithTimeout(`${ADMIN_BASE}${path}`, opts, timeoutMs);
+    if (res.ok) daemonHttpDeadUntil = 0;
+    return res;
+  } catch {
+    const now = Date.now();
+    if (now >= daemonHttpDeadUntil) {
+      daemonHttpDeadUntil = now + 12000;
+      ensureDaemonRunning().catch(() => {});
+    }
+    return null;
+  }
+}
 
 export const AGENT_DEFS = [
   { key: "claude", name: "Claude Code", icon: "icons/claude.svg", tint: false, color: "#d97757" },
@@ -234,20 +260,20 @@ export async function listAllSessions({
   includeArchived = false,
   limit = 220,
   on = null,
+  fresh = false,
 } = {}) {
   if (!on) {
-    // 1. Try ultra-fast loopback HTTP on `plus-daemon` ONLY when daemon is known running
-    // (avoids 2s Windows TCP SYN timeout when `127.0.0.1:17502` has no listener).
-    if (shared("plus.herd.summary")?.running) {
+    if (Date.now() >= daemonHttpDeadUntil) {
       try {
         const qs = new URLSearchParams();
         if (cwd) qs.set("cwd", cwd);
         if (agent && agent !== "all") qs.set("agent", agent);
         if (query) qs.set("query", query);
         if (includeArchived) qs.set("include_archived", "1");
+        if (fresh) qs.set("fresh", "1");
         qs.set("limit", String(limit));
-        const res = await fetch(`${ADMIN_BASE}/api/sessions/list?${qs.toString()}`);
-        if (res.ok) return await res.json();
+        const res = await fetchSessionsHTTP(`/api/sessions/list?${qs}`, {}, 3500);
+        if (res?.ok) return await res.json();
       } catch {}
     }
 
@@ -294,8 +320,9 @@ export async function listAllSessions({
 
 export async function readSessionTranscript(session, { on = null, maxMessages = 120 } = {}) {
   if (!session) return { summary: null, turns: [] };
+  const withSessionSummary = (detail) => ({ ...detail, summary: { ...detail.summary, ...session } });
   if (!on) {
-    if (shared("plus.herd.summary")?.running) {
+    if (Date.now() >= daemonHttpDeadUntil) {
       try {
         const qs = new URLSearchParams({
           agent: session.agent,
@@ -303,8 +330,8 @@ export async function readSessionTranscript(session, { on = null, maxMessages = 
           path: session.file_path || "",
           max_messages: String(maxMessages),
         });
-        const res = await fetch(`${ADMIN_BASE}/api/sessions/read?${qs.toString()}`);
-        if (res.ok) return await res.json();
+        const res = await fetchSessionsHTTP(`/api/sessions/read?${qs}`, {}, 4000);
+        if (res?.ok) return withSessionSummary(await res.json());
       } catch {}
     }
 
@@ -321,7 +348,7 @@ export async function readSessionTranscript(session, { on = null, maxMessages = 
       ];
       if (session.file_path) args.push("--path", session.file_path);
       const r = await exec(daemonExePath(), args, { timeout: 8000 });
-      if (r.code === 0 && r.stdout.trim()) return JSON.parse(r.stdout.trim());
+      if (r.code === 0 && r.stdout.trim()) return withSessionSummary(JSON.parse(r.stdout.trim()));
     } catch {}
   }
 
@@ -335,6 +362,18 @@ export async function readSessionTranscript(session, { on = null, maxMessages = 
 export async function deleteSessionRecord(session, { on = null } = {}) {
   if (!session) return false;
   if (!on) {
+    if (Date.now() >= daemonHttpDeadUntil) {
+      const res = await fetchSessionsHTTP("/api/sessions/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agent: session.agent, id: session.id, path: session.file_path || "" }),
+      }, 5000);
+      if (res?.ok) return true;
+      if (res) {
+        const parsed = await res.json().catch(() => null);
+        if (parsed?.error) throw new Error(parsed.error);
+      }
+    }
     const args = ["sessions", "delete", "--agent", session.agent, "--id", session.id];
     if (session.file_path) args.push("--path", session.file_path);
     const r = await exec(daemonExePath(), args, { timeout: 8000 });

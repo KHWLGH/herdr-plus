@@ -107,7 +107,7 @@ func DetectConfirmKeys(screen string) []string {
 }
 
 // EvaluateFastPath resolves obvious safe, out-of-scope, or dangerous prompts deterministically (<20ms).
-func EvaluateFastPath(child terminalInfo, childScreen string) (Verdict, bool) {
+func EvaluateFastPath(child TerminalInfo, childScreen string) (Verdict, bool) {
 	if strings.EqualFold(extractStatusKind(child.Status), "auth") {
 		return Verdict{
 			Decision: "escalate",

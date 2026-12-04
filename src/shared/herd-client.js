@@ -246,3 +246,47 @@ export async function daemonHcSend(terminal, text) {
 export async function daemonHcKeys(terminal, keys) {
   return await fetchAdminJSON("/api/hc/keys", "POST", { terminal, keys }, 4000);
 }
+
+export async function syncCollabConfig(cfg) {
+  try {
+    return await fetchAdminJSON("/api/collab/config", "POST", cfg, 4000);
+  } catch {
+    return null;
+  }
+}
+
+export async function getCollabHooksStatus() {
+  try {
+    return await fetchAdminJSON("/api/collab/hooks", "GET", null, 3000);
+  } catch {
+    return null;
+  }
+}
+
+export async function syncCollabHooks(targets = []) {
+  try {
+    return await fetchAdminJSON("/api/collab/hooks", "POST", { action: "sync", targets }, 5000);
+  } catch {
+    return null;
+  }
+}
+
+export async function removeCollabHooks(targets = []) {
+  try {
+    return await fetchAdminJSON("/api/collab/hooks", "POST", { action: "remove", targets }, 5000);
+  } catch {
+    return null;
+  }
+}
+
+export async function getCollabBrief(parent = "", compacted = false) {
+  const params = [];
+  if (parent) params.push(`parent=${encodeURIComponent(parent)}`);
+  if (compacted) params.push("compacted=1");
+  const qs = params.length ? `?${params.join("&")}` : "";
+  try {
+    return await fetchAdminJSON(`/api/collab/brief${qs}`, "GET", null, 4000);
+  } catch {
+    return null;
+  }
+}

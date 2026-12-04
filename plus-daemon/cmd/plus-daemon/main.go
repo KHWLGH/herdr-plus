@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/climodels"
+	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/hccollab"
 	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/hcreview"
 	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/hcspawn"
 	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/herd/identity"
@@ -140,6 +141,15 @@ func main() {
 			os.Exit(1)
 		}
 
+	case "hook":
+		_ = hccollab.RunHookCmd(stateDir, args)
+
+	case "collab":
+		if err := hccollab.RunCollabCmd(stateDir, args); err != nil {
+			writeJSONOrErr(err)
+			os.Exit(1)
+		}
+
 	default:
 		printUsage()
 		os.Exit(1)
@@ -165,7 +175,9 @@ Usage:
   plus-daemon sessions delete --agent <id> --id <session_id> [--path <file>]
   plus-daemon models [--cli <agy|claude|codex|opencode|pi>] [--refresh]
   plus-daemon spawn [--name <name>] [--cwd <dir>] [--on <machine>] [--parent <t>|--no-parent] [--label k=v] [--fg #hex] [--bg #hex] -- <argv...>
-  plus-daemon review --terminal <t> [--parent <p>] [--reviewer-cli <agy|claude|codex|opencode|pi>] [--model <id>] [--effort <minimal|low|medium|high|xhigh|max|ultra>] [--no-fast-path] [--dry-run] [--force] [--timeout 45]`)
+  plus-daemon review --terminal <t> [--parent <p>] [--reviewer-cli <agy|claude|codex|opencode|pi>] [--model <id>] [--effort <minimal|low|medium|high|xhigh|max|ultra>] [--no-fast-path] [--dry-run] [--force] [--timeout 45]
+  plus-daemon hook <agy|claude|codex> [--event <name>]
+  plus-daemon collab <spawn|read|status|brief|hooks> ...`)
 }
 
 func writeJSON(v any) {
@@ -641,9 +653,10 @@ func runSessionsCmd(args []string) error {
 }
 
 type sessionListEntry struct {
-	ready     chan struct{}
-	expiresAt time.Time
-	result    sessions.ListResult
+	ready       chan struct{}
+	expiresAt   time.Time
+	result      sessions.ListResult
+	invalidated bool
 }
 
 type sessionListCache struct {
@@ -651,7 +664,19 @@ type sessionListCache struct {
 	entries map[sessions.ListOptions]*sessionListEntry
 }
 
-func (c *sessionListCache) list(ctx context.Context, opts sessions.ListOptions) (sessions.ListResult, bool) {
+func (c *sessionListCache) invalidateAll() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key, entry := range c.entries {
+		if entry.expiresAt.IsZero() {
+			entry.invalidated = true
+		} else {
+			delete(c.entries, key)
+		}
+	}
+}
+
+func (c *sessionListCache) list(ctx context.Context, opts sessions.ListOptions, fresh bool) (sessions.ListResult, bool) {
 	const maxEntries = 8
 	for ctx.Err() == nil {
 		c.mu.Lock()
@@ -660,12 +685,16 @@ func (c *sessionListCache) list(ctx context.Context, opts sessions.ListOptions) 
 				c.mu.Unlock()
 				select {
 				case <-entry.ready:
+					if entry.invalidated {
+						fresh = false // Join or reuse the scan started after invalidation.
+						continue
+					}
 					return entry.result, true
 				case <-ctx.Done():
 					return sessions.ListResult{}, false
 				}
 			}
-			if time.Now().Before(entry.expiresAt) {
+			if !fresh && time.Now().Before(entry.expiresAt) {
 				c.mu.Unlock()
 				return entry.result, true
 			}
@@ -702,12 +731,138 @@ func (c *sessionListCache) list(ctx context.Context, opts sessions.ListOptions) 
 		result := sessions.ListAll(opts)
 		c.mu.Lock()
 		entry.result = result
-		entry.expiresAt = time.Now().Add(4 * time.Second)
+		entry.expiresAt = time.Now().Add(800 * time.Millisecond)
+		invalidated := entry.invalidated
+		if invalidated {
+			delete(c.entries, opts)
+		}
 		close(entry.ready)
 		c.mu.Unlock()
+		if invalidated {
+			fresh = false
+			continue
+		}
 		return result, true
 	}
 	return sessions.ListResult{}, false
+}
+
+func adminJSONError(w http.ResponseWriter, status int, message string) {
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": message})
+}
+
+func localAdminRoute(method string, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		remote, _, _ := net.SplitHostPort(r.RemoteAddr)
+		host := r.Host
+		if name, _, err := net.SplitHostPort(host); err == nil {
+			host = name
+		}
+		origin := r.Header.Get("Origin")
+		if !net.ParseIP(remote).IsLoopback() ||
+			(!strings.EqualFold(host, "localhost") && !net.ParseIP(strings.Trim(host, "[]")).IsLoopback()) ||
+			(origin != "" && origin != "http://"+r.Host) {
+			adminJSONError(w, http.StatusForbidden, "local admin request required")
+			return
+		}
+		if r.Method != method {
+			w.Header().Set("Allow", method)
+			adminJSONError(w, http.StatusMethodNotAllowed, method+" required")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func directoryRequest(w http.ResponseWriter, r *http.Request, defaultLimit, maxLimit int) (string, int, []os.DirEntry, bool) {
+	q := r.URL.Query()
+	path := q.Get("path")
+	if strings.TrimSpace(path) == "" {
+		adminJSONError(w, http.StatusBadRequest, "missing path")
+		return "", 0, nil, false
+	}
+	limit, err := strconv.Atoi(q.Get("limit"))
+	if err != nil || limit <= 0 {
+		limit = defaultLimit
+	}
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		adminJSONError(w, http.StatusNotFound, err.Error())
+		return "", 0, nil, false
+	}
+	return path, min(limit, maxLimit), entries, true
+}
+
+func handleFSDir(w http.ResponseWriter, r *http.Request) {
+	path, limit, entries, ok := directoryRequest(w, r, 501, 5000)
+	if !ok {
+		return
+	}
+	type dirEntry struct {
+		Name string `json:"name"`
+		Dir  bool   `json:"dir"`
+	}
+	result := make([]dirEntry, 0, min(limit, len(entries)))
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == ".git" {
+			continue
+		}
+		isDir := entry.IsDir()
+		if entry.Type()&os.ModeSymlink != 0 {
+			info, err := os.Stat(filepath.Join(path, name))
+			isDir = err == nil && info.IsDir()
+		}
+		result = append(result, dirEntry{Name: name, Dir: isDir})
+		if len(result) == limit {
+			break
+		}
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "entries": result})
+}
+
+func handleFSIndex(w http.ResponseWriter, r *http.Request) {
+	path, limit, entries, ok := directoryRequest(w, r, 3000, 10000)
+	if !ok {
+		return
+	}
+	files := make([]string, 0, limit)
+	queue := []string{""}
+	for i := 0; i < len(queue) && len(files) < limit && r.Context().Err() == nil; i++ {
+		dir := queue[i]
+		if dir != "" {
+			var err error
+			entries, err = os.ReadDir(filepath.Join(path, dir))
+			if err != nil {
+				continue
+			}
+		}
+		for _, entry := range entries {
+			if entry.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			name := entry.Name()
+			rel := filepath.Join(dir, name)
+			if entry.IsDir() {
+				switch name {
+				case ".git", "node_modules", "target", "dist", "build", ".venv", "__pycache__", ".next", ".cache":
+				default:
+					queue = append(queue, rel)
+				}
+				continue
+			}
+			if !entry.Type().IsRegular() {
+				continue
+			}
+			files = append(files, filepath.ToSlash(rel))
+			if len(files) == limit {
+				break
+			}
+		}
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "files": files})
 }
 
 func runServe(stateDir string, args []string) error {
@@ -803,6 +958,7 @@ func runServe(stateDir string, args []string) error {
 	initComponents()
 	modelCache := climodels.NewCache(5 * time.Minute)
 	reviewSvc := hcreview.NewService(stateDir)
+	collabSvc := hccollab.NewService(stateDir, reviewSvc, selfExe)
 	go reviewSvc.StartWatcher(ctx)
 	defer func() {
 		stopSig()
@@ -901,13 +1057,14 @@ func runServe(stateDir string, args []string) error {
 	mux.HandleFunc("/api/sessions/list", withCORS(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		limit, _ := strconv.Atoi(q.Get("limit"))
+		fresh := q.Get("fresh") == "1" || q.Get("fresh") == "true"
 		res, ok := sessionCache.list(r.Context(), sessions.ListOptions{
 			Cwd:            q.Get("cwd"),
 			Agent:          q.Get("agent"),
 			Query:          q.Get("query"),
 			IncludeArchive: q.Get("include_archived") == "1" || q.Get("include_archived") == "true",
 			Limit:          limit,
-		})
+		}, fresh)
 		if ok {
 			_ = json.NewEncoder(w).Encode(res)
 		}
@@ -924,6 +1081,26 @@ func runServe(stateDir string, args []string) error {
 		}
 		_ = json.NewEncoder(w).Encode(detail)
 	}))
+
+	mux.HandleFunc("/api/sessions/delete", localAdminRoute(http.MethodPost, func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Agent string `json:"agent"`
+			ID    string `json:"id"`
+			Path  string `json:"path"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
+			adminJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := sessions.DeleteSession(req.Agent, req.ID, req.Path); err != nil {
+			adminJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		sessionCache.invalidateAll()
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	}))
+	mux.HandleFunc("/api/fs/dir", localAdminRoute(http.MethodGet, handleFSDir))
+	mux.HandleFunc("/api/fs/index", localAdminRoute(http.MethodGet, handleFSIndex))
 
 	mux.HandleFunc("/api/models", withCORS(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
@@ -1127,6 +1304,154 @@ func runServe(stateDir string, args []string) error {
 		_ = json.NewEncoder(w).Encode(res)
 	}))
 
+	mux.HandleFunc("/api/collab/config", withCORS(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "config": collabSvc.Config()})
+		case http.MethodPost:
+			var cfg hccollab.Config
+			if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&cfg); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+			updated := collabSvc.UpdateConfig(cfg)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "config": updated})
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "GET or POST required"})
+		}
+	}))
+
+	mux.HandleFunc("/api/collab/hook", withCORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "POST required"})
+			return
+		}
+		var req hccollab.HookRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 256*1024)).Decode(&req); err != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+			return
+		}
+		res := collabSvc.EvaluateHook(r.Context(), req)
+		if !res.Inject {
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(hccollab.FormatHookOutput(req.CLI, req.Event, res.Text))
+	}))
+
+	mux.HandleFunc("/api/collab/spawn", withCORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "POST required"})
+			return
+		}
+		var req hccollab.SpawnRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 256*1024)).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		out, err := collabSvc.SpawnRole(r.Context(), req)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+
+	mux.HandleFunc("/api/collab/read", withCORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "GET required"})
+			return
+		}
+		q := r.URL.Query()
+		term := strings.TrimSpace(q.Get("terminal"))
+		if term == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "missing terminal"})
+			return
+		}
+		lines, _ := strconv.Atoi(q.Get("lines"))
+		if lines <= 0 {
+			lines = 60
+		}
+		text, err := collabSvc.ReadCompact(r.Context(), term, lines)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "terminal": term, "text": text})
+	}))
+
+	mux.HandleFunc("/api/collab/status", withCORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "GET required"})
+			return
+		}
+		parent := strings.TrimSpace(r.URL.Query().Get("parent"))
+		_ = json.NewEncoder(w).Encode(collabSvc.Status(r.Context(), parent))
+	}))
+
+	mux.HandleFunc("/api/collab/brief", withCORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "GET required"})
+			return
+		}
+		q := r.URL.Query()
+		parent := strings.TrimSpace(q.Get("parent"))
+		compacted := q.Get("compacted") == "1" || q.Get("compacted") == "true"
+		brief := collabSvc.BriefText(r.Context(), parent, compacted)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "parent": parent, "brief": brief})
+	}))
+
+	mux.HandleFunc("/api/collab/hooks", withCORS(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(hccollab.InspectHooks(stateDir))
+		case http.MethodPost:
+			var req struct {
+				Action  string   `json:"action"`
+				Targets []string `json:"targets"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+			var (
+				st  hccollab.HookStatus
+				err error
+			)
+			switch strings.ToLower(strings.TrimSpace(req.Action)) {
+			case "", "sync":
+				st, err = hccollab.SyncHooks(stateDir, selfExe, req.Targets)
+			case "remove":
+				st, err = hccollab.RemoveHooks(stateDir, req.Targets)
+			default:
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "invalid action"})
+				return
+			}
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(st)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "GET or POST required"})
+		}
+	}))
+
 	mux.HandleFunc("/api/shutdown", withCORS(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		shutdownOnce.Do(func() { close(shutdownCh) })
@@ -1140,6 +1465,11 @@ func runServe(stateDir string, args []string) error {
 	}
 	go func() {
 		_ = adminSrv.Serve(adminLn)
+	}()
+	go func() {
+		if ctx.Err() == nil {
+			sessionCache.list(ctx, sessions.ListOptions{IncludeArchive: true, Limit: 260}, false)
+		}
 	}()
 
 	// Reconcile Loop: 2s active period, 5s steady period, with ±300ms random jitter

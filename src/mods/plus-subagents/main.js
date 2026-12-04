@@ -46,6 +46,7 @@ import {
   launchPlannerTab,
   loadCliModels,
   normalizeCliKey,
+  reanchorPlannerTerminal,
   reviewBlockedSubagentInstant,
   sendMessageToTerminal,
   setCollabRoles,
@@ -118,6 +119,7 @@ export default class PlusSubagents extends View {
     this.syncingSkills = false;
     this.modelsLoading = false;
     this.resettingReviewer = false;
+    this.reanchoring = false;
     this.skillsState = { claude: false, agents: false };
 
     const activeMachine = spaces().find((s) => s.active)?.machine ?? null;
@@ -1413,6 +1415,47 @@ export default class PlusSubagents extends View {
               .gap(5)
               .flex_wrap()
               .items_center()
+              .when(live && !node.parent, (el) =>
+                el.child(
+                  actBtn(
+                    "sa-act-reanchor",
+                    "compass",
+                    this.reanchoring ? tr("重锚中…", "Anchoring…") : tr("重锚", "Re-anchor"),
+                    (_e, cx) => {
+                      if (this.reanchoring) return;
+                      this.reanchoring = true;
+                      cx.notify();
+                      cx.spawn(async (cx) => {
+                        try {
+                          const res = await reanchorPlannerTerminal(node.address, {
+                            installedAgents: this.installedAgents,
+                          });
+                          if (res?.ok) {
+                            notify({
+                              title: tr(
+                                `已重锚协同上下文 (${node.name || node.address})`,
+                                `Re-anchored collab context (${node.name || node.address})`,
+                              ),
+                              level: "success",
+                              timeout: 2200,
+                            });
+                            cx.timer.after(450, (cx) => this.refreshScreen(node.address, cx));
+                          } else {
+                            notify({
+                              title: tr("重锚失败", "Re-anchor failed"),
+                              body: String(res?.error || "failed"),
+                              level: "warning",
+                            });
+                          }
+                        } finally {
+                          this.reanchoring = false;
+                          cx.notify();
+                        }
+                      });
+                    },
+                  ),
+                ),
+              )
               .when(live, (el) =>
                 el.child(
                   actBtn("sa-act-peek", "eye", tr("透视", "Peek"), () => {
@@ -1508,6 +1551,47 @@ export default class PlusSubagents extends View {
                       });
                     },
                     { primary: true },
+                  ),
+                ),
+              )
+              .when(live && !node.parent, (el) =>
+                el.child(
+                  actBtn(
+                    "sa-act-reanchor",
+                    "compass",
+                    this.reanchoring ? tr("重锚中…", "Anchoring…") : tr("重锚", "Re-anchor"),
+                    (_e, cx) => {
+                      if (this.reanchoring) return;
+                      this.reanchoring = true;
+                      cx.notify();
+                      cx.spawn(async (cx) => {
+                        try {
+                          const res = await reanchorPlannerTerminal(node.address, {
+                            installedAgents: this.installedAgents,
+                          });
+                          if (res?.ok) {
+                            notify({
+                              title: tr(
+                                `已重锚协同上下文 (${node.name || node.address})`,
+                                `Re-anchored collab context (${node.name || node.address})`,
+                              ),
+                              level: "success",
+                              timeout: 2200,
+                            });
+                            cx.timer.after(450, (cx) => this.refreshScreen(node.address, cx));
+                          } else {
+                            notify({
+                              title: tr("重锚失败", "Re-anchor failed"),
+                              body: String(res?.error || "failed"),
+                              level: "warning",
+                            });
+                          }
+                        } finally {
+                          this.reanchoring = false;
+                          cx.notify();
+                        }
+                      });
+                    },
                   ),
                 ),
               )

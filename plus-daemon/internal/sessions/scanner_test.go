@@ -172,3 +172,117 @@ func TestFiveAgentSessionParsers(t *testing.T) {
 		t.Fatalf("expected 0 sessions after deleting all 5, still got %d: %+v", len(afterDel.Sessions), afterDel.Sessions)
 	}
 }
+
+func writeClaudeSession(t *testing.T, path, text string, mtime time.Time) {
+	t.Helper()
+	line := fmt.Sprintf(`{"type":"user","message":{"role":"user","content":%q}}`+"\n", text)
+	if err := os.WriteFile(path, []byte(line), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func claudeSessionPath(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, ".claude", "projects", "test-project")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(dir, "test-session.jsonl")
+}
+
+func TestSummaryCacheReusesUnchangedMetadata(t *testing.T) {
+	path := claudeSessionPath(t)
+	mtime := time.Unix(1764600000, 0)
+	assertPreview := func(want string) {
+		t.Helper()
+		res := sessions.ListAll(sessions.ListOptions{Agent: "claude"})
+		if len(res.Sessions) != 1 || res.Sessions[0].Preview != want {
+			t.Fatalf("want one session with preview %q, got %+v", want, res.Sessions)
+		}
+	}
+	writeClaudeSession(t, path, "first", mtime)
+	assertPreview("first")
+
+	writeClaudeSession(t, path, "other", mtime)
+	assertPreview("first")
+
+	mtime = mtime.Add(time.Second)
+	if err := os.Chtimes(path, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+	assertPreview("other")
+
+	writeClaudeSession(t, path, "longer", mtime)
+	assertPreview("longer")
+
+	writeClaudeSession(t, path, "latest", mtime)
+	sessions.InvalidateCache()
+	assertPreview("latest")
+}
+
+func TestReadTranscriptExplicitPathLargeJSONL(t *testing.T) {
+	const firstTurn = `{"type":"user","message":{"role":"user","content":"first"}}` + "\n"
+	const lastTurns = `{"type":"user","message":{"role":"user","content":"second to last"}}` + "\n" +
+		`{"type":"assistant","message":{"role":"assistant","content":"last"}}` + "\n"
+	metadataLine := `{"type":"metadata","data":"` + strings.Repeat("x", 50000) + `"}` + "\n"
+	for _, tc := range []struct {
+		name, content string
+		want          []string
+	}{
+		// The first oversized line would stop a Scanner reading from the start.
+		{"tail", strings.Repeat("x", 5*1024*1024) + "\n" + firstTurn + lastTurns, []string{"second to last", "last"}},
+		{"metadata-only tail", firstTurn + strings.Repeat(metadataLine, 50), []string{"first"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "standalone.jsonl")
+			if err := os.WriteFile(path, []byte(tc.content), 0644); err != nil {
+				t.Fatal(err)
+			}
+			detail, err := sessions.ReadTranscript("claude", "standalone", path, 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if detail.Summary.FilePath != path || len(detail.Turns) != len(tc.want) {
+				t.Fatalf("unexpected transcript: %+v", detail)
+			}
+			for i, text := range tc.want {
+				if detail.Turns[i].Text != text {
+					t.Fatalf("turn %d: want %q, got %q", i, text, detail.Turns[i].Text)
+				}
+			}
+		})
+	}
+}
+
+func TestDeleteSessionEvictsCachedSummary(t *testing.T) {
+	path := claudeSessionPath(t)
+	mtime := time.Unix(1764600000, 0)
+	writeClaudeSession(t, path, "first", mtime)
+	opts := sessions.ListOptions{Agent: "claude"}
+	res := sessions.ListAll(opts)
+	if len(res.Sessions) != 1 {
+		t.Fatalf("expected one session, got %+v", res.Sessions)
+	}
+	s := res.Sessions[0]
+	detail, err := sessions.ReadTranscript(string(s.Agent), s.ID, "", 2)
+	if err != nil || detail.Summary != s {
+		t.Fatalf("expected cached transcript summary, got %+v, err=%v", detail, err)
+	}
+	if err := sessions.DeleteSession(string(s.Agent), s.ID, path); err != nil {
+		t.Fatal(err)
+	}
+	if remaining := sessions.ListAll(opts).Sessions; len(remaining) != 0 {
+		t.Fatalf("deleted session still listed: %+v", remaining)
+	}
+	// A replacement with the same path, size and timestamp must still be parsed.
+	writeClaudeSession(t, path, "other", mtime)
+	if replacement := sessions.ListAll(opts).Sessions; len(replacement) != 1 || replacement[0].Preview != "other" {
+		t.Fatalf("expected replacement summary, got %+v", replacement)
+	}
+}

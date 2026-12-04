@@ -88,7 +88,7 @@ func TestParseArgsAndPromptBuild(t *testing.T) {
 	}
 
 	prompt := BuildReviewPrompt(
-		terminalInfo{
+		TerminalInfo{
 			Address: "t42",
 			Name:    "perf-export",
 			Cwd:     `C:\repo`,
@@ -117,7 +117,7 @@ func TestScreenFingerprintStability(t *testing.T) {
 }
 
 func TestEvaluateFastPath(t *testing.T) {
-	child := terminalInfo{Address: "t5", Cwd: `C:\repo`}
+	child := TerminalInfo{Address: "t5", Cwd: `C:\repo`}
 
 	// 1. Workspace trust prompt -> fast approve
 	v, hit := EvaluateFastPath(child, "Do you trust the files in this folder?\n> 1. Yes, proceed\n  2. No, exit")
@@ -150,7 +150,7 @@ func TestEvaluateFastPath(t *testing.T) {
 	}
 
 	// 6. Auth status kind -> fast escalate
-	authChild := terminalInfo{
+	authChild := TerminalInfo{
 		Address: "t9",
 		Status:  map[string]any{"state": "blocked", "kind": "auth"},
 	}

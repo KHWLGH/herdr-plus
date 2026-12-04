@@ -26,8 +26,9 @@ import {
   toggleSidebarSheet,
   withAlpha,
 } from "./shared/utils.js";
-import { ensureDaemonRunning, getReviewerStatus, syncReviewerConfig } from "./shared/herd-client.js";
+import { ensureDaemonRunning, getReviewerStatus, syncCollabConfig, syncReviewerConfig } from "./shared/herd-client.js";
 import {
+  buildCollabDaemonConfig,
   COLLAB_BLOCKED_NOTIFIED_KEY,
   ensureCollabSkillsUpToDate,
   getCollabRoles,
@@ -97,6 +98,7 @@ export default class PlusTabs extends View {
           effort: roles.efforts?.reviewer || "",
           fast_path: roles.fastPath,
         });
+        await syncCollabConfig(buildCollabDaemonConfig(roles));
         const st = await getReviewerStatus();
         if (st?.ok) this.lastReviewerSeq = Number(st.latest_seq ?? 0);
       }
