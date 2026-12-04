@@ -6,6 +6,7 @@ import {
   settings,
   readTextFile,
   writeTextFile,
+  watchFolder,
   shared,
   run,
   exec,
@@ -21,6 +22,7 @@ import {
   baseName,
   bumpGitState,
   dirName,
+  isWindowsExec,
   joinPath,
   openDiffTab,
   sendToActiveAgent,
@@ -32,6 +34,7 @@ import {
   classifyDiffLine,
   clearImageMemCache,
   collectAllImageSources,
+  collectAllMermaidBlocks,
   findMatchRanges,
   isDarkColorHex,
   measureDisplayWidth,
@@ -42,10 +45,12 @@ import {
   resolveRelativeLink,
   searchMarkdownBlocks,
   stageImageToAppCache,
+  stageMermaidSvg,
   tokenizeMarkdownCode,
 } from "./shared/md-engine.js";
 import { tr } from "./shared/i18n.js";
-import { lruSet, withBgSlot } from "./shared/perf-guard.js";
+import { isWindowVisible, lruSet, withBgSlot } from "./shared/perf-guard.js";
+import { resolveGitRoot, getCachedRepoStatus, invalidateRepoStatus, GIT_READ } from "./shared/git-cache.js";
 
 const LANG_MAP = {
   ts: "js",
@@ -121,6 +126,23 @@ function gitBadgeText(key) {
     case "modified": return tr("已修改", "Modified");
     default: return null;
   }
+}
+
+function gitFileStatus(xy) {
+  const status = { badgeKey: null, colorKey: "muted", staged: false, unstaged: false, untracked: false, ignored: false };
+  if (!xy) return status;
+  if (xy === "!!") return { ...status, badgeKey: "ignored", colorKey: "dim", ignored: true };
+  if (xy === "??") return { ...status, badgeKey: "untracked", colorKey: "ansi2", untracked: true };
+  if (xy.includes("U") || xy === "AA" || xy === "DD") {
+    return { ...status, badgeKey: "conflict", colorKey: "ansi1", staged: true, unstaged: true };
+  }
+  status.staged = xy[0] !== " " && xy[0] !== "?";
+  status.unstaged = xy[1] !== " ";
+  if (xy[0] === "D" || xy[1] === "D") return { ...status, badgeKey: "deleted", colorKey: "ansi1" };
+  if (xy[0] === "A" || (status.staged && !status.unstaged)) {
+    return { ...status, badgeKey: "staged", colorKey: "ansi2" };
+  }
+  return { ...status, badgeKey: "modified", colorKey: "blocked" };
 }
 
 function fileExt(path) {
@@ -226,7 +248,10 @@ export default class PlusViewer extends View {
     this.parsedMd = { blocks: [], headings: [], refMap: {}, footnoteOrder: {}, anchorToBlock: {} };
     this.resetMdCache();
     this.stagedImages = {}; // src -> { status, relPath, width, height, error }
+    this.stagedMermaid = {}; // cacheKey -> { status, relPath, width, height, kind, title }
+    this.lastMermaidThemeSig = "";
     this.standaloneImg = null;
+    this.imageRequest = 0;
     this.imgZoom = "fit"; // "fit" | 0.5 | 1 | 1.5 | 2
     this.imgBg = "surface"; // "surface" | "dark" | "light"
     this.copiedKey = null;
@@ -237,7 +262,9 @@ export default class PlusViewer extends View {
     this.editor = null;
     this.lastReqAt = 0;
     this.gitInfo = null;
-    this.gitRoots = new Map();
+    this.gitRequest = 0;
+    this.fileWatch = null;
+    this.wasVisible = false;
     this.lastBumpAt = shared("plus.git.bump") ?? 0;
 
     // Preview Ctrl+F in-document search
@@ -276,12 +303,23 @@ export default class PlusViewer extends View {
     }
   }
 
+  close() {
+    this.cancelFileWatch();
+    this.docRev++;
+    this.editGen++;
+    this.editor?.release();
+    this.editor = null;
+    this.findInput?.release();
+    this.findInput = null;
+  }
+
   resetMdCache() {
     this.mdCache = {
       inline: new Map(),
       chunks: new Map(),
       tableWeights: new WeakMap(),
       codeLines: new Map(),
+      mermaidParsed: new Map(),
     };
   }
 
@@ -299,9 +337,8 @@ export default class PlusViewer extends View {
     if (!cache) return splitWrapChunks(text);
     let res = cache.get(text);
     if (!res) {
-      if (cache.size >= 2000) cache.clear();
       res = splitWrapChunks(text);
-      cache.set(text, res);
+      lruSet(cache, text, res, 2000);
     }
     return res;
   }
@@ -309,6 +346,63 @@ export default class PlusViewer extends View {
   myPane() {
     const ps = panes();
     return ps.find((x) => x.mod === "plus-viewer" && x.focused) ?? ps.find((x) => x.mod === "plus-viewer") ?? null;
+  }
+
+  isViewerVisible() {
+    if (!isWindowVisible()) return false;
+    const mine = this.myPane();
+    if (!mine) return false;
+    return spaces().some((s) => s.active && s.tabs?.some((t) => t.active && t.id === mine.tab));
+  }
+
+  cancelFileWatch() {
+    const watch = this.fileWatch;
+    this.fileWatch = null;
+    watch?.pending?.cancel();
+  }
+
+  ensureFileWatch(fullPath, cx) {
+    if (this.on || !fullPath || !this.isViewerVisible()) {
+      this.cancelFileWatch();
+      return;
+    }
+    const dir = dirName(fullPath);
+    if (this.fileWatch?.dir === dir) return;
+    this.cancelFileWatch();
+    const watch = { dir, pending: null, timerPending: false };
+    this.fileWatch = watch;
+    const windows = isWindowsExec(this.on);
+    const pathKey = (p) => windows ? toSlash(p).toLowerCase() : toSlash(p);
+    const dirKey = pathKey(dir);
+    cx.spawn(async (cx) => {
+      try {
+        while (this.fileWatch === watch && this.isViewerVisible()) {
+          watch.pending = watchFolder(dir);
+          const paths = await watch.pending;
+          watch.pending = null;
+          if (!paths.length || this.fileWatch !== watch || !this.isViewerVisible()) break;
+          const curKey = pathKey(this.absPath());
+          if (!paths.some((p) => {
+            const key = pathKey(p);
+            return key === curKey || key === dirKey;
+          })) continue;
+          if (this.gitInfo?.gitRoot) invalidateRepoStatus(this.gitInfo.gitRoot, this.on);
+          if (watch.timerPending) continue;
+          watch.timerPending = true;
+          cx.timer.after(150, (cx) => {
+            watch.timerPending = false;
+            if (this.fileWatch !== watch || !this.isViewerVisible()) return;
+            const curAbs = this.absPath();
+            this.loadGitInfo(curAbs, this.on, cx);
+            if (this.dirty) return;
+            if (IMG_EXTS.has(fileExt(this.file))) this.loadStandaloneImage(curAbs, this.on, cx, true);
+            else this.syncDiskContentIfChanged(curAbs, cx);
+          });
+        }
+      } catch {} finally {
+        if (this.fileWatch === watch) this.fileWatch = null;
+      }
+    });
   }
 
   spaceId() {
@@ -335,7 +429,10 @@ export default class PlusViewer extends View {
   }
 
   hasDocImages() {
-    return collectAllImageSources(this.parsedMd.blocks, this.parsedMd.refMap).length > 0;
+    return (
+      collectAllImageSources(this.parsedMd.blocks, this.parsedMd.refMap).length > 0 ||
+      collectAllMermaidBlocks(this.parsedMd.blocks).length > 0
+    );
   }
 
   recomputeFindHits(jumpFirst = false) {
@@ -359,7 +456,7 @@ export default class PlusViewer extends View {
     this.findOpen = true;
     this.recomputeFindHits(false);
     cx.notify();
-    cx.timer.after(40, () => this.findInput.focus());
+    cx.timer.after(40, () => this.findInput?.focus());
   }
 
   closeFind(cx) {
@@ -373,12 +470,19 @@ export default class PlusViewer extends View {
   }
 
   jumpToAnchor(anchor) {
-    if (!anchor) return false;
-    const norm = String(anchor).trim().toLowerCase().replace(/^#/, "");
+    const norm = String(anchor ?? "").trim().toLowerCase().replace(/^#/, "");
+    if (!norm) {
+      this.mdScroll.scroll_to_item(0);
+      return true;
+    }
     const map = this.parsedMd.anchorToBlock ?? {};
     const exact = map[norm] ?? map[`user-content-${norm}`];
     if (exact !== undefined) {
       this.mdScroll.scroll_to_item(exact);
+      return true;
+    }
+    if (norm === "top" || norm === "readme-top") {
+      this.mdScroll.scroll_to_item(0);
       return true;
     }
     // Fuzzy fallback: strip non-word chars
@@ -393,6 +497,9 @@ export default class PlusViewer extends View {
   }
 
   loadStandaloneImage(fullPath, on, cx, forceRefresh = false) {
+    const docRev = this.docRev;
+    const request = ++this.imageRequest;
+    const isCurrent = () => this.docRev === docRev && this.imageRequest === request && this.absPath() === fullPath;
     this.loading = true;
     this.error = null;
     this.standaloneImg = null;
@@ -400,14 +507,14 @@ export default class PlusViewer extends View {
     cx.spawn(async (cx) => {
       try {
         const staged = await stageImageToAppCache(fullPath, dirName(fullPath), on, { forceRefresh });
-        if (this.absPath() !== fullPath) return;
+        if (!isCurrent()) return;
         this.standaloneImg = staged;
       } catch (e) {
-        if (this.absPath() === fullPath) {
+        if (isCurrent()) {
           this.error = `${tr("无法加载图片", "Failed to load image")}: ${e.message ?? e}`;
         }
       } finally {
-        if (this.absPath() === fullPath) this.loading = false;
+        if (isCurrent()) this.loading = false;
         cx.notify();
       }
     });
@@ -421,6 +528,8 @@ export default class PlusViewer extends View {
     this.error = null;
     this.dirty = false;
     this.stagedImages = {};
+    this.stagedMermaid = {};
+    this.lastMermaidThemeSig = "";
     this.standaloneImg = null;
     this.detailsState.clear();
     this.rawToggleSet.clear();
@@ -442,7 +551,10 @@ export default class PlusViewer extends View {
 
     const ext = fileExt(file);
     const fullPath = this.absPath();
+    const docRev = this.docRev;
+    const isCurrent = () => this.docRev === docRev && this.absPath() === fullPath;
     this.gitInfo = null;
+    this.ensureFileWatch(fullPath, cx);
     this.loadGitInfo(fullPath, on, cx);
 
     if (IMG_EXTS.has(ext)) {
@@ -453,7 +565,7 @@ export default class PlusViewer extends View {
     cx.spawn(async (cx) => {
       try {
         const content = await readTextFile(fullPath, { on });
-        if (this.absPath() !== fullPath) return;
+        if (!isCurrent()) return;
         if (content === null) {
           this.error = tr("文件不存在或无法读取", "File does not exist or cannot be read");
           return;
@@ -533,11 +645,11 @@ export default class PlusViewer extends View {
           this.editor.focus();
         }
       } catch (e) {
-        if (this.absPath() === fullPath) {
+        if (isCurrent()) {
           this.error = `${tr("读取失败", "Failed to read file")}: ${e.message ?? e}`;
         }
       } finally {
-        if (this.absPath() === fullPath) this.loading = false;
+        if (isCurrent()) this.loading = false;
         cx.notify();
       }
     });
@@ -558,6 +670,54 @@ export default class PlusViewer extends View {
     });
   }
 
+  mermaidThemeInfo(t) {
+    const dark = isDarkColorHex(t.background);
+    return {
+      dark,
+      surface: t.surface || (dark ? "#161b22" : "#ffffff"),
+      foreground: t.foreground || (dark ? "#e6edf3" : "#1f2328"),
+      muted: t.muted || (dark ? "#9198a1" : "#59636e"),
+      border: t.border || (dark ? "#3d444d" : "#d1d9e0"),
+      accent: t.accent || (dark ? "#4493f8" : "#0969da"),
+    };
+  }
+
+  mermaidThemeSig(info) {
+    return `${info.dark ? "d" : "l"}:${info.surface}:${info.accent}:${info.foreground}:${info.border}`;
+  }
+
+  mermaidCacheKey(code, t) {
+    const info = this.mermaidThemeInfo(t);
+    return `${this.mermaidThemeSig(info)}\0${String(code ?? "").trim()}`;
+  }
+
+  stageOneMermaid(code, t, targetAbs, cx, forceRefresh = false) {
+    const cacheKey = this.mermaidCacheKey(code, t);
+    if (!forceRefresh && this.stagedMermaid[cacheKey]) return;
+    const info = this.mermaidThemeInfo(t);
+    this.stagedMermaid[cacheKey] = { status: "loading" };
+    cx.spawn(async (cx) => {
+      try {
+        const staged = await stageMermaidSvg(code, info);
+        if (this.absPath() !== targetAbs) return;
+        this.stagedMermaid[cacheKey] = staged ? { status: "ready", ...staged } : { status: "unsupported" };
+      } catch (e) {
+        if (this.absPath() !== targetAbs) return;
+        this.stagedMermaid[cacheKey] = { status: "error", error: String(e.message ?? e) };
+      }
+      this.scheduleNotify(cx);
+    });
+  }
+
+  stageDocMermaids(cx, t = theme(), { forceRefresh = false } = {}) {
+    const targetAbs = this.absPath();
+    const info = this.mermaidThemeInfo(t);
+    this.lastMermaidThemeSig = this.mermaidThemeSig(info);
+    for (const code of collectAllMermaidBlocks(this.parsedMd.blocks)) {
+      this.stageOneMermaid(code, t, targetAbs, cx, forceRefresh);
+    }
+  }
+
   stageDocImages(cx, { forceRefresh = false } = {}) {
     const targetAbs = this.absPath();
     const baseDir = dirName(targetAbs);
@@ -566,6 +726,7 @@ export default class PlusViewer extends View {
       if (!forceRefresh && this.stagedImages[src]) continue;
       this.stageOneImage(src, targetAbs, baseDir, on, cx, forceRefresh);
     }
+    this.stageDocMermaids(cx, theme(), { forceRefresh });
   }
 
   retryImage(src, cx) {
@@ -577,22 +738,29 @@ export default class PlusViewer extends View {
   reloadAllImages(cx) {
     clearImageMemCache();
     this.stagedImages = {};
+    this.stagedMermaid = {};
     this.stageDocImages(cx, { forceRefresh: true });
     cx.notify();
   }
 
   saveFile(cx) {
     if (!this.editor || !this.dirty || this.on) return;
-    const next = this.editor.value();
+    const editor = this.editor;
+    const next = editor.value();
     const fullPath = this.absPath();
     const expected = this.snapshot;
+    const gitRoot = this.gitInfo?.gitRoot;
+    const on = this.on;
     cx.spawn(async (cx) => {
       try {
         await writeTextFile(fullPath, next, expected);
-        this.snapshot = next;
-        this.dirty = false;
+        if (this.editor === editor) {
+          this.snapshot = next;
+          this.dirty = editor.value() !== next;
+        }
+        invalidateRepoStatus(gitRoot, on);
         bumpGitState();
-        this.loadGitInfo(fullPath, this.on, cx);
+        if (this.editor === editor) this.loadGitInfo(fullPath, on, cx);
         notify({ title: tr("已保存文件", "File saved"), body: baseName(fullPath), level: "success", timeout: 2000 });
       } catch (e) {
         notify({
@@ -609,76 +777,56 @@ export default class PlusViewer extends View {
     const root = this.root;
     if (!root || !fullPath) return;
     const docRev = this.docRev;
-    const rootKey = JSON.stringify([on ?? null, toSlash(root)]);
-    const readGit = (args, cwd) => withBgSlot(
-      () => exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", ...args], { cwd, on, timeout: 6000 }),
-      { priority: "low", maxHoldMs: 8000, label: "viewer.git" },
-    ).catch(() => ({ value: null }));
+    const request = ++this.gitRequest;
+    const isCurrent = () => this.docRev === docRev && this.gitRequest === request && this.absPath() === fullPath;
     cx.spawn(async (cx) => {
-      let gitRoot = this.gitRoots.get(rootKey);
-      if (gitRoot === undefined) {
-        const { value: top } = await readGit(["rev-parse", "--show-toplevel"], root);
-        if (!top) return;
-        gitRoot = top.code === 0 ? toSlash(top.stdout.trim()) : null;
-      }
-      lruSet(this.gitRoots, rootKey, gitRoot, 32);
-      if (!gitRoot || this.docRev !== docRev || this.absPath() !== fullPath) return;
+      const gitRoot = await resolveGitRoot(root, on).catch(() => null);
+      if (!gitRoot || !isCurrent()) return;
       const normFull = toSlash(fullPath);
-      const gLow = gitRoot.toLowerCase();
-      if (!normFull.toLowerCase().startsWith(gLow + "/")) return;
-      const repoRel = normFull.slice(gitRoot.length + 1);
+      const rootSlash = toSlash(gitRoot);
+      const rootPrefix = rootSlash.endsWith("/") ? rootSlash : `${rootSlash}/`;
+      const windows = isWindowsExec(on) || /^[A-Za-z]:\//.test(rootSlash);
+      const foldCase = (p) => windows ? p.toLowerCase() : p;
+      if (!foldCase(normFull).startsWith(foldCase(rootPrefix))) return;
+      const repoRel = normFull.slice(rootPrefix.length);
 
-      const status = await readGit(["status", "--porcelain=v1", "-z", "--no-renames", "--ignored=matching", "--", repoRel], gitRoot);
-      if (status.skipped || this.docRev !== docRev || this.absPath() !== fullPath) return;
-      const log = await readGit(["log", "-n", "1", "--format=%H%x09%h%x09%cr%x09%an%x09%s", "--", repoRel], gitRoot);
-      if (log.skipped || this.docRev !== docRev || this.absPath() !== fullPath) return;
-      const stRes = status.value;
-      const logRes = log.value;
-
-      let badgeKey = null;
-      let colorKey = "muted";
-      let staged = false;
-      let unstaged = false;
-      let untracked = false;
-      let ignored = false;
-
-      if (stRes?.code === 0 && stRes.stdout) {
-        const tok = stRes.stdout.split("\0").find(Boolean);
-        if (tok) {
-          const xy = tok.slice(0, 2);
-          if (xy === "!!") {
-            badgeKey = "ignored";
-            colorKey = "dim";
-            ignored = true;
-          } else if (xy === "??") {
-            badgeKey = "untracked";
-            colorKey = "ansi2";
-            untracked = true;
-          } else if (xy.includes("U") || xy === "AA" || xy === "DD") {
-            badgeKey = "conflict";
-            colorKey = "ansi1";
-            staged = true;
-            unstaged = true;
-          } else if (xy[0] === "A") {
-            badgeKey = "staged";
-            colorKey = "ansi2";
-            staged = true;
-            unstaged = xy[1] !== " ";
-          } else if (xy[0] === "D" || xy[1] === "D") {
-            badgeKey = "deleted";
-            colorKey = "ansi1";
-            staged = xy[0] !== " ";
-            unstaged = xy[1] !== " ";
-          } else {
-            staged = xy[0] !== " " && xy[0] !== "?";
-            unstaged = xy[1] !== " ";
-            badgeKey = staged && !unstaged ? "staged" : "modified";
-            colorKey = staged && !unstaged ? "ansi2" : "blocked";
-          }
-        }
+      const cached = getCachedRepoStatus(gitRoot, on, 4000);
+      let fileStatus;
+      if (cached) {
+        const relKey = foldCase(repoRel);
+        const entry = cached.parsed.entries.find(({ path }) => foldCase(toSlash(path)) === relKey);
+        const ignored = !entry && cached.parsed.ignored.some((path) => {
+          const ignoredKey = foldCase(toSlash(path).replace(/\/+$/, ""));
+          return ignoredKey && (relKey === ignoredKey || relKey.startsWith(`${ignoredKey}/`));
+        });
+        fileStatus = gitFileStatus(entry?.xy ?? (ignored ? "!!" : null));
+        this.gitInfo = { gitRoot, repoRel, ...fileStatus, lastCommit: this.gitInfo?.lastCommit ?? null };
+        cx.notify();
       }
 
-      let lastCommit = null;
+      const readGit = (args) => withBgSlot(
+        () => isCurrent() ? exec("git", [...GIT_READ, ...args], { cwd: gitRoot, on, timeout: 6000 }) : null,
+        { priority: "normal", maxHoldMs: 8000, label: "viewer.git" },
+      ).catch(() => ({ value: null }));
+      const [log, status] = await Promise.all([
+        readGit(["log", "-n", "1", "--format=%H%x09%h%x09%cr%x09%an%x09%s", "--", repoRel]),
+        cached ? null : readGit(["status", "--porcelain=v1", "-z", "--no-renames", "--ignored=matching", "--", repoRel]),
+      ]);
+      if (!isCurrent()) return;
+      if (log.skipped || status?.skipped) {
+        cx.timer.after(500, (cx) => {
+          if (isCurrent() && this.isViewerVisible()) this.loadGitInfo(fullPath, on, cx);
+        });
+      }
+      if (status?.skipped) return;
+      if (!fileStatus) {
+        const stRes = status.value;
+        const xy = stRes?.code === 0 ? stRes.stdout.slice(0, 2) : null;
+        fileStatus = gitFileStatus(xy);
+      }
+
+      const logRes = log.value;
+      let lastCommit = log.skipped ? this.gitInfo?.lastCommit ?? null : null;
       if (logRes?.code === 0 && logRes.stdout.trim()) {
         const [sha, shortSha, relTime, author, ...subjParts] = logRes.stdout.trim().split("\t");
         if (sha && shortSha) {
@@ -692,17 +840,17 @@ export default class PlusViewer extends View {
         }
       }
 
-      this.gitInfo = { gitRoot, repoRel, badgeKey, colorKey, staged, unstaged, untracked, ignored, lastCommit };
+      this.gitInfo = { gitRoot, repoRel, ...fileStatus, lastCommit };
       cx.notify();
     });
   }
 
   syncDiskContentIfChanged(fullPath, cx) {
     const on = this.on;
-    const expectedOld = this.snapshot;
+    const docRev = this.docRev;
     cx.spawn(async (cx) => {
       const content = await readTextFile(fullPath, { on }).catch(() => null);
-      if (content === null || content === expectedOld || this.dirty || this.absPath() !== fullPath) return;
+      if (content === null || content === this.snapshot || this.dirty || this.docRev !== docRev || this.absPath() !== fullPath) return;
       this.loadTarget(this.root, this.file, on, null, cx);
     });
   }
@@ -736,8 +884,8 @@ export default class PlusViewer extends View {
     openOverlay({
       mod: "plus-viewer",
       kind: "dialog",
-      width: 920,
-      height: 680,
+      width: 1080,
+      height: 740,
       props: { lightbox: { relPath: st.relPath, alt, width: st.width, height: st.height, source: src } },
     });
   }
@@ -752,8 +900,8 @@ export default class PlusViewer extends View {
   }
 
   renderLightbox(lb, t) {
-    const maxW = 840;
-    const maxH = 560;
+    const maxW = 1000;
+    const maxH = 620;
     const ratio = Math.min(maxW / Math.max(1, lb.width), maxH / Math.max(1, lb.height), 2);
     const w = Math.max(40, Math.round(lb.width * ratio));
     const h = Math.max(40, Math.round(lb.height * ratio));
@@ -1264,14 +1412,28 @@ export default class PlusViewer extends View {
   }
 
   // =========================================================================
-  // Native Mermaid Diagram Renderer (flowchart / sequence / state / pie / class)
+  // Native Mermaid Vector SVG Diagram Renderer
+  // (flowchart / xychart / sequence / state / pie / class / er / gantt / timeline / mindmap / gitGraph)
   // =========================================================================
 
-  renderMermaidBlock(b, key, t) {
-    const parsed = parseMermaidDiagram(b.code);
-    const showRaw = !parsed || this.rawToggleSet.has(key);
+  cachedMermaidMeta(code) {
+    const cache = this.mdCache?.mermaidParsed;
+    if (cache?.has(code)) return cache.get(code);
+    const parsed = parseMermaidDiagram(code);
+    const meta = parsed ? { kind: parsed.kind, title: parsed.title || "" } : null;
+    if (cache) lruSet(cache, code, meta, 200);
+    return meta;
+  }
+
+  renderMermaidBlock(b, key, maxImgW, t) {
+    const meta = this.cachedMermaidMeta(b.code);
+    const st = this.stagedMermaid[this.mermaidCacheKey(b.code, t)];
+    const supported = Boolean(meta) && st?.status !== "unsupported";
+    const showRaw = !supported || this.rawToggleSet.has(key);
     const copied = this.copiedKey === key;
-    const isDark = isDarkColorHex(t.background);
+    const isReady = st?.status === "ready";
+    const kindLabel = st?.kind || meta?.kind || "";
+    const titleLabel = st?.title || meta?.title || `Mermaid · ${kindLabel || "diagram"}`;
 
     const header = h_flex()
       .w_full()
@@ -1292,14 +1454,36 @@ export default class PlusViewer extends View {
               .text_size(11.5)
               .font_medium()
               .text_color(t.muted)
-              .child(parsed ? `Mermaid · ${parsed.kind}` : "mermaid"),
+              .child(kindLabel ? `Mermaid · ${kindLabel}` : "mermaid"),
           ),
       )
       .child(
         h_flex()
           .gap(6)
           .items_center()
-          .when(Boolean(parsed), (el) =>
+          .when(isReady && !showRaw, (el) =>
+            el.child(
+              h_flex()
+                .id(`md-mmd-zoom-${key}`)
+                .px(7)
+                .py(2)
+                .gap(4)
+                .items_center()
+                .rounded(5)
+                .border_1()
+                .border_color(t.border)
+                .bg(t.surface)
+                .text_size(11)
+                .text_color(t.muted)
+                .cursor_pointer()
+                .tooltip(tr("放大查看完整图表", "Open full-size diagram"))
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_click(() => this.openImageLightbox(st, titleLabel, "mermaid.svg"))
+                .child(svg("mods/plus-viewer/assets/zoom.svg").size(11))
+                .child(tr("放大", "Zoom")),
+            ),
+          )
+          .when(supported, (el) =>
             el.child(
               div()
                 .id(`md-mmd-tog-${key}`)
@@ -1346,307 +1530,63 @@ export default class PlusViewer extends View {
           ),
       );
 
+    let body = null;
     if (showRaw) {
-      return v_flex()
-        .id(`md-mmd-${key}`)
+      body = this.renderCodeLinesBody(b.code, "mermaid", key, t);
+    } else if (!st || st.status === "loading") {
+      body = h_flex()
         .w_full()
-        .flex_none()
-        .my(6)
-        .rounded(8)
-        .border_1()
-        .border_color(t.border)
-        .bg(t.surface)
-        .overflow_hidden()
-        .child(header)
+        .p(18)
+        .gap(8)
+        .items_center()
+        .justify_center()
+        .text_size(12)
+        .text_color(t.dim)
+        .child(svg("mods/plus-viewer/assets/spinner.svg").size(13).spin(900).text_color(t.accent))
+        .child(tr("正在渲染 Mermaid 图表…", "Rendering Mermaid diagram…"));
+    } else if (st.status === "error") {
+      body = v_flex()
+        .w_full()
+        .child(
+          div()
+            .px(12)
+            .py(6)
+            .text_size(11.5)
+            .text_color(t.ansi1)
+            .child(`${tr("Mermaid 渲染失败", "Mermaid render failed")}: ${st.error}`),
+        )
         .child(this.renderCodeLinesBody(b.code, "mermaid", key, t));
-    }
+    } else {
+      const availW = Math.max(240, maxImgW - 24);
+      const fitScale = st.width > availW ? availW / st.width : 1;
+      const scale = fitScale < 0.66 ? 0.66 : fitScale;
+      const drawW = Math.max(40, Math.round(st.width * scale));
+      const drawH = Math.max(40, Math.round(st.height * scale));
+      const needsScroll = drawW > availW;
+      const imgCard = div()
+        .id(`md-mmd-img-${key}`)
+        .flex_none()
+        .cursor_pointer()
+        .tooltip(`${titleLabel} · ${st.width} × ${st.height} (${tr("点击放大", "Click to zoom")})`)
+        .hover((s) => s.opacity(0.95))
+        .on_click((_e, cx) => {
+          this.openImageLightbox(st, titleLabel, "mermaid.svg");
+          cx.stop_propagation();
+        })
+        .child(image(st.relPath).w(drawW).h(drawH).flex_none().rounded(4));
 
-    let diagramBody = null;
-
-    if (parsed.kind === "pie") {
-      const palette = [t.accent, t.ansi2, t.ansi5, t.blocked, t.ansi6, t.ansi1, t.ansi3];
-      diagramBody = v_flex()
-        .w_full()
-        .p(16)
-        .gap(10)
-        .when(Boolean(parsed.title), (el) =>
-          el.child(div().text_size(13).font_semibold().text_color(t.foreground).child(parsed.title)),
-        )
-        .children(
-          parsed.items.map((it, ii) => {
-            const col = palette[ii % palette.length] || t.accent;
-            const barW = Math.max(8, Math.round(it.pct * 2.8));
-            return h_flex()
-              .id(`mmd-pie-${key}-${ii}`)
-              .w_full()
-              .gap(10)
-              .items_center()
-              .child(div().size(10).flex_none().rounded(3).bg(col))
-              .child(div().w(140).flex_none().truncate().text_size(12).text_color(t.foreground).child(it.label))
-              .child(
-                h_flex()
-                  .flex_1()
-                  .h(14)
-                  .rounded(4)
-                  .bg(t.raised)
-                  .overflow_hidden()
-                  .child(div().h_full().w(barW).rounded(4).bg(col)),
-              )
-              .child(
-                div()
-                  .w(84)
-                  .flex_none()
-                  .text_right()
-                  .text_size(11.5)
-                  .text_color(t.muted)
-                  .child(`${it.pct.toFixed(1)}% (${it.value})`),
-              );
-          }),
-        );
-    } else if (parsed.kind === "sequence") {
-      const pMap = new Map(parsed.participants.map((p) => [p.id, p.label]));
-      diagramBody = v_flex()
-        .w_full()
-        .p(14)
-        .gap(10)
-        .child(
-          h_flex()
+      body = needsScroll
+        ? div()
+            .id(`md-mmd-sc-${key}`)
             .w_full()
-            .flex_wrap()
-            .gap(8)
-            .pb(8)
-            .border_b(1)
-            .border_color(t.border)
-            .children(
-              parsed.participants.map((p, pi) =>
-                div()
-                  .id(`mmd-sp-${key}-${pi}`)
-                  .px(10)
-                  .py(4)
-                  .rounded(6)
-                  .border_1()
-                  .border_color(withAlpha(t.accent, "66"))
-                  .bg(withAlpha(t.accent, isDark ? "18" : "10"))
-                  .text_size(12)
-                  .font_semibold()
-                  .text_color(t.foreground)
-                  .child(p.label),
-              ),
-            ),
-        )
-        .children(
-          parsed.steps.map((st, si) => {
-            if (st.type === "note") {
-              return h_flex()
-                .id(`mmd-ss-${key}-${si}`)
-                .px(10)
-                .py(5)
-                .rounded(6)
-                .border_1()
-                .border_color(withAlpha(t.blocked, "55"))
-                .bg(withAlpha(t.blocked, "14"))
-                .gap(6)
-                .text_size(11.5)
-                .child(div().font_semibold().text_color(t.blocked).child(`Note (${st.target}):`))
-                .child(div().text_color(t.foreground).child(st.text));
-            }
-            if (st.type === "group") {
-              return div()
-                .id(`mmd-ss-${key}-${si}`)
-                .px(8)
-                .py(2)
-                .rounded(4)
-                .bg(t.raised)
-                .text_size(11)
-                .font_semibold()
-                .text_color(t.ansi5 || t.accent)
-                .child(st.label);
-            }
-            return h_flex()
-              .id(`mmd-ss-${key}-${si}`)
-              .w_full()
-              .flex_wrap()
-              .px(8)
-              .py(5)
-              .gap(8)
-              .items_center()
-              .rounded(6)
-              .bg(si % 2 === 1 ? withAlpha(t.raised, "88") : t.surface)
-              .text_size(12)
-              .child(div().px(7).py(2).rounded(5).bg(t.raised).font_medium().text_color(t.foreground).child(pMap.get(st.from) ?? st.from))
-              .child(
-                div()
-                  .text_size(11.5)
-                  .text_color(st.dashed ? t.muted : t.accent)
-                  .child(st.dashed ? "╌╌▶" : "━━▶"),
-              )
-              .child(div().px(7).py(2).rounded(5).bg(t.raised).font_medium().text_color(t.foreground).child(pMap.get(st.to) ?? st.to))
-              .when(Boolean(st.label), (el) =>
-                el.child(div().flex_1().min_w(0).text_color(t.muted).child(st.label)),
-              );
-          }),
-        );
-    } else if (parsed.kind === "class") {
-      diagramBody = v_flex()
-        .w_full()
-        .p(14)
-        .gap(12)
-        .child(
-          h_flex()
+            .p(12)
+            .overflow_x_scrollbar()
+            .child(h_flex().min_w(drawW).justify_center().child(imgCard))
+        : h_flex()
             .w_full()
-            .flex_wrap()
-            .gap(10)
-            .items_start()
-            .children(
-              parsed.classes.map((c, ci) =>
-                v_flex()
-                  .id(`mmd-cls-${key}-${ci}`)
-                  .min_w(160)
-                  .rounded(7)
-                  .border_1()
-                  .border_color(t.border)
-                  .bg(t.background)
-                  .overflow_hidden()
-                  .child(
-                    div()
-                      .px(10)
-                      .py(5)
-                      .bg(withAlpha(t.accent, isDark ? "22" : "14"))
-                      .border_b(1)
-                      .border_color(t.border)
-                      .text_size(12)
-                      .font_semibold()
-                      .text_color(t.foreground)
-                      .child(c.name),
-                  )
-                  .when(c.members.length > 0, (el) =>
-                    el.child(
-                      v_flex()
-                        .p(8)
-                        .gap(3)
-                        .children(
-                          c.members.map((m, mi) =>
-                            div().id(`mmd-cm-${key}-${ci}-${mi}`).text_size(11.5).text_color(t.muted).child(m),
-                          ),
-                        ),
-                    ),
-                  ),
-              ),
-            ),
-        )
-        .when(parsed.relations.length > 0, (el) =>
-          el.child(
-            v_flex()
-              .gap(4)
-              .pt(6)
-              .border_t(1)
-              .border_color(t.border)
-              .children(
-                parsed.relations.map((r, ri) =>
-                  h_flex()
-                    .id(`mmd-cr-${key}-${ri}`)
-                    .gap(6)
-                    .items_center()
-                    .text_size(11.5)
-                    .child(div().font_medium().text_color(t.foreground).child(r.from))
-                    .child(div().text_color(t.accent).child(r.arrow))
-                    .child(div().font_medium().text_color(t.foreground).child(r.to))
-                    .when(Boolean(r.label), (d) => d.child(div().text_color(t.dim).child(`· ${r.label}`))),
-                ),
-              ),
-          ),
-        );
-    } else if (parsed.kind === "flowchart") {
-      const nodeMap = new Map(parsed.nodes.map((n) => [n.id, n]));
-      const horizontal = parsed.direction === "LR" || parsed.direction === "RL";
-      const renderNodePill = (node, ni) => {
-        const isDecision = node.shape === "diamond" || node.shape === "hexagon";
-        const isCircle = node.shape === "circle" || node.shape === "stadium";
-        const isDb = node.shape === "cylinder";
-        const borderCol = isDecision ? t.blocked : isDb ? t.ansi5 || t.accent : t.accent;
-        const bgCol = isDecision
-          ? withAlpha(t.blocked, isDark ? "1c" : "14")
-          : isDb
-            ? withAlpha(t.ansi5 || t.accent, isDark ? "1c" : "12")
-            : t.background;
-        return h_flex()
-          .id(`mmd-nd-${key}-${ni}`)
-          .px(10)
-          .py(5)
-          .gap(5)
-          .items_center()
-          .rounded(isCircle ? 14 : node.shape === "round" ? 9 : 5)
-          .border_1()
-          .border_color(withAlpha(borderCol, "88"))
-          .bg(bgCol)
-          .text_size(12)
-          .font_medium()
-          .text_color(t.foreground)
-          .when(isDecision, (el) => el.child(div().text_size(10).text_color(t.blocked).child("◆")))
-          .when(isDb, (el) => el.child(div().text_size(10).text_color(t.ansi5 || t.accent).child("⛁")))
-          .child(node.label);
-      };
-
-      // Build clean edge-flow rows (works crisply for both TD and LR, preserving every label & branch!)
-      diagramBody = v_flex()
-        .w_full()
-        .p(14)
-        .gap(10)
-        .child(
-          h_flex()
-            .w_full()
-            .flex_wrap()
-            .gap(8)
-            .pb(8)
-            .border_b(1)
-            .border_color(t.border)
-            .children(parsed.nodes.map((n, ni) => renderNodePill(n, ni))),
-        )
-        .when(parsed.edges.length > 0, (el) =>
-          el.child(
-            v_flex()
-              .w_full()
-              .gap(5)
-              .children(
-                parsed.edges.map((e, ei) => {
-                  const fromN = nodeMap.get(e.from);
-                  const toN = nodeMap.get(e.to);
-                  const arrowGlyph = e.style === "dashed" ? "╌╌▶" : e.style === "thick" ? "━━▶" : horizontal ? "──▶" : "──▶";
-                  return h_flex()
-                    .id(`mmd-ed-${key}-${ei}`)
-                    .w_full()
-                    .flex_wrap()
-                    .px(8)
-                    .py(5)
-                    .gap(7)
-                    .items_center()
-                    .rounded(6)
-                    .bg(ei % 2 === 1 ? withAlpha(t.raised, "77") : t.surface)
-                    .text_size(12)
-                    .child(div().px(7).py(2).rounded(5).bg(t.background).border_1().border_color(t.border).text_color(t.foreground).child(fromN?.label ?? e.from))
-                    .child(
-                      h_flex()
-                        .gap(4)
-                        .items_center()
-                        .child(div().text_size(11).text_color(t.accent).child(arrowGlyph))
-                        .when(Boolean(e.label), (d) =>
-                          d.child(
-                            div()
-                              .px(6)
-                              .py(1)
-                              .rounded(4)
-                              .bg(withAlpha(t.accent, "20"))
-                              .text_size(11)
-                              .text_color(t.accent)
-                              .child(e.label),
-                          ),
-                        ),
-                    )
-                    .child(div().px(7).py(2).rounded(5).bg(t.background).border_1().border_color(t.border).text_color(t.foreground).child(toN?.label ?? e.to));
-                }),
-              ),
-          ),
-        );
+            .p(12)
+            .justify_center()
+            .child(imgCard);
     }
 
     return v_flex()
@@ -1660,7 +1600,7 @@ export default class PlusViewer extends View {
       .bg(t.surface)
       .overflow_hidden()
       .child(header)
-      .child(diagramBody);
+      .child(body);
   }
 
   // =========================================================================
@@ -1878,8 +1818,8 @@ export default class PlusViewer extends View {
       );
   }
 
-  renderCodeBlock(b, key, t) {
-    if (/^mermaid$/i.test(String(b.lang || "").trim())) return this.renderMermaidBlock(b, key, t);
+  renderCodeBlock(b, key, maxImgW, t) {
+    if (/^mermaid$/i.test(String(b.lang || "").trim())) return this.renderMermaidBlock(b, key, maxImgW, t);
     const style = this.mdStyle;
     const copied = this.copiedKey === key;
     const copyLabel = copied ? tr("已复制", "Copied") : tr("复制", "Copy");
@@ -2224,7 +2164,7 @@ export default class PlusViewer extends View {
               .children(this.renderBlockList(b.children, `det-${key}`, maxImgW, t, { baseColor, italicBase, styles: blockStyles })),
           ));
       } else if (b.type === "code") {
-        el = this.renderCodeBlock(b, key, t);
+        el = this.renderCodeBlock(b, key, maxImgW, t);
       } else if (b.type === "math") {
         el = this.renderMathBlock(b, key, t);
       } else if (b.type === "table") {
@@ -2656,15 +2596,27 @@ export default class PlusViewer extends View {
     const isImg = IMG_EXTS.has(ext);
     const font = settings();
 
+    if (isMd && !this.loading && !this.error && this.parsedMd.blocks.length > 0) {
+      const mmdThemeSig = this.mermaidThemeSig(this.mermaidThemeInfo(t));
+      if (this.lastMermaidThemeSig !== mmdThemeSig) {
+        this.stageDocMermaids(cx, t);
+      }
+    }
+
+    const visible = this.isViewerVisible();
+    const becameVisible = visible && !this.wasVisible;
+    this.wasVisible = visible;
+    if (!visible) this.cancelFileWatch();
+    else if (this.file && !this.fileWatch) this.ensureFileWatch(this.absPath(), cx);
+
     const bumpAt = shared("plus.git.bump") ?? 0;
-    if (bumpAt && bumpAt !== this.lastBumpAt) {
-      this.lastBumpAt = bumpAt;
-      if (this.file) {
-        const fullPath = this.absPath();
-        this.loadGitInfo(fullPath, this.on, cx);
-        if (!this.dirty && !isImg) {
-          this.syncDiskContentIfChanged(fullPath, cx);
-        }
+    const bumped = bumpAt && bumpAt !== this.lastBumpAt;
+    if (bumped) this.lastBumpAt = bumpAt;
+    if ((becameVisible || bumped) && this.file) {
+      const fullPath = this.absPath();
+      this.loadGitInfo(fullPath, this.on, cx);
+      if (!this.dirty && !isImg) {
+        this.syncDiskContentIfChanged(fullPath, cx);
       }
     }
 

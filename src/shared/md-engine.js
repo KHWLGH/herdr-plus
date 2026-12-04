@@ -3,14 +3,17 @@ import { appHome, exec, readTextFile } from "herdr";
 import { execPwsh, isWindowsExec, joinPath, toNativePath, toSlash } from "./utils.js";
 import { tr } from "./i18n.js";
 import { lruSet } from "./perf-guard.js";
+import { renderMermaidToSvg } from "./mermaid-svg.js";
 
-const CACHE_VER = "v3";
+const CACHE_VER = "v5";
 const REL_MEDIA_DIR = "data/plus-viewer/media";
 const MAX_CONCURRENT = 3;
 const KNOWN_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "svg", "bmp", "ico"]);
 
 const MEM_CACHE = new Map();
 const IN_FLIGHT = new Map();
+const MERMAID_MEM_CACHE = new Map();
+const MERMAID_IN_FLIGHT = new Map();
 let activeJobs = 0;
 const waitQueue = [];
 let cleanedOnce = false;
@@ -330,11 +333,102 @@ async function readMeta(metaPath) {
   return null;
 }
 
+export function normalizeSvgForGpui(svgText) {
+  let out = String(svgText ?? "");
+  if (!out) return out;
+
+  // 1) Neutralize <filter> blocks using <feDisplacementMap> (e.g., star-history.com's #xkcdify):
+  // resvg evaluates feTurbulence+feDisplacementMap in linearRGB with mean != 0.5, shifting filtered
+  // axes/boxes ~8-10px down-right directly across chart labels.
+  const dispFilterIds = [];
+  out = out.replace(/<filter\b([^>]*)>([\s\S]*?)<\/filter>/gi, (full, fAttrs, fBody) => {
+    if (!/<feDisplacementMap\b/i.test(fBody)) return full;
+    const idM = /\bid\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(fAttrs);
+    if (idM) dispFilterIds.push(idM[1] || idM[2]);
+    return "";
+  });
+  for (const fid of dispFilterIds) {
+    const escId = fid.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    out = out.replace(new RegExp(`\\s+filter\\s*=\\s*(?:"url\\(#${escId}\\)"|'url\\(#${escId}\\)')`, "gi"), "");
+    out = out.replace(new RegExp(`filter\\s*:\\s*url\\(#${escId}\\)\\s*;?`, "gi"), "");
+  }
+
+  // 2) Add sans-serif fallback for embedded @font-face custom fonts (resvg ignores CSS @font-face WOFF/WOFF2
+  // and otherwise falls back to Times New Roman serif when no fallback list is declared).
+  const webFonts = new Set();
+  for (const ffM of out.matchAll(/@font-face\s*\{[^}]*font-family\s*:\s*(?:&quot;|["'])?([^"';&}]+)(?:&quot;|["'])?/gi)) {
+    const name = ffM[1]?.trim();
+    if (name) webFonts.add(name);
+  }
+  for (const wf of webFonts) {
+    const escWf = wf.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const fallback = `${wf}, Segoe UI, Microsoft YaHei UI, PingFang SC, Arial, sans-serif`;
+    const styleRe = new RegExp(`(font-family\\s*:\\s*)(?:&quot;|["'])?${escWf}(?:&quot;|["'])?(?=\\s*(?:;|$))`, "gi");
+    out = out.replace(/(\bstyle\s*=\s*)(?:"([^"]*)"|'([^']*)')/gi, (full, prefix, dq, sq) => {
+      const val = dq ?? sq ?? "";
+      const next = val.replace(styleRe, `$1${fallback}`);
+      return next === val ? full : dq !== undefined ? `${prefix}"${next}"` : `${prefix}'${next}'`;
+    });
+    out = out.replace(new RegExp(`(\\bfont-family\\s*=\\s*["'])${escWf}(["'])`, "gi"), `$1${fallback}$2`);
+  }
+
+  const openRe = /<svg(?=[\s>])((?:"[^"]*"|'[^']*'|[^'">])*)>/i;
+  const m = openRe.exec(out);
+  if (!m) return out;
+
+  const fullTag = m[0];
+  const attrStr = m[1] || "";
+  const attrs = new Map();
+  for (const am of attrStr.matchAll(/\s([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+    attrs.set(am[1].toLowerCase(), (am[2] ?? am[3] ?? "").trim());
+  }
+
+  let newOpenTag = fullTag;
+  let vb = attrs.get("viewbox") ?? "";
+  const numAttr = (key) => {
+    const raw = attrs.get(key) ?? "";
+    const nm = /^([\d.]+)(?:px)?$/i.exec(raw);
+    return nm ? Number(nm[1]) : 0;
+  };
+  const wNum = numAttr("width");
+  const hNum = numAttr("height");
+
+  // 3) Inject viewBox when SVG declares fixed numeric width & height without viewBox (e.g., star-history.com)
+  // so resvg scales cleanly to any container width instead of clipping.
+  if (!vb && wNum > 0 && hNum > 0) {
+    vb = `0 0 ${wNum} ${hNum}`;
+    newOpenTag = `${fullTag.slice(0, -1)} viewBox="${vb}">`;
+  }
+
+  // 4) Materialize root CSS `background` / `background-color` as an explicit <rect> because resvg ignores CSS background on <svg>.
+  let bgRect = "";
+  const styleStr = attrs.get("style") ?? "";
+  const afterOpen = out.slice(m.index + fullTag.length).trimStart();
+  if (styleStr && !/^<rect\b[^>]*data-hp-bg=/i.test(afterOpen)) {
+    const bgM = /(?:^|;)\s*background(?:-color)?\s*:\s*([^;!]+)/i.exec(styleStr);
+    if (bgM) {
+      const rawBg = bgM[1].trim();
+      const firstTok = /^(#[0-9a-fA-F]{3,8}|rgba?\([^)]+\)|hsla?\([^)]+\)|[a-zA-Z]{3,24})(?:\s|$)/i.exec(rawBg)?.[1] ?? "";
+      if (firstTok && !/^(?:none|transparent|inherit|initial|unset|currentcolor)$/i.test(firstTok)) {
+        const vbParts = vb.split(/[\s,]+/).map(Number);
+        if (vbParts.length === 4 && vbParts.every(Number.isFinite) && vbParts[2] > 0 && vbParts[3] > 0) {
+          bgRect = `<rect data-hp-bg="1" x="${vbParts[0]}" y="${vbParts[1]}" width="${vbParts[2]}" height="${vbParts[3]}" fill="${firstTok}" stroke="none"/>`;
+        } else {
+          bgRect = `<rect data-hp-bg="1" x="0" y="0" width="100%" height="100%" fill="${firstTok}" stroke="none"/>`;
+        }
+      }
+    }
+  }
+
+  if (newOpenTag === fullTag && !bgRect) return out;
+  return out.slice(0, m.index) + newOpenTag + bgRect + out.slice(m.index + fullTag.length);
+}
+
 async function downloadRemoteUrl(url, cacheDir, hash, guessedExt) {
   // Fast zero-subprocess path for SVG / badge URLs via built-in fetch()
   const likelySvg =
     guessedExt === "svg" ||
-    /img\.shields\.io|badgen\.net|badge\.fury\.io|shields\.io\/badge|readme-typing-svg|capsule-render|github-readme-stats|github-readme-streak-stats|streak-stats\.demolab\.com|github-profile-trophy|skillicons\.dev|go-skill-icons|contrib\.rocks|star-history\.com|komarev\.com|visitor-badge|hits\.seeyoufarm\.com|raw\.githubusercontent\.com\/[^?#]*\.svg(?:[?#]|$)/i.test(url);
+    /img\.shields\.io|badgen\.net|badge\.fury\.io|shields\.io\/badge|readme-typing-svg|capsule-render|github-readme-stats|github-readme-streak-stats|streak-stats\.demolab\.com|github-readme-activity-graph|github-profile-trophy|skillicons\.dev|go-skill-icons|contrib\.rocks|star-history\.com|starchart\.cc|repobeats\.axiom\.co|trendshift\.io|ossinsight\.io|codecov\.io|coveralls\.io|komarev\.com|visitor-badge|hits\.seeyoufarm\.com|badge\.svg|raw\.githubusercontent\.com\/[^?#]*\.svg(?:[?#]|$)/i.test(url);
   if (likelySvg && typeof fetch === "function") {
     try {
       const resp = await fetch(url, {
@@ -344,12 +438,13 @@ async function downloadRemoteUrl(url, cacheDir, hash, guessedExt) {
         const txt = await resp.text();
         const trimmed = String(txt || "").replace(/^\uFEFF/, "").trimStart();
         if (/<svg\b/i.test(trimmed) && !/^<(?:!doctype\s+html|html\b)/i.test(trimmed)) {
+          const normalizedSvg = normalizeSvgForGpui(txt);
           const finalName = `${CACHE_VER}_url_${hash}.svg`;
           const finalPath = `${cacheDir}/${finalName}`;
-          await fs.writeFile(finalPath, txt);
+          await fs.writeFile(finalPath, normalizedSvg);
           const bytes = await fs.readFile(finalPath);
           if (bytes && bytes.length > 0) {
-            const dims = parseImageDimensions(bytes, "svg", txt);
+            const dims = parseImageDimensions(bytes, "svg", normalizedSvg);
             return {
               ext: "svg",
               relPath: `${REL_MEDIA_DIR}/${finalName}`,
@@ -432,7 +527,7 @@ async function downloadRemoteUrl(url, cacheDir, hash, guessedExt) {
   let utf8 = null;
 
   if (realExt === "svg") {
-    utf8 = await fs.readFile(tmpPath, "utf8");
+    utf8 = normalizeSvgForGpui(await fs.readFile(tmpPath, "utf8"));
     await fs.writeFile(finalPath, utf8);
     await fs.unlink(tmpPath).catch(() => {});
   } else {
@@ -452,8 +547,64 @@ async function downloadRemoteUrl(url, cacheDir, hash, guessedExt) {
 }
 
 export function clearImageMemCache(srcKey = null) {
-  if (!srcKey) MEM_CACHE.clear();
-  else MEM_CACHE.delete(srcKey);
+  if (!srcKey) {
+    MEM_CACHE.clear();
+    MERMAID_MEM_CACHE.clear();
+  } else {
+    MEM_CACHE.delete(srcKey);
+    MERMAID_MEM_CACHE.delete(srcKey);
+  }
+}
+
+export async function stageMermaidSvg(code, themeInfo = {}) {
+  const src = String(code ?? "").trim();
+  if (!src) return null;
+  const dark = Boolean(themeInfo.dark);
+  const bg = themeInfo.surface || (dark ? "#161b22" : "#ffffff");
+  const accent = themeInfo.accent || (dark ? "#4493f8" : "#0969da");
+  const fg = themeInfo.foreground || (dark ? "#e6edf3" : "#1f2328");
+  const border = themeInfo.border || (dark ? "#3d444d" : "#d1d9e0");
+  const muted = themeInfo.muted || (dark ? "#9198a1" : "#59636e");
+  const cacheKey = `${CACHE_VER}:mmd:${dark ? "d" : "l"}:${bg}:${accent}:${fg}:${border}:${src}`;
+
+  if (MERMAID_MEM_CACHE.has(cacheKey)) {
+    const cached = MERMAID_MEM_CACHE.get(cacheKey);
+    lruSet(MERMAID_MEM_CACHE, cacheKey, cached, 120);
+    return cached;
+  }
+  if (MERMAID_IN_FLIGHT.has(cacheKey)) {
+    return MERMAID_IN_FLIGHT.get(cacheKey);
+  }
+
+  const rendered = renderMermaidToSvg(src, { dark, surface: bg, accent, foreground: fg, border, muted });
+  if (!rendered || !rendered.svg) return null;
+
+  const task = (async () => {
+    const cacheDir = `${toSlash(appHome())}/${REL_MEDIA_DIR}`;
+    await fs.mkdir(cacheDir, { recursive: true });
+    const hash = fnv1aHex(cacheKey);
+    const finalName = `${CACHE_VER}_mmd_${hash}.svg`;
+    const finalPath = `${cacheDir}/${finalName}`;
+    await fs.writeFile(finalPath, rendered.svg);
+    const res = {
+      relPath: `${REL_MEDIA_DIR}/${finalName}`,
+      absPath: finalPath,
+      width: rendered.width,
+      height: rendered.height,
+      kind: rendered.kind,
+      title: rendered.title || "",
+      byteLength: rendered.svg.length,
+    };
+    lruSet(MERMAID_MEM_CACHE, cacheKey, res, 120);
+    return res;
+  })();
+
+  MERMAID_IN_FLIGHT.set(cacheKey, task);
+  try {
+    return await task;
+  } finally {
+    MERMAID_IN_FLIGHT.delete(cacheKey);
+  }
 }
 
 export async function stageImageToAppCache(srcPathOrUrl, baseDir, on = null, { forceRefresh = false } = {}) {
@@ -503,6 +654,7 @@ export async function stageImageToAppCache(srcPathOrUrl, baseDir, on = null, { f
             svgText = payload;
           }
         }
+        svgText = normalizeSvgForGpui(svgText);
         await fs.writeFile(finalPath, svgText);
         const bytes = await fs.readFile(finalPath);
         const dims = parseImageDimensions(bytes, "svg", svgText);
@@ -623,8 +775,9 @@ export async function stageImageToAppCache(srcPathOrUrl, baseDir, on = null, { f
       }
 
       if (guessedExt === "svg") {
-        const svgText = await readTextFile(resolvedDecoded, { on });
-        if (!svgText) throw new Error(tr("无法读取远程 SVG 图片", "Failed to read remote SVG image"));
+        const rawSvg = await readTextFile(resolvedDecoded, { on });
+        if (!rawSvg) throw new Error(tr("无法读取远程 SVG 图片", "Failed to read remote SVG image"));
+        const svgText = normalizeSvgForGpui(rawSvg);
         const finalName = `${CACHE_VER}_ssh_${pathHash}.svg`;
         const finalPath = `${cacheDir}/${finalName}`;
         await fs.writeFile(finalPath, svgText);
@@ -655,7 +808,7 @@ export async function stageImageToAppCache(srcPathOrUrl, baseDir, on = null, { f
       const finalPath = `${cacheDir}/${finalName}`;
       let utf8 = null;
       if (realExt === "svg") {
-        utf8 = await fs.readFile(tmpPath, "utf8");
+        utf8 = normalizeSvgForGpui(await fs.readFile(tmpPath, "utf8"));
         await fs.writeFile(finalPath, utf8);
       } else {
         await copyLocalFileBinary(tmpPath, finalPath);
@@ -704,13 +857,13 @@ export async function stageImageToAppCache(srcPathOrUrl, baseDir, on = null, { f
       let cachedOk = false;
       if (!forceRefresh) {
         const existing = await fs.readFile(finalPath).catch(() => null);
-        if (existing && existing.length === bytes.length) cachedOk = true;
+        if (existing && (realExt === "svg" ? existing.length > 0 : existing.length === bytes.length)) cachedOk = true;
       }
 
       if (!cachedOk) {
         if (realExt === "svg") {
           // NOTE: Herdr's fs.writeFile only writes non-zero bytes for UTF-8 strings (Uint8Array writes 0 bytes)
-          utf8 = await fs.readFile(resolved, "utf8");
+          utf8 = normalizeSvgForGpui(await fs.readFile(resolved, "utf8"));
           await fs.writeFile(finalPath, utf8);
         } else {
           await copyLocalFileBinary(resolved, finalPath);
@@ -759,7 +912,7 @@ export async function stageImageToAppCache(srcPathOrUrl, baseDir, on = null, { f
     let utf8 = null;
 
     if (realExt === "svg") {
-      utf8 = await fs.readFile(tmpPath, "utf8");
+      utf8 = normalizeSvgForGpui(await fs.readFile(tmpPath, "utf8"));
       await fs.writeFile(finalPath, utf8);
     } else {
       const existing = !forceRefresh ? await fs.readFile(finalPath).catch(() => null) : null;
@@ -794,6 +947,7 @@ export {
   blockSearchableText,
   classifyDiffLine,
   collectAllImageSources,
+  collectAllMermaidBlocks,
   decodeHtmlEntities,
   findMatchRanges,
   formatLatexInline,
@@ -808,6 +962,7 @@ export {
   parseMarkdownBlocks,
   parseMermaidDiagram,
   preprocessMarkdownInline,
+  renderMermaidToSvg,
   replaceGitHubEmoji,
   resolveReferenceLinks,
   searchMarkdownBlocks,

@@ -801,246 +801,10 @@ function parseDisplayMathLine(line) {
 }
 
 // =========================================================================
-// Mermaid Diagram Parser (flowchart / sequence / state / pie / class / er)
+// Mermaid Diagram Parser & Vector SVG Renderer (re-exported from mermaid-svg.js)
 // =========================================================================
 
-function parseMermaidNodeExpr(rawToken) {
-  const tok = String(rawToken ?? "").trim();
-  if (!tok) return null;
-  // Match id + shape bracket: A[Label], A(Label), A([Label]), A{Label}, A[(Label)], A((Label)), A>Label]
-  const patterns = [
-    [/^([A-Za-z0-9_.-]+)\s*\(\[([\s\S]+?)\]\)$/, "stadium"],
-    [/^([A-Za-z0-9_.-]+)\s*\[\(([\s\S]+?)\)\]$/, "cylinder"],
-    [/^([A-Za-z0-9_.-]+)\s*\(\(([\s\S]+?)\)\)$/, "circle"],
-    [/^([A-Za-z0-9_.-]+)\s*\[\[([\s\S]+?)\]\]$/, "subroutine"],
-    [/^([A-Za-z0-9_.-]+)\s*\{\{([\s\S]+?)\}\}$/, "hexagon"],
-    [/^([A-Za-z0-9_.-]+)\s*\[([\s\S]+?)\]$/, "rect"],
-    [/^([A-Za-z0-9_.-]+)\s*\(([\s\S]+?)\)$/, "round"],
-    [/^([A-Za-z0-9_.-]+)\s*\{([\s\S]+?)\}$/, "diamond"],
-    [/^([A-Za-z0-9_.-]+)\s*>([\s\S]+?)\]$/, "flag"],
-  ];
-  for (const [re, shape] of patterns) {
-    const m = re.exec(tok);
-    if (m) {
-      const label = m[2].trim().replace(/^"(.*)"$/, "$1").replace(/<br\s*\/?>/gi, " / ");
-      return { id: m[1], label: decodeHtmlEntities(label), shape };
-    }
-  }
-  if (/^[A-Za-z0-9_.-]+$/.test(tok)) {
-    return { id: tok, label: tok, shape: "rect" };
-  }
-  return null;
-}
-
-export function parseMermaidDiagram(code) {
-  const lines = String(code ?? "")
-    .replace(/\r\n/g, "\n")
-    .split("\n")
-    .map((l) => l.trim())
-    .filter((l) => l && !l.startsWith("%%"));
-  if (!lines.length) return null;
-
-  const first = lines[0];
-
-  // 1. Pie chart
-  if (/^pie\b/i.test(first)) {
-    let title = first.replace(/^pie\s*(?:showData\s*)?(?:title\s*)?/i, "").trim();
-    const items = [];
-    for (let i = 1; i < lines.length; i++) {
-      const tm = /^title\s+(.+)$/i.exec(lines[i]);
-      if (tm) { title = tm[1].trim(); continue; }
-      const sm = /^"([^"]+)"\s*:\s*([\d.]+)$/.exec(lines[i]);
-      if (sm) items.push({ label: sm[1], value: parseFloat(sm[2]) });
-    }
-    if (!items.length) return null;
-    const total = items.reduce((acc, it) => acc + it.value, 0) || 1;
-    return {
-      kind: "pie",
-      title,
-      total,
-      items: items.map((it) => ({ ...it, pct: (it.value / total) * 100 })),
-    };
-  }
-
-  // 2. Sequence Diagram
-  if (/^sequenceDiagram\b/i.test(first)) {
-    const participants = [];
-    const seen = new Set();
-    const ensurePart = (id, label = null) => {
-      const cleanId = id.trim();
-      if (!cleanId) return;
-      if (!seen.has(cleanId)) {
-        seen.add(cleanId);
-        participants.push({ id: cleanId, label: label ? label.trim() : cleanId });
-      } else if (label) {
-        const found = participants.find((p) => p.id === cleanId);
-        if (found) found.label = label.trim();
-      }
-    };
-    const steps = [];
-    for (let i = 1; i < lines.length; i++) {
-      const ln = lines[i];
-      const pm = /^(?:participant|actor)\s+([^\s]+)(?:\s+as\s+(.+))?$/i.exec(ln);
-      if (pm) { ensurePart(pm[1], pm[2] || pm[1]); continue; }
-      const nm = /^Note\s+(?:over|left of|right of)\s+([^:]+):\s*(.+)$/i.exec(ln);
-      if (nm) { steps.push({ type: "note", target: nm[1].trim(), text: nm[2].trim() }); continue; }
-      const gm = /^(?:alt|else|opt|loop|par|and|critical|rect)\b(.*)$/i.exec(ln);
-      if (gm) { steps.push({ type: "group", label: ln }); continue; }
-      if (/^end$/i.test(ln)) continue;
-      const mm = /^([^\s:-]+)\s*(-->>|->>|-->|->|--x|-x|--\)|-\))\s*[+-]?([^\s:]+)\s*:\s*(.*)$/.exec(ln);
-      if (mm) {
-        ensurePart(mm[1]);
-        ensurePart(mm[3]);
-        steps.push({
-          type: "msg",
-          from: mm[1].trim(),
-          to: mm[3].trim(),
-          dashed: mm[2].startsWith("--"),
-          label: mm[4].trim(),
-        });
-      }
-    }
-    if (!participants.length && !steps.length) return null;
-    return { kind: "sequence", participants, steps };
-  }
-
-  // 3. State Diagram
-  if (/^stateDiagram(?:-v2)?\b/i.test(first)) {
-    const states = new Map();
-    const edges = [];
-    const ensureState = (id, label = null) => {
-      const key = id === "[*]" ? "[*]" : id.trim();
-      if (!states.has(key)) states.set(key, { id: key, label: label || (key === "[*]" ? "●" : key), shape: key === "[*]" ? "circle" : "round" });
-      else if (label) states.get(key).label = label;
-    };
-    for (let i = 1; i < lines.length; i++) {
-      const ln = lines[i];
-      if (/^(?:direction|note|state\s+\S+\s*\{|\})/i.test(ln)) continue;
-      const sm = /^state\s+"([^"]+)"\s+as\s+(\S+)$/i.exec(ln);
-      if (sm) { ensureState(sm[2], sm[1]); continue; }
-      const em = /^(\[\*\]|[A-Za-z0-9_.-]+)\s*-->\s*(\[\*\]|[A-Za-z0-9_.-]+)(?:\s*:\s*(.+))?$/.exec(ln);
-      if (em) {
-        ensureState(em[1]);
-        ensureState(em[2]);
-        edges.push({ from: em[1], to: em[2], label: (em[3] || "").trim(), style: "solid" });
-        continue;
-      }
-      const dm = /^([A-Za-z0-9_.-]+)\s*:\s*(.+)$/.exec(ln);
-      if (dm) ensureState(dm[1], `${dm[1]}: ${dm[2].trim()}`);
-    }
-    if (!edges.length && !states.size) return null;
-    return { kind: "flowchart", direction: "TD", nodes: [...states.values()], edges, subgraphs: [], isState: true };
-  }
-
-  // 4. Flowchart / Graph
-  const fm = /^(?:flowchart|graph)\s+(TD|TB|BT|LR|RL)\b/i.exec(first);
-  if (fm) {
-    const direction = fm[1].toUpperCase();
-    const nodes = new Map();
-    const edges = [];
-    const subgraphs = [];
-    let currentSubgraph = null;
-
-    const registerNode = (parsed) => {
-      if (!parsed) return null;
-      const existing = nodes.get(parsed.id);
-      if (!existing) {
-        nodes.set(parsed.id, { ...parsed, subgraph: currentSubgraph });
-      } else {
-        if (parsed.label !== parsed.id) existing.label = parsed.label;
-        if (parsed.shape !== "rect") existing.shape = parsed.shape;
-        if (currentSubgraph && !existing.subgraph) existing.subgraph = currentSubgraph;
-      }
-      return parsed.id;
-    };
-
-    for (let i = 1; i < lines.length; i++) {
-      const rawLine = lines[i].replace(/;$/, "").trim();
-      if (!rawLine) continue;
-      if (/^(?:classDef|class|style|linkStyle|click|direction)\b/i.test(rawLine)) continue;
-      const sgm = /^subgraph\s+(?:([A-Za-z0-9_.-]+)\s*)?(?:\[([^\]]+)\]|"([^"]+)"|(.+))?$/i.exec(rawLine);
-      if (sgm) {
-        const title = (sgm[2] || sgm[3] || sgm[4] || sgm[1] || "Group").trim();
-        currentSubgraph = title;
-        if (!subgraphs.includes(title)) subgraphs.push(title);
-        continue;
-      }
-      if (/^end$/i.test(rawLine)) { currentSubgraph = null; continue; }
-
-      // Parse chained arrows on a single line: A[Start] --> B{Check} -->|Yes| C[Done]
-      const arrowRe = /\s*(--+>|-\.+->|==+>|---+|\.-+\.|===+|--\s+([^->|]+?)\s+-->|-\.\s+([^->|]+?)\s+\.->)\s*(?:\|([^|]*)\|)?\s*/g;
-      const parts = [];
-      const conns = [];
-      let lastIdx = 0;
-      let am;
-      while ((am = arrowRe.exec(rawLine)) !== null) {
-        parts.push(rawLine.slice(lastIdx, am.index).trim());
-        const rawArrow = am[1];
-        const label = (am[4] ?? am[2] ?? am[3] ?? "").trim();
-        const style = rawArrow.includes(".") ? "dashed" : rawArrow.includes("=") ? "thick" : "solid";
-        conns.push({ label, style });
-        lastIdx = am.index + am[0].length;
-      }
-      if (conns.length > 0) {
-        parts.push(rawLine.slice(lastIdx).trim());
-        for (let pi = 0; pi < conns.length; pi++) {
-          const leftGroup = parts[pi].split("&").map((s) => s.trim()).filter(Boolean);
-          const rightGroup = parts[pi + 1].split("&").map((s) => s.trim()).filter(Boolean);
-          const leftIds = leftGroup.map((t) => registerNode(parseMermaidNodeExpr(t))).filter(Boolean);
-          const rightIds = rightGroup.map((t) => registerNode(parseMermaidNodeExpr(t))).filter(Boolean);
-          for (const lid of leftIds) {
-            for (const rid of rightIds) {
-              edges.push({ from: lid, to: rid, label: conns[pi].label, style: conns[pi].style });
-            }
-          }
-        }
-      } else {
-        const solo = parseMermaidNodeExpr(rawLine);
-        if (solo) registerNode(solo);
-      }
-    }
-    if (!nodes.size) return null;
-    return { kind: "flowchart", direction, nodes: [...nodes.values()], edges, subgraphs };
-  }
-
-  // 5. Class Diagram
-  if (/^classDiagram\b/i.test(first)) {
-    const classes = new Map();
-    const relations = [];
-    let activeClass = null;
-    const ensureClass = (name) => {
-      if (!classes.has(name)) classes.set(name, { name, members: [] });
-      return classes.get(name);
-    };
-    for (let i = 1; i < lines.length; i++) {
-      const ln = lines[i];
-      if (activeClass) {
-        if (ln === "}") { activeClass = null; continue; }
-        activeClass.members.push(ln);
-        continue;
-      }
-      const cm = /^class\s+([A-Za-z0-9_]+)\s*\{?$/.exec(ln);
-      if (cm) {
-        const c = ensureClass(cm[1]);
-        if (ln.endsWith("{")) activeClass = c;
-        continue;
-      }
-      const rm = /^([A-Za-z0-9_]+)\s*(<\|--|--\|>|\*--|--\*|o--|--o|<--|-->|\.\.\|>|<\|\.\.|\.\.>|<\.\.|--|\.\.)\s*([A-Za-z0-9_]+)(?:\s*:\s*(.+))?$/.exec(ln);
-      if (rm) {
-        ensureClass(rm[1]);
-        ensureClass(rm[3]);
-        relations.push({ from: rm[1], arrow: rm[2], to: rm[3], label: (rm[4] || "").trim() });
-        continue;
-      }
-      const memM = /^([A-Za-z0-9_]+)\s*:\s*(.+)$/.exec(ln);
-      if (memM) ensureClass(memM[1]).members.push(memM[2].trim());
-    }
-    if (!classes.size) return null;
-    return { kind: "class", classes: [...classes.values()], relations };
-  }
-
-  return null;
-}
+export { parseMermaidDiagram, renderMermaidToSvg } from "./mermaid-svg.js";
 
 // =========================================================================
 // Enhanced Language-Aware Code Highlighter (with GitHub Diff Support)
@@ -1341,24 +1105,22 @@ function parseImgTagAttrs(tag) {
 }
 
 function parsePictureTag(html) {
-  const imgM = /<img\b[^>]*>/i.exec(html);
+  const imgM = /<img\b(?:"[^"]*"|'[^']*'|[^'">])*>/i.exec(html);
   if (!imgM) return null;
   const img = parseImgTagAttrs(imgM[0]);
   if (!img) return null;
-  const srcRe = /<source\b[^>]*>/gi;
+  const srcRe = /<source\b(?:"[^"]*"|'[^']*'|[^'">])*>/gi;
   let sm;
   while ((sm = srcRe.exec(html)) !== null) {
-    const tag = sm[0];
-    const mediaM = /\bmedia\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(tag);
-    const srcsetM = /\bsrcset\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i.exec(tag);
-    const media = (mediaM?.[1] ?? mediaM?.[2] ?? "").toLowerCase();
-    const srcsetRaw = (srcsetM?.[1] ?? srcsetM?.[2] ?? srcsetM?.[3] ?? "").trim();
+    const attrs = htmlAttributes(sm[0].replace(/\/\s*>$/, ">"));
+    const media = String(attrs.media ?? "").toLowerCase();
+    const srcsetRaw = String(attrs.srcset ?? "").trim();
     const firstUrl = srcsetRaw.split(",")[0].trim().split(/\s+/)[0];
     if (!firstUrl) continue;
-    if (media.includes("prefers-color-scheme: dark") || media.includes("prefers-color-scheme:dark")) {
-      img.darkSrc = decodeHtmlEntities(firstUrl);
-    } else if (media.includes("prefers-color-scheme: light") || media.includes("prefers-color-scheme:light")) {
-      img.lightSrc = decodeHtmlEntities(firstUrl);
+    if (/prefers-color-scheme\s*:\s*dark/i.test(media)) {
+      img.darkSrc = firstUrl;
+    } else if (/prefers-color-scheme\s*:\s*light/i.test(media)) {
+      img.lightSrc = firstUrl;
     }
   }
   return img;
@@ -1641,11 +1403,11 @@ function splitInlineImagesFromLine(line, refMap, currentAlign = null) {
   // 3) Linked ref image w/ inline href: [![alt][imgRef]](href)
   // 4) Inline image: ![alt](src "title")
   // 5) Ref image: ![alt][ref]
-  // 6) HTML <picture>...</picture> (optionally inside <a>)
-  // 7) HTML <a href="..."><img ...></a>
+  // 6) HTML <a ...> ... </a> wrapping <picture>, <img>, or Markdown image(s)
+  // 7) HTML <picture>...</picture>
   // 8) HTML <img ...>
   const re =
-    /\[!\[([^\]]*)\]\((?:<([^>]+)>|([^)\s]+))(?:\s+"([^"]*)")?\)\]\((?:<([^>]+)>|([^)\s]+))\)|\[!\[([^\]]*)\]\[([^\]]*)\]\]\[([^\]]*)\]|\[!\[([^\]]*)\]\[([^\]]*)\]\]\((?:<([^>]+)>|([^)\s]+))\)|!\[([^\]]*)\]\((?:<([^>]+)>|([^)\s]+))(?:\s+"([^"]*)")?\)|!\[([^\]]*)\]\[([^\]]*)\]|<a\b[^>]*\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')[^>]*>\s*(<picture\b[\s\S]*?<\/picture>)\s*<\/a>|<picture\b[\s\S]*?<\/picture>|<a\b[^>]*\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')[^>]*>\s*(<img\b[^>]*>)\s*<\/a>|<img\b[^>]*>/gi;
+    /\[!\[([^\]]*)\]\((?:<([^>]+)>|([^)\s]+))(?:\s+"([^"]*)")?\)\]\((?:<([^>]+)>|([^)\s]+))\)|\[!\[([^\]]*)\]\[([^\]]*)\]\]\[([^\]]*)\]|\[!\[([^\]]*)\]\[([^\]]*)\]\]\((?:<([^>]+)>|([^)\s]+))\)|!\[([^\]]*)\]\((?:<([^>]+)>|([^)\s]+))(?:\s+"([^"]*)")?\)|!\[([^\]]*)\]\[([^\]]*)\]|<a\b(?:"[^"]*"|'[^']*'|[^'">])*>[\s\S]*?<\/a>|<picture\b(?:"[^"]*"|'[^']*'|[^'">])*>[\s\S]*?<\/picture>|<img\b(?:"[^"]*"|'[^']*'|[^'">])*>/gi;
 
   let last = 0;
   let m;
@@ -1662,40 +1424,59 @@ function splitInlineImagesFromLine(line, refMap, currentAlign = null) {
       hasProse = true;
     }
 
+    if (/^<a\b/i.test(m[0])) {
+      const anchorEl = readHtmlElement(m[0]);
+      const href = anchorEl?.attrs?.href?.trim() || null;
+      const title = anchorEl?.attrs?.title || "";
+      const inner = anchorEl?.inner ?? "";
+      const innerSegs = inner && (inner.includes("![") || /<(?:img|picture)\b/i.test(inner))
+        ? splitInlineImagesFromLine(inner, refMap, currentAlign)
+        : null;
+      if (innerSegs && innerSegs.every((s) => s.type === "image" || s.type === "image_row")) {
+        const unpacked = innerSegs.flatMap((s) => (s.type === "image_row" ? s.items : [s]));
+        for (const item of unpacked) {
+          if (href && !item.href) item.href = href;
+          if (title && !item.title) item.title = title;
+          if (!item.align && currentAlign) item.align = currentAlign;
+          segments.push(item);
+          imgCount++;
+        }
+      } else {
+        segments.push({ type: "prose_line", text: m[0] });
+        hasProse = true;
+      }
+      last = m.index + m[0].length;
+      continue;
+    }
+
     let img = null;
     if (m[2] !== undefined || m[3] !== undefined) {
       const { src, themeMode } = extractThemeModeFromUrl((m[2] || m[3]).trim());
-      img = { type: "image", alt: m[1] || "", src, themeMode, title: m[4] || "", href: (m[5] || m[6] || "").trim() };
+      img = { type: "image", alt: m[1] || "", src, themeMode, title: m[4] || "", href: decodeHtmlEntities((m[5] || m[6] || "").trim()) };
     } else if (m[7] !== undefined) {
-      const imgDef = refMap.get((m[8] || m[7]).trim().toLowerCase());
-      const linkDef = refMap.get((m[9] || m[7]).trim().toLowerCase());
+      const imgDef = lookupRef(refMap, m[8] || m[7]);
+      const linkDef = lookupRef(refMap, m[9] || m[7]);
       if (imgDef) {
         const { src, themeMode } = extractThemeModeFromUrl(imgDef.url);
         img = { type: "image", alt: m[7] || "", src, themeMode, title: imgDef.title || "", href: linkDef?.url || null };
       }
     } else if (m[10] !== undefined) {
-      const imgDef = refMap.get((m[11] || m[10]).trim().toLowerCase());
+      const imgDef = lookupRef(refMap, m[11] || m[10]);
       if (imgDef) {
         const { src, themeMode } = extractThemeModeFromUrl(imgDef.url);
-        img = { type: "image", alt: m[10] || "", src, themeMode, title: imgDef.title || "", href: (m[12] || m[13] || "").trim() };
+        img = { type: "image", alt: m[10] || "", src, themeMode, title: imgDef.title || "", href: decodeHtmlEntities((m[12] || m[13] || "").trim()) };
       }
     } else if (m[15] !== undefined || m[16] !== undefined) {
       const { src, themeMode } = extractThemeModeFromUrl((m[15] || m[16]).trim());
       img = { type: "image", alt: m[14] || "", src, themeMode, title: m[17] || "", href: null };
     } else if (m[18] !== undefined) {
-      const imgDef = refMap.get((m[19] || m[18]).trim().toLowerCase());
+      const imgDef = lookupRef(refMap, m[19] || m[18]);
       if (imgDef) {
         const { src, themeMode } = extractThemeModeFromUrl(imgDef.url);
         img = { type: "image", alt: m[18] || "", src, themeMode, title: imgDef.title || "", href: null };
       }
-    } else if (m[22] !== undefined) {
-      img = parsePictureTag(m[22]);
-      if (img) img.href = (m[20] || m[21] || "").trim();
     } else if (/^<picture\b/i.test(m[0])) {
       img = parsePictureTag(m[0]);
-    } else if (m[25] !== undefined) {
-      img = parseImgTagAttrs(m[25]);
-      if (img) img.href = (m[23] || m[24] || "").trim();
     } else {
       img = parseImgTagAttrs(m[0]);
     }
@@ -1857,7 +1638,9 @@ export function parseInlineTokens(text, refMap = null, footnoteOrder = null, { s
     const children = nesting < 32
       ? parseInlineTokens(inner, null, footnoteOrder, { softBreaks, nesting: nesting + 1 })
       : [{ type: "text", text: stripMarkdownToPlainText(inner) }];
+    const hasMedia = children.some((c) => c.type === "image");
     for (const child of children) {
+      if (type === "link" && hasMedia && child.type === "text" && !child.text.trim()) continue;
       const token = { ...properties, ...child, type: child.type === "text" ? type : child.type };
       if (properties.href && !child.href) token.href = properties.href;
       if (properties.title && !child.title) token.title = properties.title;
@@ -2031,8 +1814,8 @@ export function parseInlineTokens(text, refMap = null, footnoteOrder = null, { s
         continue;
       }
 
-      // Strip other benign inline wrapper open/close tags (span, font, small, abbr, p, div, center)
-      const wrapM = /^<\/?(?:span|font|small|big|abbr|p|div|center)\b[^>]*>/i.exec(rest);
+      // Strip other benign inline wrapper open/close tags & stray unmatched media/anchor closers
+      const wrapM = /^<\/?(?:span|font|small|big|abbr|p|div|center|source)\b[^>]*>|^<\/(?:a|picture|img)\s*>/i.exec(rest);
       if (wrapM) {
         i += wrapM[0].length;
         continue;
@@ -2314,6 +2097,60 @@ function pairFloatedImages(blocks, state, topLevel) {
   return paired;
 }
 
+function outsideCodeSpansOnly(str) {
+  let out = "";
+  transformOutsideCodeSpans(String(str ?? ""), (seg) => { out += seg; return seg; });
+  return out;
+}
+
+function hasUnclosedHtmlTag(str, tagName) {
+  const plain = outsideCodeSpansOnly(str);
+  const re = new RegExp(`<(\\/?)(${tagName})(?=[\\s/>])((?:"[^"]*"|'[^']*'|[^'">])*)>`, "gi");
+  let depth = 0;
+  let m;
+  while ((m = re.exec(plain)) !== null) {
+    if (m[1]) depth = Math.max(0, depth - 1);
+    else if (!/\/\s*$/.test(m[3])) depth++;
+  }
+  return depth > 0;
+}
+
+function hasIncompleteOpeningTag(str, tagName) {
+  const plain = outsideCodeSpansOnly(str);
+  return new RegExp(`<${tagName}\\b(?:"[^"]*"|'[^']*'|[^'">])*$`, "i").test(plain);
+}
+
+function mergeMultilineHtmlMedia(lines, startIdx) {
+  let cleanLine = lines[startIdx].replace(/<!--[\s\S]*?-->/g, "");
+  let endIdx = startIdx;
+
+  const mergeTag = (tagName, maxLookahead, needsCloseTag) => {
+    const stillOpen = (s) => (needsCloseTag ? hasUnclosedHtmlTag(s, tagName) : false) || hasIncompleteOpeningTag(s, tagName);
+    if (!stillOpen(cleanLine)) return;
+    let merged = cleanLine;
+    let j = endIdx + 1;
+    const limit = Math.min(lines.length, endIdx + maxLookahead);
+    while (j < limit && stillOpen(merged)) {
+      if (/^ {0,3}(?:`{3,}|~{3,})/.test(lines[j])) break;
+      const part = lines[j].replace(/<!--[\s\S]*?-->/g, "").trim();
+      if (part) merged += " " + part;
+      j++;
+    }
+    const stripped = merged.replace(/<!--[\s\S]*?-->/g, "");
+    if (!stillOpen(stripped)) {
+      cleanLine = stripped;
+      endIdx = j - 1;
+    }
+  };
+
+  // Order matters: <a> may wrap <picture> or <img>, and <picture> wraps <img>
+  mergeTag("a", 64, true);
+  mergeTag("picture", 32, true);
+  mergeTag("img", 16, false);
+
+  return { line: cleanLine, endIdx };
+}
+
 function parseBlocksCore(lines, state, depth = 0) {
   let blocks = [];
   let proseBuf = [];
@@ -2444,7 +2281,9 @@ function parseBlocksCore(lines, state, depth = 0) {
     if (wrapper) {
       flushProse();
       const tag = wrapper[1].toLowerCase();
-      const style = htmlTextStyle(htmlAttributes(wrapper[2]));
+      const attrs = htmlAttributes(wrapper[2]);
+      if (depth === 0 && attrs.id) state.anchorToBlock[attrs.id.trim().toLowerCase()] = blocks.length;
+      const style = htmlTextStyle(attrs);
       alignStack.push({ tag, style: tag === "center" ? { align: "center", ...style } : style });
       i++;
       continue;
@@ -2530,6 +2369,7 @@ function parseBlocksCore(lines, state, depth = 0) {
             : { type: "prose", text, align, styles, softBreaks: true };
         }
         if (block && block.type !== "code") registerFootnotesInText(text, blocks.length);
+        if (depth === 0 && html.attrs.id) state.anchorToBlock[html.attrs.id.trim().toLowerCase()] = blocks.length;
         if (block) blocks.push(block);
         const end = htmlSource.slice(0, html.end).split("\n").length - 1;
         const trailing = htmlSource.slice(html.end).split("\n", 1)[0].trim();
@@ -2539,34 +2379,26 @@ function parseBlocksCore(lines, state, depth = 0) {
       }
     }
 
-    // 8. Multi-line HTML <picture> ... </picture>
-    if (/<picture\b/i.test(cleanLine) && !/<\/picture>/i.test(cleanLine)) {
-      let merged = cleanLine;
-      let j = i + 1;
-      while (j < lines.length && j < i + 16 && !/<\/picture>/i.test(merged)) {
-        merged += " " + lines[j].trim();
-        j++;
-      }
-      if (/<\/picture>/i.test(merged)) {
-        cleanLine = merged;
+    // 8. Multi-line HTML <a>...</a>, <picture>...</picture>, and <img ...> tags
+    if (/<(?:a|picture|img)\b/i.test(cleanLine)) {
+      const merged = mergeMultilineHtmlMedia(lines, i);
+      if (merged.endIdx > i) {
+        cleanLine = merged.line;
         cleanTrim = cleanLine.trim();
-        i = j - 1;
+        i = merged.endIdx;
       }
     }
 
-    // 9. Multi-line HTML <img ...> tag
-    if (/<img\b(?![^>]*>)/i.test(cleanLine)) {
-      let merged = cleanLine;
-      let j = i + 1;
-      while (j < lines.length && j < i + 12 && !merged.includes(">")) {
-        merged += " " + lines[j].trim();
-        j++;
+    // 9. Standalone empty HTML anchor target (<a id="top"></a> or <a name="section"></a>)
+    const emptyAnchorM = /^<a\b((?:"[^"]*"|'[^']*'|[^'">])*)>\s*<\/a>$/i.exec(cleanTrim);
+    if (emptyAnchorM) {
+      const attrs = htmlAttributes(emptyAnchorM[1]);
+      if (depth === 0) {
+        if (attrs.id) state.anchorToBlock[attrs.id.trim().toLowerCase()] = blocks.length;
+        if (attrs.name) state.anchorToBlock[attrs.name.trim().toLowerCase()] = blocks.length;
       }
-      if (merged.includes(">")) {
-        cleanLine = merged;
-        cleanTrim = cleanLine.trim();
-        i = j - 1;
-      }
+      i++;
+      continue;
     }
 
     // HTML <hr> / <hr/>
@@ -2762,14 +2594,21 @@ function parseBlocksCore(lines, state, depth = 0) {
           const unpack = (segments) => segments.flatMap((s) => s.type === "image_row" ? s.items : [s]);
           const items = unpack(segs);
           const boundary = /<\/?(?:div|p|center|h[1-6]|table|details|blockquote|br|hr)\b/i;
-          while (!boundary.test(cleanLine) && i + 1 < lines.length) {
-            const next = lines[i + 1];
-            if (!next.trim() || /^(?: {4}|\t)/.test(next) && !/^\s*<(?:img|picture|a)\b/i.test(next)) break;
-            if (boundary.test(next) || (depth === 0 && state.fnDefLines?.has(i + 1))) break;
-            const nextSegments = splitInlineImagesFromLine(next, state.refMap, currentAlign());
+          const hasWideBlockImage = () => items.some((it) => it.widthPct >= 60);
+          while (!boundary.test(cleanLine) && !hasWideBlockImage() && i + 1 < lines.length) {
+            const nextRaw = lines[i + 1];
+            if (!nextRaw.trim() || (/^(?: {4}|\t)/.test(nextRaw) && !/^\s*<(?:img|picture|a)\b/i.test(nextRaw))) break;
+            if (boundary.test(nextRaw) || (depth === 0 && state.fnDefLines?.has(i + 1))) break;
+            const nextMerged = /<(?:a|picture|img)\b/i.test(nextRaw)
+              ? mergeMultilineHtmlMedia(lines, i + 1)
+              : { line: nextRaw.replace(/<!--.*?-->/g, ""), endIdx: i + 1 };
+            if (boundary.test(nextMerged.line)) break;
+            const nextSegments = splitInlineImagesFromLine(nextMerged.line, state.refMap, currentAlign());
             if (!nextSegments?.every((s) => s.type === "image" || s.type === "image_row")) break;
-            for (const item of unpack(nextSegments)) items.push(item);
-            i++;
+            const nextItems = unpack(nextSegments);
+            if (nextItems.some((it) => it.widthPct >= 60)) break;
+            for (const item of nextItems) items.push(item);
+            i = nextMerged.endIdx;
           }
           blocks.push(items.length === 1 ? items[0] : { type: "image_row", items, align: currentAlign(), styles: currentStyles() });
           i++;
@@ -2904,6 +2743,38 @@ export function collectAllImageSources(blocks, refMap = null) {
   };
   walk(blocks);
   return sources;
+}
+
+export function collectAllMermaidBlocks(blocks) {
+  const codes = [];
+  const seen = new Set();
+  const walk = (list) => {
+    for (const b of list ?? []) {
+      if (b.type === "code" && /^mermaid$/i.test(String(b.lang || "").trim())) {
+        const code = String(b.code ?? "");
+        if (code.trim() && !seen.has(code)) {
+          seen.add(code);
+          codes.push(code);
+        }
+      } else if (b.type === "float_media") {
+        walk(b.children);
+      } else if (b.type === "table" && b.fromHtml) {
+        for (const cell of [...(b.headerCells ?? []), ...(b.rowCells ?? []).flat()]) {
+          if (cell.children) walk(cell.children);
+        }
+      } else if (b.type === "list" || b.type === "task_list") {
+        for (const it of b.items ?? []) {
+          if (it.children) walk(it.children);
+        }
+      } else if (b.children) {
+        walk(b.children);
+      } else if (b.type === "footnotes") {
+        for (const fn of b.items ?? []) walk(fn.children);
+      }
+    }
+  };
+  walk(blocks);
+  return codes;
 }
 
 export function blockSearchableText(block) {
