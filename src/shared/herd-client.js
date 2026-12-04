@@ -255,27 +255,70 @@ export async function syncCollabConfig(cfg) {
   }
 }
 
-export async function getCollabHooksStatus() {
+export async function getCollabStatus(parent = "") {
+  const qs = parent ? `?parent=${encodeURIComponent(parent)}` : "";
   try {
-    return await fetchAdminJSON("/api/collab/hooks", "GET", null, 3000);
+    return await fetchAdminJSON(`/api/collab/status${qs}`, "GET", null, 3000);
   } catch {
     return null;
   }
 }
 
-export async function syncCollabHooks(targets = []) {
+export async function getCollabLedger(parent = "") {
+  const qs = parent ? `?parent=${encodeURIComponent(parent)}` : "";
   try {
-    return await fetchAdminJSON("/api/collab/hooks", "POST", { action: "sync", targets }, 5000);
+    return await fetchAdminJSON(`/api/collab/ledger${qs}`, "GET", null, 3000);
   } catch {
     return null;
   }
 }
 
-export async function removeCollabHooks(targets = []) {
+export async function resetCollabLedger(parent = "") {
   try {
-    return await fetchAdminJSON("/api/collab/hooks", "POST", { action: "remove", targets }, 5000);
+    return await fetchAdminJSON("/api/collab/ledger/reset", "POST", { parent: parent || "" }, 4000);
   } catch {
     return null;
+  }
+}
+
+export async function getCollabMcpStatus() {
+  try {
+    return await fetchAdminJSON("/api/collab/mcp", "GET", null, 3000);
+  } catch {
+    try {
+      return await runDaemonJSON(["collab", "mcp", "status"], 4000);
+    } catch {
+      return null;
+    }
+  }
+}
+
+export async function installCollabMcp(targets = []) {
+  await ensureDaemonRunning().catch(() => {});
+  try {
+    return await fetchAdminJSON("/api/collab/mcp", "POST", { action: "install", targets }, 35000);
+  } catch {
+    try {
+      const args = ["collab", "mcp", "install"];
+      if (Array.isArray(targets) && targets.length) args.push("--targets", targets.join(","));
+      return await runDaemonJSON(args, 35000);
+    } catch {
+      return null;
+    }
+  }
+}
+
+export async function removeCollabMcp(targets = []) {
+  try {
+    return await fetchAdminJSON("/api/collab/mcp", "POST", { action: "remove", targets }, 35000);
+  } catch {
+    try {
+      const args = ["collab", "mcp", "remove"];
+      if (Array.isArray(targets) && targets.length) args.push("--targets", targets.join(","));
+      return await runDaemonJSON(args, 35000);
+    } catch {
+      return null;
+    }
   }
 }
 

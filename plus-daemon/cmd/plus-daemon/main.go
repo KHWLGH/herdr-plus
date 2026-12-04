@@ -142,7 +142,18 @@ func main() {
 		}
 
 	case "hook":
-		_ = hccollab.RunHookCmd(stateDir, args)
+		// Legacy no-op shim: Herdr Plus no longer uses CLI hooks. Returning `{}` ensures any stale
+		// external hook configuration never blocks or fails a CLI turn.
+		hccollab.RunLegacyHookNoop()
+
+	case "mcp":
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		err := hccollab.RunMCPCmd(ctx, stateDir)
+		cancel()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "plus-daemon mcp error: %v\n", err)
+			os.Exit(1)
+		}
 
 	case "collab":
 		if err := hccollab.RunCollabCmd(stateDir, args); err != nil {
@@ -176,8 +187,8 @@ Usage:
   plus-daemon models [--cli <agy|claude|codex|opencode|pi>] [--refresh]
   plus-daemon spawn [--name <name>] [--cwd <dir>] [--on <machine>] [--parent <t>|--no-parent] [--label k=v] [--fg #hex] [--bg #hex] -- <argv...>
   plus-daemon review --terminal <t> [--parent <p>] [--reviewer-cli <agy|claude|codex|opencode|pi>] [--model <id>] [--effort <minimal|low|medium|high|xhigh|max|ultra>] [--no-fast-path] [--dry-run] [--force] [--timeout 45]
-  plus-daemon hook <agy|claude|codex> [--event <name>]
-  plus-daemon collab <spawn|read|status|brief|hooks> ...`)
+  plus-daemon collab <spawn|wait|read|send|close|checkpoint|brief|status|reset|mcp> ...
+  plus-daemon mcp`)
 }
 
 func writeJSON(v any) {
@@ -956,9 +967,12 @@ func runServe(stateDir string, args []string) error {
 	}
 
 	initComponents()
+	// Quietly purge any legacy Herdr-managed CLI hooks left by earlier versions (preserves user hooks).
+	_ = hccollab.CleanupLegacyHooks(stateDir)
 	modelCache := climodels.NewCache(5 * time.Minute)
 	reviewSvc := hcreview.NewService(stateDir)
 	collabSvc := hccollab.NewService(stateDir, reviewSvc, selfExe)
+	mcpSrv := hccollab.NewMCPServer(collabSvc)
 	go reviewSvc.StartWatcher(ctx)
 	defer func() {
 		stopSig()
@@ -1309,7 +1323,7 @@ func runServe(stateDir string, args []string) error {
 		case http.MethodGet:
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "config": collabSvc.Config()})
 		case http.MethodPost:
-			var cfg hccollab.Config
+			cfg := collabSvc.Config()
 			if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&cfg); err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
@@ -1321,25 +1335,6 @@ func runServe(stateDir string, args []string) error {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "GET or POST required"})
 		}
-	}))
-
-	mux.HandleFunc("/api/collab/hook", withCORS(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "POST required"})
-			return
-		}
-		var req hccollab.HookRequest
-		if err := json.NewDecoder(io.LimitReader(r.Body, 256*1024)).Decode(&req); err != nil {
-			_ = json.NewEncoder(w).Encode(map[string]any{})
-			return
-		}
-		res := collabSvc.EvaluateHook(r.Context(), req)
-		if !res.Inject {
-			_ = json.NewEncoder(w).Encode(map[string]any{})
-			return
-		}
-		_ = json.NewEncoder(w).Encode(hccollab.FormatHookOutput(req.CLI, req.Event, res.Text))
 	}))
 
 	mux.HandleFunc("/api/collab/spawn", withCORS(func(w http.ResponseWriter, r *http.Request) {
@@ -1355,6 +1350,37 @@ func runServe(stateDir string, args []string) error {
 			return
 		}
 		out, err := collabSvc.SpawnRole(r.Context(), req)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+
+	mux.HandleFunc("/api/collab/wait", withCORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "POST required"})
+			return
+		}
+		var req hccollab.WaitRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		timeoutSec := req.TimeoutSec
+		if timeoutSec <= 0 {
+			timeoutSec = 300
+		}
+		if timeoutSec > 1800 {
+			timeoutSec = 1800
+		}
+		rc := http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Now().Add(time.Duration(timeoutSec+30) * time.Second))
+
+		out, err := collabSvc.WaitWorkers(r.Context(), req)
 		if err != nil {
 			w.WriteHeader(http.StatusBadGateway)
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
@@ -1380,13 +1406,103 @@ func runServe(stateDir string, args []string) error {
 		if lines <= 0 {
 			lines = 60
 		}
-		text, err := collabSvc.ReadCompact(r.Context(), term, lines)
+		out, err := collabSvc.ReadWorker(r.Context(), hccollab.ReadRequest{
+			Parent:   strings.TrimSpace(q.Get("parent")),
+			Terminal: term,
+			Lines:    lines,
+		})
 		if err != nil {
 			w.WriteHeader(http.StatusBadGateway)
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "terminal": term, "text": text})
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+
+	mux.HandleFunc("/api/collab/send", withCORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "POST required"})
+			return
+		}
+		var req hccollab.SendRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		out, err := collabSvc.SendWorker(r.Context(), req)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+
+	mux.HandleFunc("/api/collab/close", withCORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "POST required"})
+			return
+		}
+		var req hccollab.CloseRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		out, err := collabSvc.CloseWorker(r.Context(), req)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+
+	mux.HandleFunc("/api/collab/checkpoint", withCORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "POST required"})
+			return
+		}
+		var req hccollab.CheckpointRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(collabSvc.Checkpoint(r.Context(), req))
+	}))
+
+	mux.HandleFunc("/api/collab/ledger", withCORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "GET required"})
+			return
+		}
+		parent := strings.TrimSpace(r.URL.Query().Get("parent"))
+		one, all := collabSvc.Ledger(r.Context(), parent)
+		if parent != "" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "parent": parent, "ledger": one})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "ledgers": all})
+	}))
+
+	mux.HandleFunc("/api/collab/ledger/reset", withCORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "POST required"})
+			return
+		}
+		var req struct {
+			Parent string `json:"parent"`
+		}
+		_ = json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req)
+		removed := collabSvc.ResetLedgers(req.Parent)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "removed": removed})
 	}))
 
 	mux.HandleFunc("/api/collab/status", withCORS(func(w http.ResponseWriter, r *http.Request) {
@@ -1412,10 +1528,11 @@ func runServe(stateDir string, args []string) error {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "parent": parent, "brief": brief})
 	}))
 
-	mux.HandleFunc("/api/collab/hooks", withCORS(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/collab/mcp", withCORS(func(w http.ResponseWriter, r *http.Request) {
+		endpoint := "http://" + *admAddr + "/mcp"
 		switch r.Method {
 		case http.MethodGet:
-			_ = json.NewEncoder(w).Encode(hccollab.InspectHooks(stateDir))
+			_ = json.NewEncoder(w).Encode(hccollab.InspectMCPConfigs(endpoint))
 		case http.MethodPost:
 			var req struct {
 				Action  string   `json:"action"`
@@ -1426,31 +1543,23 @@ func runServe(stateDir string, args []string) error {
 				_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
 				return
 			}
-			var (
-				st  hccollab.HookStatus
-				err error
-			)
 			switch strings.ToLower(strings.TrimSpace(req.Action)) {
-			case "", "sync":
-				st, err = hccollab.SyncHooks(stateDir, selfExe, req.Targets)
-			case "remove":
-				st, err = hccollab.RemoveHooks(stateDir, req.Targets)
+			case "", "install", "sync":
+				_ = json.NewEncoder(w).Encode(hccollab.InstallMCPConfigs(r.Context(), endpoint, req.Targets))
+			case "remove", "uninstall":
+				_ = json.NewEncoder(w).Encode(hccollab.RemoveMCPConfigs(r.Context(), endpoint, req.Targets))
 			default:
 				w.WriteHeader(http.StatusBadRequest)
 				_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "invalid action"})
-				return
 			}
-			if err != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
-				return
-			}
-			_ = json.NewEncoder(w).Encode(st)
 		default:
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "GET or POST required"})
 		}
 	}))
+
+	// Standard MCP Streamable HTTP endpoint (loopback + Origin/Host protected)
+	mux.HandleFunc("/mcp", mcpSrv.HandleHTTP)
 
 	mux.HandleFunc("/api/shutdown", withCORS(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})

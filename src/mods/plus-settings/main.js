@@ -29,7 +29,15 @@ import * as herdrMod from "herdr";
 import { getLang, isEn, setLang, tr } from "./shared/i18n.js";
 import { backoffMultiplier, isWindowVisible } from "./shared/perf-guard.js";
 import { withAlpha } from "./shared/utils.js";
-import { getCollabHooksStatus, getReviewerStatus, removeCollabHooks, resetReviewerWorker, syncCollabHooks } from "./shared/herd-client.js";
+import {
+  getCollabMcpStatus,
+  getCollabStatus,
+  getReviewerStatus,
+  installCollabMcp,
+  removeCollabMcp,
+  resetCollabLedger,
+  resetReviewerWorker,
+} from "./shared/herd-client.js";
 import {
   checkCliCollabSkills,
   findInstalledAgent,
@@ -175,9 +183,11 @@ export default class PlusSettings extends View {
     this.wslListError = null;
     this.installedClis = (shared("new-menu.agents")?.[""] ?? []).filter((a) => a.installed);
     this.collabSkills = { claude: false, agents: false };
-    this.collabHooks = null;
+    this.collabStatus = null;
+    this.collabMcp = null;
     this.collabBusy = false;
-    this.hooksBusy = false;
+    this.ledgerBusy = false;
+    this.mcpBusy = false;
     this.modelsLoading = false;
     this.reviewerStatus = null;
     this.collabGuard = createPopupToggleGuard();
@@ -308,7 +318,10 @@ export default class PlusSettings extends View {
       this.reviewerStatus = await getReviewerStatus();
     } catch {}
     try {
-      this.collabHooks = await getCollabHooksStatus();
+      this.collabStatus = await getCollabStatus();
+    } catch {}
+    try {
+      this.collabMcp = await getCollabMcpStatus();
     } catch {}
   }
 
@@ -748,10 +761,10 @@ export default class PlusSettings extends View {
     const reviewerEngineRows = [
       this.row(
         t,
-        tr("长上下文协同锚定", "Long-Context Collab Anchor"),
+        tr("协同账本与工具响应锚定", "Collab Ledger & Tool Anchors"),
         tr(
-          "仅在规划者（Planner）模式且发生压缩或上下文较长时轻量注入当前角色与子体状态；短会话与普通终端完全零打扰。",
-          "Only in Planner mode after compaction or long context, injects a compact collab anchor & live worker status; silent on short sessions and normal tabs.",
+          "将规划者的目标、约束、决策与子体状态持久化到 plus-daemon 账本，并在 collab 工具输出末尾附带轻量状态锚点，长会话或上下文压缩后执行 collab brief 即可恢复。",
+          "Persists Planner goals, constraints, decisions, and worker states in plus-daemon's ledger and appends compact anchors to collab tool outputs; recover after compaction with collab brief.",
         ),
         this.toggle(t, "st-col-anchor", roles.contextAnchor !== false, (_e, cx) => {
           setCollabRoles({ contextAnchor: !(roles.contextAnchor !== false) });
@@ -851,69 +864,195 @@ export default class PlusSettings extends View {
       ),
       this.row(
         t,
-        tr("CLI 生命周期 Hook（防长上下文遗忘）", "CLI Lifecycle Hooks (Anti-Drift)"),
+        tr("协同账本状态", "Collaboration Ledger"),
         tr(
-          `Claude: 会话级免改全局配置 · Agy: ${this.collabHooks?.agy_installed ? "已安装" : "未安装"} · Codex: ${this.collabHooks?.codex_installed ? "已安装" : "未安装"}（普通会话 <10ms 空返回）。`,
-          `Claude: session-only (no global edit) · Agy: ${this.collabHooks?.agy_installed ? "Installed" : "Not installed"} · Codex: ${this.collabHooks?.codex_installed ? "Installed" : "Not installed"} (<10ms no-op outside Planner).`,
+          `当前已记录 ${this.collabStatus?.ledgers_tracked ?? 0} 个规划者会话账本（包含目标、约束、决策与子体记录，超过 7 天自动清理）。`,
+          `Tracking ${this.collabStatus?.ledgers_tracked ?? 0} Planner session ledger(s) (goals, constraints, decisions, and workers; auto-pruned after 7 days).`,
         ),
-        h_flex()
-          .gap(6)
-          .items_center()
-          .child(
-            this.button(
-              t,
-              "st-hooks-sync",
-              this.hooksBusy ? tr("处理中…", "Working…") : tr("同步 Hook", "Sync Hooks"),
-              (_e, cx) => {
-                if (this.hooksBusy) return;
-                this.hooksBusy = true;
-                cx.notify();
-                cx.spawn(async (cx) => {
-                  try {
-                    setCollabRoles({ hooksOptOut: false });
-                    const st = await syncCollabHooks(["claude-session", "agy", "codex"]);
-                    if (st) this.collabHooks = st;
-                    notify({
-                      title: st ? tr("CLI 协同 Hook 已同步", "CLI Collab Hooks synced") : tr("plus-daemon 未运行", "plus-daemon unavailable"),
-                      level: st ? "success" : "warning",
-                      timeout: 2400,
-                    });
-                  } finally {
-                    this.hooksBusy = false;
-                    cx.notify();
-                  }
+        this.button(
+          t,
+          "st-ledger-reset",
+          this.ledgerBusy ? tr("处理中…", "Working…") : tr("清空账本", "Clear Ledgers"),
+          (_e, cx) => {
+            if (this.ledgerBusy) return;
+            this.ledgerBusy = true;
+            cx.notify();
+            cx.spawn(async (cx) => {
+              try {
+                const res = await resetCollabLedger("");
+                const st = await getCollabStatus();
+                if (st) this.collabStatus = st;
+                notify({
+                  title: res
+                    ? tr(`已清空协同账本 (${res.removed ?? 0})`, `Cleared collab ledgers (${res.removed ?? 0})`)
+                    : tr("plus-daemon 未运行", "plus-daemon unavailable"),
+                  level: res ? "info" : "warning",
+                  timeout: 2200,
                 });
-              },
-            ),
-          )
-          .child(
-            this.button(
-              t,
-              "st-hooks-rm",
-              tr("移除 Hook", "Remove Hooks"),
-              (_e, cx) => {
-                if (this.hooksBusy) return;
-                this.hooksBusy = true;
+              } finally {
+                this.ledgerBusy = false;
                 cx.notify();
-                cx.spawn(async (cx) => {
-                  try {
-                    setCollabRoles({ hooksOptOut: true });
-                    const st = await removeCollabHooks(["agy", "codex"]);
-                    if (st) this.collabHooks = st;
-                    notify({
-                      title: st ? tr("已移除 Agy/Codex 全局 Hook", "Removed Agy/Codex global hooks") : tr("plus-daemon 未运行", "plus-daemon unavailable"),
-                      level: st ? "info" : "warning",
-                      timeout: 2400,
-                    });
-                  } finally {
-                    this.hooksBusy = false;
-                    cx.notify();
-                  }
-                });
-              },
-            ),
-          ),
+              }
+            });
+          },
+        ),
       ),
+      (() => {
+        const mcpTargets = Array.isArray(this.collabMcp?.targets) ? this.collabMcp.targets : [];
+        const visibleTargets = mcpTargets.filter((item) => item.installed || item.configured);
+        const anyConfigured = mcpTargets.some((item) => item.configured);
+        const mcpUrl = this.collabMcp?.endpoint || this.collabStatus?.mcp_endpoint || "http://127.0.0.1:17502/mcp";
+        const cliDisplayName = (k) =>
+          k === "claude" ? "Claude" : k === "codex" ? "Codex" : k === "antigravity" ? "Antigravity" : k === "opencode" ? "OpenCode" : k;
+
+        const runMcpAction = (mode, targetList, cx) => {
+          if (this.mcpBusy) return;
+          this.mcpBusy = true;
+          cx.notify();
+          cx.spawn(async (cx) => {
+            try {
+              const st = mode === "remove" ? await removeCollabMcp(targetList) : await installCollabMcp(targetList);
+              if (st) this.collabMcp = st;
+              const failed = (st?.targets ?? []).filter((x) => x.error);
+              const configuredNames = (st?.targets ?? [])
+                .filter((x) => x.configured)
+                .map((x) => cliDisplayName(x.cli));
+              if (!st) {
+                notify({ title: tr("配置 MCP 失败：plus-daemon 不可用", "MCP setup failed: plus-daemon unavailable"), level: "warning" });
+              } else if (failed.length) {
+                notify({
+                  title: tr("部分 CLI 配置 MCP 失败", "Some CLIs failed MCP setup"),
+                  body: failed.map((x) => `${cliDisplayName(x.cli)}: ${x.error}`).join(" · "),
+                  level: "warning",
+                  timeout: 3600,
+                });
+              } else if (mode === "remove") {
+                notify({
+                  title: tr("已移除 herdr-collab MCP 配置", "Removed herdr-collab MCP config"),
+                  body: targetList.length ? targetList.map(cliDisplayName).join(" · ") : tr("已从全部 CLI 移除", "Removed from all CLIs"),
+                  level: "info",
+                  timeout: 2400,
+                });
+              } else {
+                notify({
+                  title: tr("已完成 MCP 快速配置", "MCP Quick Setup complete"),
+                  body: configuredNames.length ? `${configuredNames.join(" · ")} → ${mcpUrl}` : mcpUrl,
+                  level: "success",
+                  timeout: 2800,
+                });
+              }
+            } finally {
+              this.mcpBusy = false;
+              cx.notify();
+            }
+          });
+        };
+
+        return v_flex()
+          .px(16)
+          .py(13)
+          .gap(10)
+          .child(
+            h_flex()
+              .gap(12)
+              .items_center()
+              .child(
+                v_flex()
+                  .flex_1()
+                  .min_w(0)
+                  .gap(2)
+                  .child(div().text_size(13.5).font_medium().text_color(t.foreground).child(tr("快速配置 MCP（herdr-collab）", "Quick Configure MCP (herdr-collab)")))
+                  .child(
+                    div()
+                      .text_size(12)
+                      .line_height("17px")
+                      .text_color(t.muted)
+                      .child(
+                        tr(
+                          `一键将本机 MCP 服务端 (${mcpUrl}) 写入已安装的 CLI，点击下方单个 CLI 标签可单独启用或移除。`,
+                          `Register local MCP server (${mcpUrl}) into installed CLIs in one click, or click individual CLI pills below to toggle.`,
+                        ),
+                      ),
+                  ),
+              )
+              .child(
+                h_flex()
+                  .gap(6)
+                  .flex_none()
+                  .items_center()
+                  .child(
+                    this.button(
+                      t,
+                      "st-mcp-setup",
+                      this.mcpBusy ? tr("配置中…", "Configuring…") : tr("一键配置 MCP", "Quick Setup MCP"),
+                      (_e, cx) => runMcpAction("install", [], cx),
+                    ),
+                  )
+                  .when(anyConfigured, (el) =>
+                    el.child(
+                      this.button(t, "st-mcp-remove", tr("移除全部", "Remove All"), (_e, cx) => runMcpAction("remove", [], cx)),
+                    ),
+                  )
+                  .child(
+                    this.button(t, "st-mcp-copy", tr("复制 JSON", "Copy JSON"), (_e, cx) => {
+                      const snippet = JSON.stringify(
+                        {
+                          mcpServers: {
+                            "herdr-collab": {
+                              type: "http",
+                              url: mcpUrl,
+                            },
+                          },
+                        },
+                        null,
+                        2,
+                      );
+                      cx?.write_to_clipboard(snippet);
+                      notify({
+                        title: tr("已复制 MCP 配置 JSON", "Copied MCP JSON config"),
+                        body: mcpUrl,
+                        level: "success",
+                        timeout: 2200,
+                      });
+                    }),
+                  ),
+              ),
+          )
+          .when(visibleTargets.length > 0, (box) =>
+            box.child(
+              h_flex()
+                .gap(6)
+                .flex_wrap()
+                .items_center()
+                .children(
+                  visibleTargets.map((item) =>
+                    h_flex()
+                      .id(`st-mcp-cli-${item.cli}`)
+                      .h(26)
+                      .px(9)
+                      .gap(5)
+                      .items_center()
+                      .rounded(6)
+                      .border_1()
+                      .border_color(item.configured ? withAlpha(t.ansi2, "66") : t.border)
+                      .bg(item.configured ? withAlpha(t.ansi2, "16") : t.raised)
+                      .text_size(11.5)
+                      .text_color(item.configured ? t.ansi2 : t.muted)
+                      .cursor_pointer()
+                      .tooltip(
+                        item.configured
+                          ? tr(`已配置 (${item.endpoint || mcpUrl})，点击移除`, `Configured (${item.endpoint || mcpUrl}), click to remove`)
+                          : tr(`点击为 ${cliDisplayName(item.cli)} 配置 herdr-collab MCP`, `Click to configure herdr-collab MCP for ${cliDisplayName(item.cli)}`),
+                      )
+                      .hover((s) => s.bg(t.hover))
+                      .on_click((_e, cx) => runMcpAction(item.configured ? "remove" : "install", [item.cli], cx))
+                      .child(svg(I(item.configured ? "check" : "plus")).size(11))
+                      .child(cliDisplayName(item.cli)),
+                  ),
+                ),
+            ),
+          );
+      })(),
     ];
     return v_flex().w_full().gap(26)
       .child(this.group(t, tr("CLI 角色与模型绑定（动态读取各 CLI）", "CLI Role & Model Binding"), roleRows))

@@ -271,6 +271,21 @@ func (s *Service) HCRun(ctx context.Context, params map[string]any) (map[string]
 	return s.hc.TerminalRun(ctx, params)
 }
 
+// HCKill terminates a live terminal via `terminal.kill`.
+func (s *Service) HCKill(ctx context.Context, addr string) error {
+	return s.hc.TerminalKill(ctx, addr)
+}
+
+// HCRemove deletes a finished terminal record via `terminal.rm`.
+func (s *Service) HCRemove(ctx context.Context, addr string) error {
+	return s.hc.TerminalRemove(ctx, addr)
+}
+
+// HCWait waits for children or a single terminal via a dedicated non-blocking `hc connect` pipe.
+func (s *Service) HCWait(ctx context.Context, params map[string]any) (map[string]any, error) {
+	return TerminalWait(ctx, params)
+}
+
 // Reset tears down the warm reviewer process (freeing context/session) and clears attempt locks.
 func (s *Service) Reset() {
 	s.pool.Reset()

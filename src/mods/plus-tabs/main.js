@@ -1,10 +1,11 @@
 import { View, div, svg, image } from "gpui-kit";
 import { Button, h_flex, Scrollbar, ScrollHandle } from "gpui-base";
-import { agents, spaces, panes, terminals, run, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand, notify, checking } from "herdr";
+import { agents, spaces, panes, terminals, focused, watchFolder, run, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand, notify, checking } from "herdr";
 import {
   closePaneKeepSpace,
   closeTabKeepSpace,
   DEFAULT_SIDEBAR_WIDTH,
+  effectiveSpaceFolder,
   findLayoutNode,
   hideSidebarSheet,
   inkOnHex,
@@ -37,7 +38,15 @@ import {
   reviewBlockedSubagentInstant,
 } from "./shared/cli-collab.js";
 import { tr } from "./shared/i18n.js";
-import { pressureLevel, recordTimerTick } from "./shared/perf-guard.js";
+import {
+  isOnlyNoisyPaths,
+  isPanelTabVisible,
+  isWindowActive,
+  isWindowVisible,
+  pressureLevel,
+  recordTimerTick,
+} from "./shared/perf-guard.js";
+import { countStatusFiles, getRepoStatus, publishSpaceChangeCount, resolveGitRoot } from "./shared/git-cache.js";
 
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
 const MAX_CONCURRENT_REVIEWS = 1;
@@ -81,6 +90,11 @@ export default class PlusTabs extends View {
     this._skipBlockedTick = false;
     this.lastReviewerSeq = -1;
     this.reviewCheckBusy = false;
+    this.gitCtx = null;
+    this.gitLoading = false;
+    this.lastGitBumpAt = shared("plus.git.bump") ?? 0;
+    this.gitWindowActive = isWindowActive();
+    this.gitPaneBusy = {};
     try { this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}"); } catch { this.panels = {}; }
     if (!this.panels || typeof this.panels !== "object" || Array.isArray(this.panels)) this.panels = {};
     this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
@@ -105,6 +119,8 @@ export default class PlusTabs extends View {
       if (this.lastReviewerSeq < 0) this.lastReviewerSeq = 0;
     });
     cx.timer.every(2000, (cx) => this.checkBlockedSubagents(cx));
+    this.tickGitBadge(cx);
+    cx.timer.every(1000, (cx) => this.tickGitBadge(cx));
     cx.spawn(async (cx) => {
       for (;;) {
         const cmd = await nextCommand();
@@ -323,7 +339,208 @@ export default class PlusTabs extends View {
     }
   }
 
-  render() {
+  close() {
+    this.cancelGitWatch(this.gitCtx);
+    this.gitCtx = null;
+  }
+
+  activeGitLocation() {
+    const sp = spaces();
+    const space = sp.find((s) => s.active);
+    const f = focused();
+    const ps = panes();
+    const pane = f?.pane ? ps.find((p) => p.pane === f.pane) : null;
+    const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
+    const cwd = pane?.cwd || f?.cwd || effectiveSpaceFolder(space, ps);
+    return { cwd, on, spaceId: space?.id ?? null };
+  }
+
+  isGitManagedElsewhere() {
+    if (isPanelTabVisible("changes") || isPanelTabVisible("files")) return true;
+    const activeTab = spaces().find((s) => s.active)?.tabs?.find((tb) => tb.active);
+    return Boolean(activeTab && panes().some((p) => p.tab === activeTab.id && p.mod === "plus-diff"));
+  }
+
+  cancelGitWatch(ctx = this.gitCtx) {
+    if (!ctx?.watch) return;
+    const { pending } = ctx.watch;
+    ctx.watch = null;
+    pending?.cancel();
+  }
+
+  watchGitRoot(root, ctx, cx) {
+    if (ctx.on || ctx.watch?.root === root || !isWindowVisible() || this.isGitManagedElsewhere()) return;
+    this.cancelGitWatch(ctx);
+    const watch = { root, pending: watchFolder(root), debounce: null };
+    ctx.watch = watch;
+    cx.spawn(async (cx) => {
+      try {
+        while (this.gitCtx === ctx && ctx.watch === watch) {
+          if (!isWindowVisible() || this.isGitManagedElsewhere()) break;
+          const paths = await watch.pending;
+          watch.pending = null;
+          if (!paths.length || ctx.watch !== watch || !isWindowVisible() || this.isGitManagedElsewhere()) break;
+          watch.pending = watchFolder(root);
+          if (isOnlyNoisyPaths(paths, root)) continue;
+          if (this.gitCtx !== ctx || JSON.stringify(this.activeGitLocation()) !== ctx.key) break;
+          ctx.dirtyAt = Date.now() + 1;
+          const debounce = {};
+          watch.debounce = debounce;
+          cx.timer.after(isWindowActive() ? 200 : 500, (cx) => {
+            if (ctx.watch !== watch || watch.debounce !== debounce) return;
+            watch.debounce = null;
+            this.tickGitBadge(cx);
+          });
+        }
+      } catch {} finally {
+        if (ctx.watch === watch) this.cancelGitWatch(ctx);
+      }
+    });
+  }
+
+  tickGitBadge(cx, { fromRender = false } = {}) {
+    if (checking()) return;
+    if (!fromRender) recordTimerTick("plus-tabs.git", 1000);
+
+    const bumpAt = shared("plus.git.bump") ?? 0;
+    const bumped = bumpAt && bumpAt !== this.lastGitBumpAt;
+    if (bumped) this.lastGitBumpAt = bumpAt;
+
+    const visible = isWindowVisible();
+    if (!visible || this.isGitManagedElsewhere()) {
+      if (this.gitCtx) {
+        this.gitCtx.catchUp = true;
+        this.cancelGitWatch(this.gitCtx);
+      }
+      this.gitWindowActive = visible && isWindowActive();
+      return;
+    }
+
+    const loc = this.activeGitLocation();
+    const nextKey = JSON.stringify(loc);
+    const visiting = nextKey !== this.gitCtx?.key;
+    if (visiting) {
+      this.cancelGitWatch(this.gitCtx);
+      this.gitCtx = {
+        key: nextKey,
+        ...loc,
+        root: undefined,
+        dirtyAt: 0,
+        catchUp: true,
+        pollAt: 0,
+        watchAt: 0,
+        lastStatus: null,
+        watch: null,
+      };
+      this.gitLoading = false;
+    }
+
+    const ctx = this.gitCtx;
+    const now = Date.now();
+    const active = isWindowActive();
+    const refocused = active && this.gitWindowActive === false;
+    this.gitWindowActive = active;
+
+    let paneFinished = false;
+    if (ctx.spaceId) {
+      const sp = spaces().find((s) => s.id === ctx.spaceId);
+      const tabIds = new Set((sp?.tabs ?? []).map((tb) => tb.id));
+      const nextBusy = {};
+      for (const p of panes()) {
+        if (!p.terminal || !tabIds.has(p.tab)) continue;
+        const busy = p.status === "working" || !(p.program?.shell || p.program?.agent);
+        nextBusy[p.pane] = busy;
+        if (this.gitPaneBusy[p.pane] && !busy) paneFinished = true;
+      }
+      this.gitPaneBusy = nextBusy;
+    } else {
+      this.gitPaneBusy = {};
+    }
+
+    if (bumped) {
+      ctx.catchUp = true;
+      ctx.dirtyAt = Math.max(ctx.dirtyAt, bumpAt + 1);
+    }
+    if (paneFinished) {
+      ctx.catchUp = true;
+      ctx.dirtyAt = Math.max(ctx.dirtyAt, now + 1);
+    }
+    if (refocused && (ctx.dirtyAt || !ctx.watch || now - (ctx.lastStatus ?? 0) >= 3000)) {
+      ctx.catchUp = true;
+    }
+
+    if (!ctx.cwd) {
+      ctx.catchUp = false;
+      ctx.dirtyAt = 0;
+      ctx.pollAt = now + 10000;
+      publishSpaceChangeCount(ctx.spaceId, 0);
+      return;
+    }
+
+    if (ctx.root && !ctx.watch && !ctx.on) {
+      this.watchGitRoot(ctx.root, ctx, cx);
+    }
+
+    if (this.gitLoading) return;
+
+    const pollAt = Math.max(ctx.pollAt, active ? 0 : (ctx.lastStatus ?? 0) + 12000);
+    const watchDue = ctx.dirtyAt > 0 && !ctx.watch?.debounce && now >= ctx.watchAt;
+    const pollDue = !ctx.watch?.debounce && now >= pollAt;
+    if (!ctx.catchUp && !watchDue && !pollDue) return;
+
+    this.refreshGitBadge(ctx, cx, { visiting });
+  }
+
+  refreshGitBadge(ctx, cx, { visiting = false } = {}) {
+    const now = Date.now();
+    const isCurrent = () =>
+      this.gitCtx === ctx &&
+      JSON.stringify(this.activeGitLocation()) === ctx.key &&
+      isWindowVisible() &&
+      !this.isGitManagedElsewhere();
+    const forceRoot = ctx.root === null && ctx.dirtyAt > 0;
+    const urgent = visiting || ctx.catchUp || ctx.dirtyAt > 0;
+    const after = ctx.dirtyAt || (visiting || ctx.catchUp ? now : (ctx.lastStatus ?? -1) + 1);
+    ctx.catchUp = false;
+    ctx.pollAt = ctx.watchAt = now + 10000;
+    this.gitLoading = true;
+    cx.spawn(async (cx) => {
+      let changed = false;
+      try {
+        if (!isCurrent()) return;
+        const root = await resolveGitRoot(ctx.cwd, ctx.on, { force: forceRoot });
+        if (!isCurrent()) return;
+        if (ctx.root && ctx.root !== root) this.cancelGitWatch(ctx);
+        ctx.root = root;
+        if (!root) {
+          ctx.dirtyAt = 0;
+          ctx.pollAt = ctx.watchAt = Date.now() + 15000;
+          changed = publishSpaceChangeCount(ctx.spaceId, 0);
+          return;
+        }
+        this.watchGitRoot(root, ctx, cx);
+        const scan = await getRepoStatus(root, ctx.on, { after, urgent: urgent || ctx.dirtyAt > 0 });
+        if (!isCurrent()) return;
+        ctx.pollAt = scan.pollAt;
+        ctx.watchAt = scan.watchAt;
+        if (scan.skipped) return;
+        ctx.lastStatus = scan.started;
+        if (ctx.dirtyAt <= scan.started) ctx.dirtyAt = 0;
+        if (!scan.ok || !scan.parsed) return;
+        changed = publishSpaceChangeCount(ctx.spaceId, countStatusFiles(scan.parsed));
+      } catch {
+        if (this.gitCtx === ctx) ctx.pollAt = ctx.watchAt = Date.now() + 10000;
+      } finally {
+        if (this.gitCtx === ctx) this.gitLoading = false;
+        if (isCurrent() && (ctx.dirtyAt > 0 || ctx.catchUp)) {
+          cx.timer.after(120, (cx) => this.tickGitBadge(cx));
+        }
+        if (changed) cx.notify();
+      }
+    });
+  }
+
+  render(cx) {
     const t = theme();
     const allSpaces = spaces();
     const allPanes = panes();
@@ -389,6 +606,7 @@ export default class PlusTabs extends View {
     const rawEnabled = shared("workspace.panels") ?? ["files", "changes", "sessions", "subagents"];
     const enabled = [...new Set([...rawEnabled, "sessions", "subagents"])];
     this.syncPanel(space, panel, body, enabled);
+    if (!checking()) this.tickGitBadge(cx, { fromRender: true });
 
     const changeCount = (shared("plus.changes.counts") ?? {})[space?.id] ?? 0;
     const liveSubCount = terminals().filter(isLiveSubagent).length;

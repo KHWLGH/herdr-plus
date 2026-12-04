@@ -52,7 +52,7 @@ func TestParseArgsAndPromptBuild(t *testing.T) {
 		"--terminal", "t42",
 		"--parent", "t3v",
 		"--reviewer-cli", "antigravity",
-		"--model", "gemini-4-carbon-low",
+		"--model", "gemini-2.5-flash-low",
 		"--effort", "High",
 		"--no-fast-path",
 		"--dry-run",
@@ -61,7 +61,7 @@ func TestParseArgsAndPromptBuild(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseArgs failed: %v", err)
 	}
-	if opts.Terminal != "t42" || opts.Parent != "t3v" || opts.ReviewerCLI != "antigravity" || opts.Model != "gemini-4-carbon-low" || opts.Effort != "high" || !opts.NoFastPath || !opts.DryRun || opts.TimeoutSec != 30 {
+	if opts.Terminal != "t42" || opts.Parent != "t3v" || opts.ReviewerCLI != "antigravity" || opts.Model != "gemini-2.5-flash-low" || opts.Effort != "high" || !opts.NoFastPath || !opts.DryRun || opts.TimeoutSec != 30 {
 		t.Fatalf("unexpected opts: %+v", opts)
 	}
 

@@ -80,7 +80,7 @@ func TestFiveAgentSessionParsers(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(agyAnn, agyId+".pbtxt"), []byte(`title:"One-Herd Mesh Design"  pinned:true`), 0644)
 	_ = os.WriteFile(filepath.Join(agyLogs, "transcript.jsonl"), []byte(
 		`{"step_index":0,"source":"user","type":"user_input","created_at":"2026-12-01T12:00:00Z","content":"<USER_REQUEST>\nBuild One-Herd mesh\n</USER_REQUEST>"}`+"\n"+
-			`{"step_index":1,"source":"model","created_at":"2026-12-01T12:00:10Z","model":"gemini-4","content":"Implemented mesh daemon."}`+"\n",
+			`{"step_index":1,"source":"model","created_at":"2026-12-01T12:00:10Z","model":"gemini-2.5-pro","content":"Implemented mesh daemon."}`+"\n",
 	), 0644)
 
 	// 4. Pi Coding Agent fixture (with tree branching!)

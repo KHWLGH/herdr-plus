@@ -30,7 +30,7 @@ import {
   recordTimerTick,
   withBgSlot,
 } from "./shared/perf-guard.js";
-import { resolveGitRoot, getRepoStatus, invalidateRepoStatus } from "./shared/git-cache.js";
+import { countStatusFiles, getRepoStatus, invalidateRepoStatus, publishSpaceChangeCount, resolveGitRoot } from "./shared/git-cache.js";
 
 function location() {
   const sp = spaces();
@@ -332,6 +332,17 @@ export default class PlusFiles extends View {
     lruSet(this.saved, this.context.key, snapshot, 10);
   }
 
+  consumeGitBump() {
+    const bumpAt = shared("plus.git.bump") ?? 0;
+    if (!bumpAt || bumpAt === this.lastBumpAt) return false;
+    this.lastBumpAt = bumpAt;
+    if (this.context) {
+      this.context.catchUp = true;
+      this.context.dirtyAt = Math.max(this.context.dirtyAt, bumpAt + 1);
+    }
+    return true;
+  }
+
   refreshIfDue(cx) {
     recordTimerTick("plus-files.poll", 500);
     const context = this.context;
@@ -341,18 +352,25 @@ export default class PlusFiles extends View {
       this.cancelWatch(context);
       return;
     }
+    this.wasVisible = true;
+    const bumped = this.consumeGitBump();
     const active = isWindowActive();
     const refocused = active && this.windowActive === false;
     this.windowActive = active;
-    if (!context) return;
+    if (!context || !this.current(context)) {
+      this.refresh(cx);
+      return;
+    }
     if (refocused && (context.dirtyAt || !context.watch)) context.catchUp = true;
     if (this.loading) return;
     const now = Date.now();
     const pollAt = context.pollAt + (backoffMultiplier() - 1) * 10000 + (active ? 0 : 6000);
-    const due = context.retryAt
-      ? now >= context.retryAt
-      : context.catchUp || (context.dirtyAt && !context.watch?.timerPending) || now >= pollAt;
-    if (due) this.refresh(cx);
+    const due = bumped
+      ? true
+      : context.retryAt
+        ? now >= context.retryAt
+        : context.catchUp || (context.dirtyAt && !context.watch?.timerPending) || now >= pollAt;
+    if (due) this.refresh(cx, bumped);
   }
 
   watch(root, context, cx) {
@@ -594,6 +612,8 @@ export default class PlusFiles extends View {
         const ignoredFiles = new Set();
         let covered = dirtyAtListing;
 
+        let gitChangeCount = 0;
+
         if (context.gitRoot) {
           const gitRoot = context.gitRoot;
           const gitRootLow = gitRoot.toLowerCase();
@@ -611,6 +631,7 @@ export default class PlusFiles extends View {
           context.lastStatus = started;
           covered = Math.min(dirtyAtListing, started);
           if (request.urgent && request.after > started) context.catchUp = true;
+          gitChangeCount = countStatusFiles(scan.parsed);
 
           for (const item of scan.parsed.ignored) {
             const repoRel = toSlash(item).replace(/^\/+/, "").replace(/\/+$/, "");
@@ -675,6 +696,7 @@ export default class PlusFiles extends View {
 
         if (!this.current(context)) return;
         if (context.dirtyAt <= covered) context.dirtyAt = 0;
+        publishSpaceChangeCount(context.space, gitChangeCount);
         this.marks = marks;
         this.folderMarks = folderMarks;
         this.changedList = changedList;
@@ -1018,9 +1040,7 @@ export default class PlusFiles extends View {
     if (!visible) this.cancelWatch(this.context);
     if (becameVisible) this.allFilesDirty = true;
 
-    const bumpAt = shared("plus.git.bump") ?? 0;
-    const bumped = bumpAt && bumpAt !== this.lastBumpAt;
-    if (bumped) this.lastBumpAt = bumpAt;
+    const bumped = this.consumeGitBump();
 
     const disc = shared("plus.files.discard");
     if (disc?.token && disc.token !== this.lastDiscardToken) {

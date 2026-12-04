@@ -148,7 +148,7 @@ export default class PlusSessions extends View {
       for (;;) {
         const cmd = await nextCommand();
         if (cmd === "focus") this.handle.focus();
-        else if (cmd === "refresh") await this.reload(cx, { fresh: true });
+        else if (cmd === "refresh") this.reload(cx, { fresh: true });
         cx.notify();
       }
     });
@@ -199,14 +199,13 @@ export default class PlusSessions extends View {
     return Boolean(tab && panes().some((p) => p.tab === tab.id && p.mod === "plus-sessions"));
   }
 
-  loadInitialData(cx) {
-    cx.spawn(async (cx) => {
-      await this.reload(cx);
-    });
-    cx.spawn(async (cx) => {
+  loadInitialData(cx, { defer = false } = {}) {
+    this.reload(cx, { defer });
+    cx.spawn(async (asyncCx) => {
+      if (defer) await asyncCx.sleep(0);
       if (!isWindowVisible() || !this.isVisible()) return;
       await this.loadMachines();
-      cx.notify();
+      asyncCx.notify();
     });
   }
 
@@ -222,13 +221,18 @@ export default class PlusSessions extends View {
   }
 
   activeWorkspaceFolder() {
+    const p = props();
     const sp = spaces();
-    const active = sp.find((s) => s.active && (s.machine ?? null) === this.machine) ?? sp.find((s) => s.active);
-    return effectiveSpaceFolder(active, panes());
+    const onMachine = (s) => (s.machine ?? null) === this.machine;
+    const target = sp.find((s) => s.id === p?.spaceId && onMachine(s))
+      ?? sp.find((s) => s.active && onMachine(s))
+      ?? sp.find(onMachine);
+    const propsFolder = p?.folder && (p.machine ?? null) === this.machine ? p.folder : "";
+    return effectiveSpaceFolder(target, panes()) || propsFolder || "";
   }
 
   agentSig() {
-    return (agents() ?? []).map((a) => `${a.address}:${a.status}:${a.seq}`).join("|");
+    return (agents() ?? []).map((a) => `${a.address}:${a.status}`).sort().join("|");
   }
 
   refreshIfDue(cx) {
@@ -238,8 +242,6 @@ export default class PlusSessions extends View {
     const agentChanged = sig !== this.lastAgentSig;
     const workspaceChanged = this.scope === "workspace" && ws !== this.lastWsFolder;
     if (agentChanged || workspaceChanged || Date.now() - this.lastReloadAt >= (isWindowActive() ? 4000 : 8000)) {
-      this.lastAgentSig = sig;
-      this.lastWsFolder = ws;
       this.reload(cx, { silent: true, fresh: agentChanged });
     }
   }
@@ -260,7 +262,8 @@ export default class PlusSessions extends View {
     }
   }
 
-  async reload(cx, { silent = false, fresh = false } = {}) {
+  reload(cx, { silent = false, fresh = false, defer = false } = {}) {
+    if (!cx?.spawn) return;
     if (this.reloading) {
       this.pendingReload = {
         silent: this.pendingReload ? this.pendingReload.silent && silent : silent,
@@ -273,52 +276,65 @@ export default class PlusSessions extends View {
       this.wasVisible = false;
       return;
     }
-    this.reloading = true;
-    this.error = null;
-    if (!silent && this.sessions.length === 0) {
-      this.loading = true;
-      cx.notify();
-    }
-    const machine = this.machine;
-    const cache = this.transcriptCache;
-    const scope = this.scope;
-    const rev = this.sessionsRev;
-    const agentSig = this.agentSig();
-    const cwd = scope === "workspace" ? this.activeWorkspaceFolder() : "";
-    const ws = toSlash(cwd).toLowerCase();
-    const isCurrent = () => cache === this.transcriptCache && scope === this.scope && rev === this.sessionsRev;
-    try {
-      const list = () => listAllSessions({ cwd, includeArchived: true, limit: 260, on: machine, fresh });
-      let res;
-      if (machine) {
-        const slot = await withBgSlot(() => {
-          if (isCurrent() && isWindowVisible() && this.isVisible()) return list();
-        }, { priority: "normal", maxHoldMs: 12000, label: "sessions.list" });
-        res = slot.value;
-      } else {
-        res = await list();
+    cx.spawn(async (asyncCx) => {
+      const cache = this.transcriptCache;
+      const scope = this.scope;
+      const rev = this.sessionsRev;
+      const isCurrent = () => cache === this.transcriptCache && scope === this.scope && rev === this.sessionsRev;
+      let canNotify = !defer;
+      try {
+        this.reloading = true;
+        this.loading = !silent && this.sessions.length === 0;
+        this.error = null;
+        if (defer) {
+          await asyncCx.sleep(0);
+          canNotify = true;
+          if (!isWindowVisible() || !this.isVisible()) {
+            this.wasVisible = false;
+            return;
+          }
+          if (!isCurrent()) return;
+        } else if (this.loading) {
+          asyncCx.notify();
+        }
+        const machine = this.machine;
+        const agentSig = this.agentSig();
+        const cwd = scope === "workspace" ? this.activeWorkspaceFolder() : "";
+        const ws = toSlash(cwd).toLowerCase();
+        const list = () => listAllSessions({ cwd, includeArchived: true, limit: 260, on: machine, fresh });
+        let res;
+        if (machine) {
+          const slot = await withBgSlot(() => {
+            if (isCurrent() && isWindowVisible() && this.isVisible()) return list();
+          }, { priority: "normal", maxHoldMs: 12000, label: "sessions.list" });
+          res = slot.value;
+        } else {
+          res = await list();
+        }
+        if (!res || !isCurrent()) return;
+        this.sessions = res.sessions ?? [];
+        this.sessionsRev++;
+        this.lastReloadAt = Date.now();
+        this.lastAgentSig = agentSig;
+        this.lastWsFolder = ws;
+        this.visCacheKey = "";
+        const byKey = new Map((res.agents ?? []).map((a) => [a.key, a]));
+        this.recomputeAgentCounts(byKey);
+        this.loadedOnce = true;
+        this.ensureSelectionLoaded(asyncCx);
+      } catch (e) {
+        if (isCurrent()) this.error = String(e?.message ?? e);
+      } finally {
+        this.loading = false;
+        this.reloading = false;
+        const nextOpts = this.pendingReload;
+        this.pendingReload = false;
+        if (nextOpts || cache !== this.transcriptCache) {
+          this.reload(asyncCx, { ...nextOpts, defer: !canNotify });
+        }
+        if (canNotify) asyncCx.notify();
       }
-      if (!res || !isCurrent()) return;
-      this.sessions = res.sessions ?? [];
-      this.sessionsRev++;
-      this.lastReloadAt = Date.now();
-      this.lastAgentSig = agentSig;
-      this.lastWsFolder = ws;
-      this.visCacheKey = "";
-      const byKey = new Map((res.agents ?? []).map((a) => [a.key, a]));
-      this.recomputeAgentCounts(byKey);
-      this.loadedOnce = true;
-      this.ensureSelectionLoaded(cx);
-    } catch (e) {
-      if (isCurrent()) this.error = String(e?.message ?? e);
-    } finally {
-      this.loading = false;
-      this.reloading = false;
-      const nextOpts = this.pendingReload;
-      this.pendingReload = false;
-      if (nextOpts || cache !== this.transcriptCache) this.reload(cx, nextOpts || {});
-      cx.notify();
-    }
+    });
   }
 
   starredSet() {
@@ -457,11 +473,13 @@ export default class PlusSessions extends View {
     const machine = this.machine;
     this.loadingDetailKey = k;
     cx.spawn(async (cx) => {
+      let yielded = false;
       try {
         if (cache !== this.transcriptCache || !isWindowVisible() || !this.isVisible()) return;
         const detail = await readSessionTranscript(sel, { on: machine, maxMessages: 100 }).catch((e) => ({
           summary: sel, turns: [], error: String(e?.message ?? e),
         }));
+        yielded = true;
         if (cache === this.transcriptCache && this.detailRequests.get(k) === request &&
             (gen === this.detailReqGen || this.selectedKey === k)) {
           lruSet(cache, k, { version, detail }, 24);
@@ -469,7 +487,7 @@ export default class PlusSessions extends View {
       } finally {
         if (this.detailRequests.get(k) === request) this.detailRequests.delete(k);
         if (gen === this.detailReqGen) this.loadingDetailKey = null;
-        cx.notify();
+        if (yielded) cx.notify();
       }
     });
   }
@@ -1488,7 +1506,7 @@ export default class PlusSessions extends View {
                   "sess-act-export",
                   "file-text",
                   tr("导出 Markdown", "Export .md"),
-                  (_e, cx) => this.exportMarkdown(s, cx),
+                  (_e, cx) => cx.spawn(async (asyncCx) => this.exportMarkdown(s, asyncCx)),
                   { tip: tr("导出完整对话并在 Markdown 阅读器中打开", "Export transcript and open in Markdown Viewer") },
                 ),
               )
@@ -1557,7 +1575,7 @@ export default class PlusSessions extends View {
                           .text_color(t.foreground)
                           .cursor_pointer()
                           .hover((st) => st.bg(t.hover))
-                          .on_click((_e, cx) => this.handoffToAgent(s, ag.key, cx))
+                          .on_click((_e, cx) => cx.spawn(async (asyncCx) => this.handoffToAgent(s, ag.key, asyncCx)))
                           .child(this.agentIcon(ag, 12.5))
                           .child(tr(`移交至 ${ag.name}`, `Continue in ${ag.name}`)),
                       ),
@@ -1577,7 +1595,7 @@ export default class PlusSessions extends View {
                         .text_color(t.foreground)
                         .cursor_pointer()
                         .hover((st) => st.bg(t.hover))
-                        .on_click((_e, cx) => this.handoffToAgent(s, "active-terminal", cx))
+                        .on_click((_e, cx) => cx.spawn(async (asyncCx) => this.handoffToAgent(s, "active-terminal", asyncCx)))
                         .child(svg(I("send")).size(12))
                         .child(tr("发送到当前终端", "Send to Active Terminal")),
                     ),
@@ -1751,8 +1769,8 @@ export default class PlusSessions extends View {
     const becameVisible = visible && !this.wasVisible;
     this.wasVisible = visible;
     if (!checking() && becameVisible) {
-      if (!this.loadedOnce) this.loadInitialData(cx);
-      else this.reload(cx, { silent: true });
+      if (!this.loadedOnce) this.loadInitialData(cx, { defer: true });
+      else this.reload(cx, { silent: true, defer: true });
     }
     if (!checking() && this.lang !== getLang() && !this.rebuildingInput && cx?.spawn) {
       this.rebuildingInput = true;
@@ -1783,7 +1801,10 @@ export default class PlusSessions extends View {
     const act = shared(ACTION_KEY);
     if (act && act.at && act.at !== this.lastActionAt && act.ownerId === this.instanceId) {
       this.lastActionAt = act.at;
-      this.consumeMenuAction(act, cx);
+      cx.spawn(async (asyncCx) => {
+        await asyncCx.sleep(0);
+        this.consumeMenuAction(act, asyncCx);
+      });
     }
 
     const compact = this.isCompact();

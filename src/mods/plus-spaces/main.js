@@ -95,6 +95,8 @@ export default class PlusSpaces extends View {
     this.ready = {};
     this.at = {};
     this.watching = new Map();
+    this.lastGitBumpAt = shared("plus.git.bump") ?? 0;
+    this.windowActive = isWindowActive();
     this.shown = new Set(initialSp.map((s) => s.id));
     this.born = {};
     this.pressed = null;
@@ -294,16 +296,24 @@ export default class PlusSpaces extends View {
       }
     }
     const repos = new Set(Object.values(this.git).filter(Boolean).map((g) => g.repo));
-    for (const [repo, pending] of this.watching) {
+    for (const repo of [...this.watching.keys()]) {
       if (!repos.has(JSON.stringify([null, repo]))) {
-        this.watching.delete(repo);
-        pending.cancel();
+        this.cancelWatch(repo);
       }
     }
     const due = new Set([...keys].filter((k) => !(k in this.git)));
     const fallback = new Set();
     for (const [id, k] of Object.entries(at)) if (this.at[id] && this.at[id] !== k && keys.has(k)) due.add(k);
     this.at = at;
+    const bumpAt = shared("plus.git.bump") ?? 0;
+    if (bumpAt && bumpAt !== this.lastGitBumpAt) {
+      this.lastGitBumpAt = bumpAt;
+      const activeSpace = sp.find((s) => s.active);
+      const activeKey = activeSpace ? at[activeSpace.id] : null;
+      if (activeKey && keys.has(activeKey)) {
+        this.sameRepo(activeKey, keys).forEach((k) => due.add(k));
+      }
+    }
     const spaceOf = {};
     for (const s of sp) for (const t of s.tabs ?? []) spaceOf[t.id] = s;
     const busy = {};
@@ -318,7 +328,15 @@ export default class PlusSpaces extends View {
       if (ready && this.ready[m.name] === false) for (const k of keys) if (JSON.parse(k)[0] === m.name) due.add(k);
       this.ready[m.name] = ready;
     }
-    if (isWindowActive() && pressureLevel() < 2) {
+    const active = isWindowActive();
+    const refocused = active && this.windowActive === false;
+    this.windowActive = active;
+    if (refocused) {
+      for (const k of this.deferredGit) {
+        if (keys.has(k) && !this.folded.has(JSON.parse(k)[0])) due.add(k);
+      }
+    }
+    if (active && pressureLevel() < 2) {
       const mult = backoffMultiplier();
       const effectiveFallback = Math.round(FALLBACK * mult);
       for (const k of keys) {
@@ -495,35 +513,53 @@ export default class PlusSpaces extends View {
     }
   }
 
+  cancelWatch(repo) {
+    const entry = this.watching.get(repo);
+    if (!entry) return;
+    this.watching.delete(repo);
+    entry.debounce = null;
+    entry.pending?.cancel();
+  }
+
+  close() {
+    for (const repo of [...this.watching.keys()]) this.cancelWatch(repo);
+  }
+
   watch(repo, cx) {
     if (this.watching.has(repo)) return;
-    const pending = watchFolder(repo);
-    this.watching.set(repo, pending);
+    const entry = { pending: watchFolder(repo), debounce: null };
+    this.watching.set(repo, entry);
     cx.spawn(async (cx) => {
-      let current = pending;
       try {
-        for (;;) {
-          const paths = await current;
-          if (this.watching.get(repo) !== current) return;
-          if (!paths.length) break;
-          const visible = isWindowVisible();
-          const noisy = isOnlyNoisyGitDirPaths(paths.filter((path) => !/\.lock$/i.test(path)), repo);
-          if (!noisy) {
+        while (this.watching.get(repo) === entry) {
+          const paths = await entry.pending;
+          entry.pending = null;
+          if (this.watching.get(repo) !== entry || !paths.length) break;
+          // Re-arm immediately before filtering/debouncing so lockfile->ref renames are never lost.
+          entry.pending = watchFolder(repo);
+          const filtered = paths.filter((path) => !/\.lock$/i.test(path));
+          if (isOnlyNoisyGitDirPaths(filtered, repo)) continue;
+          const debounce = {};
+          entry.debounce = debounce;
+          cx.timer.after(isWindowVisible() ? 150 : 600, (cx) => {
+            if (this.watching.get(repo) !== entry || entry.debounce !== debounce) return;
+            entry.debounce = null;
             invalidateRepoStatus();
             bumpGitState();
+            this.lastGitBumpAt = shared("plus.git.bump") ?? this.lastGitBumpAt;
             const mine = JSON.stringify([null, repo]);
             const keys = Object.keys(this.git).filter((k) => this.git[k]?.repo === mine);
-            if (!keys.length) break;
-            if (visible) this.refreshGit(keys, cx, "normal");
+            if (!keys.length) {
+              this.cancelWatch(repo);
+              return;
+            }
+            if (isWindowVisible()) this.refreshGit(keys, cx, "normal");
             else for (const key of keys) this.deferredGit.add(key);
-          }
-          await cx.sleep(visible ? (noisy ? 400 : 250) : 1200);
-          if (this.watching.get(repo) !== current) return;
-          current = watchFolder(repo);
-          this.watching.set(repo, current);
+          });
         }
-      } catch {}
-      if (this.watching.get(repo) === current) this.watching.delete(repo);
+      } catch {} finally {
+        if (this.watching.get(repo) === entry) this.cancelWatch(repo);
+      }
     });
   }
 

@@ -1,9 +1,9 @@
 import * as fs from "fs/promises";
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, shared, setShared, notify, checking, props } from "herdr";
+import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, shared, notify, checking, props } from "herdr";
 import { baseName, bumpGitState, confirmIfNeeded, effectiveSpaceFolder, joinPath, openDiffTab, sendToActiveAgent, toSlash, withAlpha } from "./shared/utils.js";
-import { GIT_DIFF_READ, getRepoStatus, invalidateRepoStatus, resolveGitRoot } from "./shared/git-cache.js";
+import { countStatusFiles, GIT_DIFF_READ, getRepoStatus, invalidateRepoStatus, publishSpaceChangeCount, resolveGitRoot } from "./shared/git-cache.js";
 import { layoutGitGraph, parseGitGraphLog } from "./shared/git-graph.js";
 import { tr, getLang } from "./shared/i18n.js";
 import {
@@ -206,6 +206,18 @@ export default class PlusChanges extends View {
     this.cancelWatch(this.context);
   }
 
+  consumeGitBump() {
+    const bumpAt = shared("plus.git.bump") ?? 0;
+    if (!bumpAt || bumpAt === this.lastBumpAt) return false;
+    this.lastBumpAt = bumpAt;
+    if (this.context) {
+      this.context.catchUp = true;
+      this.context.dirtyAt = Math.max(this.context.dirtyAt, bumpAt + 1);
+      this.graphHeadOid = "";
+    }
+    return true;
+  }
+
   refreshIfDue(cx) {
     recordTimerTick("plus-changes.poll", 500);
     const context = this.context;
@@ -216,13 +228,24 @@ export default class PlusChanges extends View {
       this.cancelWatch(context);
       return;
     }
+    this.wasVisible = true;
+    this.consumeGitBump();
     if (!context || !this.current(context)) {
       this.refresh(cx);
       return;
     }
-    if (this.loading || this.busy) return;
     const now = Date.now();
-    const pollAt = Math.max(context.pollAt, isWindowActive() ? 0 : (context.lastStatus ?? 0) + 12000);
+    const active = isWindowActive();
+    const refocused = active && this.windowActive === false;
+    this.windowActive = active;
+    if (refocused && (context.dirtyAt || !context.watch || now - (context.lastStatus ?? 0) >= 3000)) {
+      context.catchUp = true;
+    }
+    if (this.root && !context.watch && !context.on) {
+      this.watch(this.root, context, cx);
+    }
+    if (this.loading || this.busy) return;
+    const pollAt = Math.max(context.pollAt, active ? 0 : (context.lastStatus ?? 0) + 12000);
     const watchDue = context.dirtyAt && !context.watch?.debounce && now >= context.watchAt;
     if (context.catchUp || watchDue || (!context.watch?.debounce && now >= pollAt)) {
       this.refresh(cx, context.force);
@@ -264,10 +287,7 @@ export default class PlusChanges extends View {
   }
 
   updateSharedCount(spaceId, count) {
-    if (!spaceId) return;
-    const cur = shared("plus.changes.counts") ?? {};
-    if (cur[spaceId] === count) return;
-    setShared("plus.changes.counts", { ...cur, [spaceId]: count });
+    publishSpaceChangeCount(spaceId, count);
   }
 
   refresh(cx, force = false) {
@@ -357,9 +377,7 @@ export default class PlusChanges extends View {
 
         const staged = [];
         const unstaged = [];
-        const uniquePaths = new Set();
         for (const { xy, path } of parsed.entries.slice(0, 1000)) {
-          uniquePaths.add(path);
           const x = xy[0];
           const y = xy[1];
           if (xy === "??") {
@@ -384,7 +402,7 @@ export default class PlusChanges extends View {
         this.unstaged = unstaged;
         this.limited = parsed.entries.length > 1000;
         this.error = null;
-        this.updateSharedCount(spaceId, uniquePaths.size);
+        this.updateSharedCount(spaceId, countStatusFiles(parsed));
 
         if (this.open) {
           const pool = this.open.section === "staged" ? staged : unstaged;
@@ -1585,17 +1603,9 @@ export default class PlusChanges extends View {
     this.wasVisible = visible;
     if (!visible) this.cancelWatch(this.context);
 
-    const bumpAt = shared("plus.git.bump") ?? 0;
-    const bumped = bumpAt && bumpAt !== this.lastBumpAt;
-    if (bumped) this.lastBumpAt = bumpAt;
-
     const visiting = key() !== this.context?.key;
     if (visiting) this.refresh(cx);
-    if (bumped && this.context) {
-      this.context.catchUp = true;
-      this.context.dirtyAt = Math.max(this.context.dirtyAt, bumpAt + 1);
-      this.graphHeadOid = "";
-    }
+    this.consumeGitBump();
     if (visible && this.context) {
       if (becameVisible && !visiting) this.context.catchUp = true;
       this.refreshIfDue(cx);

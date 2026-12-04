@@ -38,7 +38,7 @@ import {
 import { layoutGitGraph, parseGitGraphLog } from "./shared/git-graph.js";
 import { tr, getLang } from "./shared/i18n.js";
 import { isOnlyNoisyPaths, isWindowActive, isWindowVisible, lruSet, withBgSlot } from "./shared/perf-guard.js";
-import { GIT_DIFF_READ, getRepoStatus, invalidateRepoStatus, resolveGitRoot } from "./shared/git-cache.js";
+import { countStatusFiles, GIT_DIFF_READ, getRepoStatus, invalidateRepoStatus, publishSpaceChangeCount, resolveGitRoot } from "./shared/git-cache.js";
 
 const textOf = (v) => (v && typeof v === "object" ? tr(v.zh, v.en) : v);
 
@@ -260,8 +260,21 @@ export default class PlusDiff extends View {
 
   isTabVisible() {
     if (!isWindowVisible()) return false;
-    const tab = spaces().find((space) => space.active)?.tabs?.find((tab) => tab.active);
+    const p = props() ?? {};
+    const sp = spaces();
+    const targetSpace = p.spaceId ? sp.find((space) => space.id === p.spaceId) : sp.find((space) => space.active);
+    if (!targetSpace?.active) return false;
+    const tab = targetSpace.tabs?.find((tb) => tb.active);
     return Boolean(tab && panes().some((pane) => pane.tab === tab.id && pane.mod === "plus-diff"));
+  }
+
+  consumeGitBump() {
+    const bumpAt = shared("plus.git.bump") ?? 0;
+    if (!bumpAt || bumpAt === this.lastBumpAt) return false;
+    this.lastBumpAt = bumpAt;
+    this.graphStale = true;
+    this.dirtyAt = Math.max(this.dirtyAt, bumpAt + 1);
+    return true;
   }
 
   cancelWatch() {
@@ -309,17 +322,22 @@ export default class PlusDiff extends View {
     });
   }
 
-  pollTick(cx) {
+  pollTick(cx, { bumped: alreadyBumped = false } = {}) {
     const visible = this.isTabVisible();
     const becameVisible = visible && !this.wasVisible;
     this.wasVisible = visible;
     if (!visible) {
       this.cancelWatch();
+      this.windowActive = false;
       return;
     }
-    if (becameVisible) this.dirtyAt = Math.max(this.dirtyAt, Date.now());
+    const bumped = this.consumeGitBump() || alreadyBumped;
+    const active = isWindowActive();
+    const refocused = active && this.windowActive === false;
+    this.windowActive = active;
+    if (becameVisible || refocused) this.dirtyAt = Math.max(this.dirtyAt, Date.now());
     this.ensureWatch(this.root, cx);
-    if (this.busy || this.repoRequest || this.watchDebounce) return;
+    if (this.busy || this.repoRequest || (!bumped && this.watchDebounce)) return;
     if (this.dirtyAt || Date.now() - this.lastRefreshAt >= 8000) this.loadRepo(cx, { silent: true });
   }
 
@@ -376,6 +394,7 @@ export default class PlusDiff extends View {
         if (!root) {
           this.dirtyAt = 0;
           this.error = { zh: "当前目录不是 Git 仓库", en: "Current directory is not a Git repository" };
+          publishSpaceChangeCount(this.spaceId, 0);
           return;
         }
         this.ensureWatch(root, cx);
@@ -413,10 +432,8 @@ export default class PlusDiff extends View {
     const { parsed } = scan;
     const staged = [];
     const unstaged = [];
-    const uniquePaths = new Set();
 
     for (const { xy, path } of parsed.entries) {
-      uniquePaths.add(path);
       if (xy === "??") {
         unstaged.push({ path, status: "A", fresh: true, add: 0, del: 0, binary: false });
         continue;
@@ -435,17 +452,13 @@ export default class PlusDiff extends View {
     this.behind = parsed.behind;
     this.headOid = parsed.oid;
     if (this.headOid !== this.graphHeadOid || parsed.branch !== previousBranch) this.graphStale = true;
+    const totalChanges = countStatusFiles(parsed);
     this.staged = staged;
     this.unstaged = unstaged;
-    this.totalChanges = uniquePaths.size;
+    this.totalChanges = totalChanges;
     this.error = null;
 
-    if (this.spaceId) {
-      const curCounts = shared("plus.changes.counts") ?? {};
-      if (curCounts[this.spaceId] !== uniquePaths.size) {
-        setShared("plus.changes.counts", { ...curCounts, [this.spaceId]: uniquePaths.size });
-      }
-    }
+    publishSpaceChangeCount(this.spaceId, totalChanges);
 
     const previousSelection = this.workingSelection;
     if (this.workingSelection) {
@@ -2041,14 +2054,8 @@ export default class PlusDiff extends View {
       this.loadRepo(cx);
     }
 
-    const bumpAt = shared("plus.git.bump") ?? 0;
-    const bumped = bumpAt && bumpAt !== this.lastBumpAt;
-    if (bumped) {
-      this.lastBumpAt = bumpAt;
-      this.graphStale = true;
-      this.dirtyAt = Math.max(this.dirtyAt, bumpAt + 1);
-    }
-    if (bumped || this.wasVisible !== this.isTabVisible()) this.pollTick(cx);
+    const bumped = this.consumeGitBump();
+    if (bumped || this.wasVisible !== this.isTabVisible()) this.pollTick(cx, { bumped });
 
     const discHunk = shared("plus.diff.discardHunk");
     if (discHunk?.token && discHunk.token !== this.lastDiscardToken) {

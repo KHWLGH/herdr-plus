@@ -6,24 +6,24 @@ import (
 
 func TestParseAgyModelsOutput(t *testing.T) {
 	raw := `Fetching available models...
-gemini-4-neon-high	Gemini 4 Neon (High)
-gemini-4-carbon-low	Gemini 4 Carbon (Low)
-gemini-pro-orchestrator-neon	Orchestrator (Neon)
+gemini-2.5-pro-high	Gemini 2.5 Pro (High)
+gemini-2.5-flash-low	Gemini 2.5 Flash (Low)
+gemini-pro-orchestrator	Orchestrator (Pro)
 `
 	opts := ParseAgyModelsOutput(raw)
 	if len(opts) != 3 {
 		t.Fatalf("expected 3 models, got %d: %+v", len(opts), opts)
 	}
-	if opts[0].ID != "gemini-4-neon-high" || opts[0].Label != "Gemini 4 Neon (High)" || opts[0].Fast {
+	if opts[0].ID != "gemini-2.5-pro-high" || opts[0].Label != "Gemini 2.5 Pro (High)" || opts[0].Fast {
 		t.Fatalf("unexpected opts[0]: %+v", opts[0])
 	}
-	if opts[1].ID != "gemini-4-carbon-low" || !opts[1].Fast {
-		t.Fatalf("expected gemini-4-carbon-low to be marked Fast: %+v", opts[1])
+	if opts[1].ID != "gemini-2.5-flash-low" || !opts[1].Fast {
+		t.Fatalf("expected gemini-2.5-flash-low to be marked Fast: %+v", opts[1])
 	}
 
-	deduped, def := dedupAndMarkDefault(opts, "Orchestrator (Neon)")
-	if def != "gemini-pro-orchestrator-neon" {
-		t.Fatalf("expected default display name to resolve to ID gemini-pro-orchestrator-neon, got %q", def)
+	deduped, def := dedupAndMarkDefault(opts, "Orchestrator (Pro)")
+	if def != "gemini-pro-orchestrator" {
+		t.Fatalf("expected default display name to resolve to ID gemini-pro-orchestrator, got %q", def)
 	}
 	if !deduped[2].Default {
 		t.Fatalf("expected opts[2] to be marked Default: %+v", deduped[2])
@@ -33,23 +33,23 @@ gemini-pro-orchestrator-neon	Orchestrator (Neon)
 func TestParseCodexModelsAndConfig(t *testing.T) {
 	toml := `
 model_reasoning_effort = "xhigh"
-model_catalog_json = "magpie-models.json"
-model = "shuaiapi-gpt/gpt-6.2-sol"
+model_catalog_json = "custom-models.json"
+model = "custom-gpt/gpt-5-codex"
 
 [desktop]
 model = "ignored-section-model"
 `
 	m, catPath := ParseCodexConfigTOML(toml)
-	if m != "shuaiapi-gpt/gpt-6.2-sol" || catPath != "magpie-models.json" {
+	if m != "custom-gpt/gpt-5-codex" || catPath != "custom-models.json" {
 		t.Fatalf("unexpected toml parse: model=%q cat=%q", m, catPath)
 	}
 
 	rawJSON := []byte(`{
 		"models": [
 			{
-				"slug":"shuaiapi-gpt/gpt-6.2-sol",
-				"display_name":"GPT-6.2 Sol",
-				"description":"via magpie",
+				"slug":"custom-gpt/gpt-5-codex",
+				"display_name":"GPT-5 Codex",
+				"description":"via custom-gateway",
 				"visibility":"list",
 				"default_reasoning_level":"xhigh",
 				"supported_reasoning_levels":[
@@ -79,19 +79,19 @@ model = "ignored-section-model"
 	}
 
 	deduped, def := dedupAndMarkDefault(opts, m)
-	if def != "shuaiapi-gpt/gpt-6.2-sol" || !deduped[0].Default {
+	if def != "custom-gpt/gpt-5-codex" || !deduped[0].Default {
 		t.Fatalf("expected codex default marked, got def=%q opts=%+v", def, deduped)
 	}
 }
 
 func TestParseClaudeSettingsAndDedup(t *testing.T) {
 	raw := []byte(`{
-		"model": "shuaiapi-claude/claude-opus-5-5[1m]",
+		"model": "custom-claude/claude-opus-4-1[1m]",
 		"effortLevel": "xhigh",
 		"modelPicker": {
 			"options": [
-				{"label": "Claude Fable 5.2 [1M]", "model": "any/claude-fable-5-2[1M][1m]", "description": "via magpie"},
-				{"label": "GPT-6.2 Astra", "model": "shuaiapi-gpt/gpt-6.2-astra", "description": "via magpie"}
+				{"label": "Claude Sonnet 4.5 [1M]", "model": "any/claude-sonnet-4-5[1M][1m]", "description": "via custom-gateway"},
+				{"label": "GPT-5 Pro", "model": "custom-gpt/gpt-5-pro", "description": "via custom-gateway"}
 			]
 		},
 		"modelSettings": {
@@ -99,7 +99,7 @@ func TestParseClaudeSettingsAndDedup(t *testing.T) {
 		}
 	}`)
 	opts, def := ParseClaudeSettings(raw)
-	if def != "shuaiapi-claude/claude-opus-5-5[1m]" {
+	if def != "custom-claude/claude-opus-4-1[1m]" {
 		t.Fatalf("unexpected default: %q", def)
 	}
 	if opts[0].DefaultReasoningEffort != "xhigh" || len(opts[0].ReasoningEfforts) < 4 {

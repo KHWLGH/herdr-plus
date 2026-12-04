@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -350,8 +351,11 @@ func probeCodex(ctx context.Context, homeDir string, nowMs int64) CLICatalog {
 		}
 		candidates = append(candidates,
 			filepath.Join(homeDir, ".codex", "models_cache.json"),
-			filepath.Join(homeDir, ".codex", "magpie-models.json"),
 		)
+		if extraCatalogs, gErr := filepath.Glob(filepath.Join(homeDir, ".codex", "*-models.json")); gErr == nil {
+			sort.Strings(extraCatalogs)
+			candidates = append(candidates, extraCatalogs...)
+		}
 		for _, p := range candidates {
 			if raw, rErr := os.ReadFile(p); rErr == nil {
 				if m, pErr := ParseCodexModelsJSON(raw); pErr == nil && len(m) > 0 {

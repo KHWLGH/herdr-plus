@@ -36,7 +36,15 @@ import {
   recordTimerTick,
   withBgSlot,
 } from "./shared/perf-guard.js";
-import { daemonHcKeys, daemonHcList, daemonHcRead, resetReviewerWorker } from "./shared/herd-client.js";
+import {
+  daemonHcKeys,
+  daemonHcList,
+  daemonHcRead,
+  getCollabLedger,
+  getCollabMcpStatus,
+  installCollabMcp,
+  resetReviewerWorker,
+} from "./shared/herd-client.js";
 import {
   checkCliCollabSkills,
   COLLAB_REVIEW_HISTORY_KEY,
@@ -117,10 +125,12 @@ export default class PlusSubagents extends View {
     this.spawning = false;
     this.launchingPlanner = false;
     this.syncingSkills = false;
+    this.configuringMcp = false;
     this.modelsLoading = false;
     this.resettingReviewer = false;
     this.reanchoring = false;
     this.skillsState = { claude: false, agents: false };
+    this.mcpState = null;
 
     const activeMachine = spaces().find((s) => s.active)?.machine ?? null;
     this.installedAgents = (shared(KNOWN_CACHE_KEY)?.[activeMachine ?? ""] ?? []).filter((a) => a.installed);
@@ -137,6 +147,8 @@ export default class PlusSubagents extends View {
     this.screenAddr = null;
     this.screenLoading = false;
     this.screenUpdatedAt = 0;
+    this.plannerLedger = null;
+    this.plannerLedgerAddr = null;
     this.sending = false;
     this.lang = getLang();
     this.rebuildingInput = false;
@@ -154,6 +166,7 @@ export default class PlusSubagents extends View {
     if (isWindowVisible() && this.isVisible() && this.showFinished) this.refreshHcList(cx);
     cx.spawn(async (cx) => {
       this.skillsState = await checkCliCollabSkills();
+      this.mcpState = await getCollabMcpStatus();
       cx.notify();
     });
 
@@ -480,11 +493,31 @@ export default class PlusSubagents extends View {
     return all.find((x) => x.address === addr) ?? null;
   }
 
+  refreshLedger(addr, cx) {
+    if (!addr || !isWindowVisible() || !this.isVisible()) return;
+    cx.spawn(async (cx) => {
+      try {
+        const res = await getCollabLedger(addr);
+        if (this.selectedAddr === addr) {
+          this.plannerLedgerAddr = addr;
+          this.plannerLedger = res?.ok && res.ledger ? res.ledger : null;
+          cx.notify();
+        }
+      } catch {}
+    });
+  }
+
   selectNode(node, cx, openDetail = false) {
     if (!node) return;
     this.selectedAddr = node.address;
     if (openDetail && this.isCompact()) this.mobileStep = "detail";
     this.refreshScreen(node.address, cx);
+    if (!node.parent) {
+      this.refreshLedger(node.address, cx);
+    } else {
+      this.plannerLedger = null;
+      this.plannerLedgerAddr = null;
+    }
     cx.notify();
   }
 
@@ -693,6 +726,42 @@ export default class PlusSubagents extends View {
     });
   }
 
+  doQuickSetupMcp(cx) {
+    if (this.configuringMcp) return;
+    this.configuringMcp = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const st = await installCollabMcp([]);
+        if (st) this.mcpState = st;
+        const labelOf = (k) =>
+          k === "claude" ? "Claude" : k === "codex" ? "Codex" : k === "antigravity" ? "Antigravity" : k === "opencode" ? "OpenCode" : k;
+        const okList = (st?.targets ?? []).filter((x) => x.configured).map((x) => labelOf(x.cli));
+        const errList = (st?.targets ?? []).filter((x) => x.error);
+        if (!st) {
+          notify({ title: tr("MCP 配置失败", "MCP setup failed"), body: tr("plus-daemon 未运行", "plus-daemon unavailable"), level: "warning" });
+        } else if (errList.length) {
+          notify({
+            title: tr("部分 CLI 配置 MCP 失败", "Some CLIs failed MCP setup"),
+            body: errList.map((x) => `${labelOf(x.cli)}: ${x.error}`).join(" · "),
+            level: "warning",
+            timeout: 3600,
+          });
+        } else {
+          notify({
+            title: tr("已完成 MCP 快速配置", "MCP Quick Setup complete"),
+            body: okList.length ? `${okList.join(" · ")} → ${st.endpoint || "http://127.0.0.1:17502/mcp"}` : st.endpoint || "",
+            level: "success",
+            timeout: 2800,
+          });
+        }
+      } finally {
+        this.configuringMcp = false;
+        cx.notify();
+      }
+    });
+  }
+
   doSyncSkills(cx) {
     if (this.syncingSkills) return;
     this.syncingSkills = true;
@@ -785,6 +854,9 @@ export default class PlusSubagents extends View {
     };
 
     const skillsReady = this.skillsState.claude || this.skillsState.agents;
+    const mcpTargets = Array.isArray(this.mcpState?.targets) ? this.mcpState.targets : [];
+    const mcpConfigured = mcpTargets.filter((x) => x.configured);
+    const mcpReady = mcpConfigured.length > 0;
 
     return v_flex()
       .p(compact ? 8 : 10)
@@ -808,6 +880,38 @@ export default class PlusSubagents extends View {
               .font_semibold()
               .text_color(t.foreground)
               .child(tr("子智能体与 CLI 协同", "Sub-agents & CLI Collab")),
+          )
+          .child(
+            h_flex()
+              .id("sa-quick-mcp")
+              .h(22)
+              .px(7)
+              .gap(4)
+              .flex_none()
+              .items_center()
+              .rounded(5)
+              .border_1()
+              .border_color(mcpReady ? withAlpha(t.ansi2, "55") : t.border)
+              .bg(mcpReady ? withAlpha(t.ansi2, "16") : t.raised)
+              .text_size(10.5)
+              .text_color(mcpReady ? t.ansi2 : t.muted)
+              .cursor_pointer()
+              .tooltip(
+                mcpReady
+                  ? tr(
+                      `herdr-collab MCP 已配置 (${mcpConfigured.map((x) => x.cli).join(", ")})，点击重新同步全部已安装 CLI`,
+                      `herdr-collab MCP configured (${mcpConfigured.map((x) => x.cli).join(", ")}), click to resync installed CLIs`,
+                    )
+                  : tr("一键为已安装的 CLI 快速配置 herdr-collab MCP 服务端", "One-click setup of herdr-collab MCP for installed CLIs"),
+              )
+              .hover((s) => s.bg(t.hover))
+              .on_click((_e, cx) => this.doQuickSetupMcp(cx))
+              .child(
+                this.configuringMcp
+                  ? svg(I("spinner")).size(10.5).spin(900)
+                  : svg(I(mcpReady ? "check" : "plus")).size(10.5),
+              )
+              .child("MCP"),
           )
           .child(
             h_flex()
@@ -1004,7 +1108,10 @@ export default class PlusSubagents extends View {
           .child(
             this.iconBtn(t, "sa-refresh", "refresh", tr("刷新列表与画面", "Refresh list & output"), (_e, cx) => {
               this.refreshHcList(cx);
-              if (this.selectedAddr) this.refreshScreen(this.selectedAddr, cx);
+              if (this.selectedAddr) {
+                this.refreshScreen(this.selectedAddr, cx);
+                this.refreshLedger(this.selectedAddr, cx);
+              }
             }),
           ),
       )
@@ -1554,47 +1661,6 @@ export default class PlusSubagents extends View {
                   ),
                 ),
               )
-              .when(live && !node.parent, (el) =>
-                el.child(
-                  actBtn(
-                    "sa-act-reanchor",
-                    "compass",
-                    this.reanchoring ? tr("重锚中…", "Anchoring…") : tr("重锚", "Re-anchor"),
-                    (_e, cx) => {
-                      if (this.reanchoring) return;
-                      this.reanchoring = true;
-                      cx.notify();
-                      cx.spawn(async (cx) => {
-                        try {
-                          const res = await reanchorPlannerTerminal(node.address, {
-                            installedAgents: this.installedAgents,
-                          });
-                          if (res?.ok) {
-                            notify({
-                              title: tr(
-                                `已重锚协同上下文 (${node.name || node.address})`,
-                                `Re-anchored collab context (${node.name || node.address})`,
-                              ),
-                              level: "success",
-                              timeout: 2200,
-                            });
-                            cx.timer.after(450, (cx) => this.refreshScreen(node.address, cx));
-                          } else {
-                            notify({
-                              title: tr("重锚失败", "Re-anchor failed"),
-                              body: String(res?.error || "failed"),
-                              level: "warning",
-                            });
-                          }
-                        } finally {
-                          this.reanchoring = false;
-                          cx.notify();
-                        }
-                      });
-                    },
-                  ),
-                ),
-              )
               .when(live, (el) =>
                 el
                   .child(
@@ -1636,6 +1702,49 @@ export default class PlusSubagents extends View {
                 ),
               ),
           ),
+      )
+      // Durable Collaboration Ledger Summary (Planner State)
+      .when(
+        !node.parent &&
+          this.plannerLedgerAddr === node.address &&
+          Boolean(this.plannerLedger?.goal || this.plannerLedger?.next_step || this.plannerLedger?.decisions?.length),
+        (el) => {
+          const ld = this.plannerLedger;
+          return v_flex()
+            .w_full()
+            .flex_none()
+            .px(10)
+            .py(7)
+            .gap(3)
+            .border_b(1)
+            .border_color(t.border)
+            .bg(withAlpha(t.accent, "0c"))
+            .when(Boolean(ld.goal), (b) =>
+              b.child(
+                div()
+                  .truncate()
+                  .text_size(11.2)
+                  .font_medium()
+                  .text_color(t.foreground)
+                  .tooltip(ld.goal)
+                  .child(`${tr("账本目标", "Ledger Goal")}: ${ld.goal}`),
+              ),
+            )
+            .when(Boolean(ld.next_step || ld.decisions?.length), (b) =>
+              b.child(
+                h_flex()
+                  .gap(8)
+                  .text_size(10.8)
+                  .text_color(t.muted)
+                  .when(Boolean(ld.next_step), (n) =>
+                    n.child(div().flex_1().min_w(0).truncate().tooltip(ld.next_step).child(`${tr("下一步", "Next")}: ${ld.next_step}`)),
+                  )
+                  .when(Boolean(ld.decisions?.length), (d) =>
+                    d.child(div().flex_none().text_color(t.dim).child(tr(`${ld.decisions.length} 条决策`, `${ld.decisions.length} decisions`))),
+                  ),
+              ),
+            );
+        },
       )
       // Live Output Preview
       .child(

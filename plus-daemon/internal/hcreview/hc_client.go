@@ -285,6 +285,106 @@ func (c *HCClient) TerminalRun(ctx context.Context, params map[string]any) (map[
 	return out, nil
 }
 
+// TerminalKill terminates a live terminal via `terminal.kill`.
+func (c *HCClient) TerminalKill(ctx context.Context, addr string) error {
+	_, err := c.Call(ctx, "terminal.kill", map[string]any{
+		"terminal": addr,
+	})
+	return err
+}
+
+// TerminalRemove removes a finished terminal record via `terminal.rm`.
+func (c *HCClient) TerminalRemove(ctx context.Context, addr string) error {
+	_, err := c.Call(ctx, "terminal.rm", map[string]any{
+		"terminal": addr,
+	})
+	return err
+}
+
+// TerminalWait executes a potentially long-running `terminal.wait` over a dedicated `hc connect`
+// pipe so it never blocks the shared HCClient mutex used by fast reads and Reviewer gating.
+func TerminalWait(ctx context.Context, params map[string]any) (map[string]any, error) {
+	hcBin, err := exec.LookPath("hc")
+	if err != nil {
+		return nil, fmt.Errorf("hc not found in PATH: %w", err)
+	}
+	cmd := exec.CommandContext(ctx, hcBin, "connect")
+	proc.HideWindow(cmd)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		return nil, fmt.Errorf("failed to start hc connect: %w", err)
+	}
+	defer func() {
+		_ = stdin.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+	}()
+
+	writeReq := func(id int, method string, reqParams any) error {
+		b, mErr := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"method":  method,
+			"params":  reqParams,
+		})
+		if mErr != nil {
+			return mErr
+		}
+		_, wErr := stdin.Write(append(b, '\n'))
+		return wErr
+	}
+
+	if err := writeReq(1, "hello", map[string]any{"generation": 1}); err != nil {
+		return nil, err
+	}
+	if err := writeReq(2, "terminal.wait", params); err != nil {
+		return nil, err
+	}
+
+	reader := bufio.NewReaderSize(stdout, 128*1024)
+	for {
+		line, rErr := reader.ReadBytes('\n')
+		if rErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, rErr
+		}
+		var resp hcRPCResponse
+		if json.Unmarshal(line, &resp) != nil {
+			continue
+		}
+		if resp.ID == 1 {
+			if resp.Error != nil {
+				return nil, fmt.Errorf("hc hello failed: %s", resp.Error.Message)
+			}
+			continue
+		}
+		if resp.ID != 2 {
+			continue
+		}
+		if resp.Error != nil {
+			return nil, fmt.Errorf("hc terminal.wait failed: %s", resp.Error.Message)
+		}
+		var out map[string]any
+		if err := json.Unmarshal(resp.Result, &out); err != nil {
+			return nil, fmt.Errorf("invalid terminal.wait response: %w", err)
+		}
+		return out, nil
+	}
+}
+
 // SubscribeEvents opens a dedicated `hc connect` connection and subscribes to `events.subscribe`.
 // It invokes `onChange` on initial snapshot and every `event` / `missed` notification until ctx is canceled or EOF occurs.
 func SubscribeEvents(ctx context.Context, onChange func()) error {

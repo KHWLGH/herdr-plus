@@ -1,4 +1,4 @@
-import { exec } from "herdr";
+import { exec, shared, setShared } from "herdr";
 import { backoffMultiplier, lruSet, withBgSlot } from "./perf-guard.js";
 import { toSlash } from "./utils.js";
 
@@ -97,6 +97,8 @@ async function scanStatus(gitRoot, on, key, entry, priority) {
   let res;
   let parsed = null;
   let error;
+  let slotSkipped = false;
+  let invalidated = false;
   let skipped = false;
   try {
     const slot = await withBgSlot(() => {
@@ -108,10 +110,13 @@ async function scanStatus(gitRoot, on, key, entry, priority) {
       ], { cwd: gitRoot, on, timeout: 10000 });
     }, { priority, maxHoldMs: 12000, label: "git.status" });
     res = slot.value;
-    skipped = slot.skipped || entry.invalidated === true;
+    slotSkipped = slot.skipped === true;
+    invalidated = entry.invalidated === true;
+    skipped = slotSkipped || invalidated;
     if (!skipped && res?.code === 0) parsed = parsePorcelainV2Z(res.stdout);
   } catch (err) {
-    skipped = entry.invalidated === true;
+    invalidated = entry.invalidated === true;
+    skipped = invalidated;
     if (!skipped) error = err instanceof Error ? err : new Error(String(err));
   }
 
@@ -120,8 +125,12 @@ async function scanStatus(gitRoot, on, key, entry, priority) {
   const duration = finished - started;
   const delay = duration < 400 ? 0 : Math.min(15000, Math.round(2.5 * duration));
   const mult = backoffMultiplier();
-  const pollAt = finished + Math.round((skipped ? 1500 : Math.max(6000, delay)) * mult);
-  const watchAt = skipped ? pollAt : finished + Math.round(Math.max(120, delay * mult));
+  const pollAt = invalidated && !slotSkipped
+    ? finished + 250
+    : finished + Math.round((skipped ? 1500 : Math.max(6000, delay)) * mult);
+  const watchAt = invalidated && !slotSkipped
+    ? finished + 80
+    : skipped ? pollAt : finished + Math.round(Math.max(120, delay * mult));
   const result = { ok: parsed !== null, parsed, started, finished, pollAt, watchAt, skipped };
   if (error) result.error = error;
   if (res && !skipped) {
@@ -165,6 +174,25 @@ export function getCachedRepoStatus(gitRoot, on = null, maxAgeMs = 5000) {
   if (!entry?.ok || !entry.parsed || Date.now() - entry.finished > maxAgeMs) return null;
   const { parsed, started, finished } = entry;
   return { parsed, started, finished };
+}
+
+export function countStatusFiles(parsed) {
+  if (!parsed?.entries?.length) return 0;
+  const unique = new Set();
+  for (const entry of parsed.entries) {
+    if (entry?.path) unique.add(entry.path);
+  }
+  return unique.size;
+}
+
+export function publishSpaceChangeCount(spaceId, count) {
+  if (!spaceId) return false;
+  const normalized = Math.max(0, Number(count) || 0);
+  const cur = shared("plus.changes.counts") ?? {};
+  const hasKey = Object.prototype.hasOwnProperty.call(cur, spaceId);
+  if ((hasKey && cur[spaceId] === normalized) || (!hasKey && normalized === 0)) return false;
+  setShared("plus.changes.counts", { ...cur, [spaceId]: normalized });
+  return true;
 }
 
 export function invalidateRepoStatus(gitRoot = null, on = null) {

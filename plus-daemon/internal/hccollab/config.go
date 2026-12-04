@@ -19,15 +19,11 @@ type RoleBinding struct {
 	Run    []string `json:"run,omitempty"`
 }
 
-// AnchorConfig controls throttled, compaction-aware context anchoring for Planner sessions.
+// AnchorConfig controls tool-response anchoring and durable Collaboration Ledger persistence.
 type AnchorConfig struct {
-	Enabled       bool `json:"enabled"`
-	MinSteps      int  `json:"min_steps"`
-	StepStride    int  `json:"step_stride"`
-	MinTurns      int  `json:"min_turns"`
-	TurnStride    int  `json:"turn_stride"`
-	CooldownSec   int  `json:"cooldown_sec"`
-	CompactAnchor bool `json:"compact_anchor"`
+	Enabled            bool `json:"enabled"`
+	ToolResponseAnchor bool `json:"tool_response_anchor"`
+	PersistLedger      bool `json:"persist_ledger"`
 }
 
 // Config is the persisted live collaboration configuration shared between Herdr Plus UI and plus-daemon.
@@ -56,13 +52,9 @@ func DefaultConfig() Config {
 		},
 		ReviewerEnabled: true,
 		Anchor: AnchorConfig{
-			Enabled:       true,
-			MinSteps:      14,
-			StepStride:    16,
-			MinTurns:      5,
-			TurnStride:    4,
-			CooldownSec:   90,
-			CompactAnchor: true,
+			Enabled:            true,
+			ToolResponseAnchor: true,
+			PersistLedger:      true,
 		},
 	}
 }
@@ -98,21 +90,6 @@ func (c Config) Normalize() Config {
 	c.Executor = normalizeBinding(c.Executor, def.Executor.CLI, "review")
 	c.Reviewer = normalizeBinding(c.Reviewer, def.Reviewer.CLI, "decision")
 	c.Reviewer.Mode = "decision"
-	if c.Anchor.MinSteps <= 0 {
-		c.Anchor.MinSteps = def.Anchor.MinSteps
-	}
-	if c.Anchor.StepStride <= 0 {
-		c.Anchor.StepStride = def.Anchor.StepStride
-	}
-	if c.Anchor.MinTurns <= 0 {
-		c.Anchor.MinTurns = def.Anchor.MinTurns
-	}
-	if c.Anchor.TurnStride <= 0 {
-		c.Anchor.TurnStride = def.Anchor.TurnStride
-	}
-	if c.Anchor.CooldownSec <= 0 {
-		c.Anchor.CooldownSec = def.Anchor.CooldownSec
-	}
 	return c
 }
 

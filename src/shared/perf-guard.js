@@ -239,6 +239,8 @@ const NOISY_EXT_RE = /\.(?:tmp|temp|lock|log|swp|swo|crdownload|part|bak|pyc|pyo
 
 function normPath(p) {
   let s = String(p ?? "").replace(/\\/g, "/");
+  if (s.startsWith("//?/UNC/")) s = "//" + s.slice(8);
+  else if (s.startsWith("//?/")) s = s.slice(4);
   if (s.length > 3) s = s.replace(/\/+$/, "");
   return s.toLowerCase();
 }
@@ -285,8 +287,14 @@ export function isOnlyNoisyGitDirPaths(paths, gitDir = "") {
       rel === "head" ||
       rel === "packed-refs" ||
       rel === "commondir" ||
+      rel === "refs" ||
       rel.startsWith("refs/") ||
-      rel.startsWith("worktrees/")
+      rel === "worktrees" ||
+      rel.startsWith("worktrees/") ||
+      rel === "merge_head" ||
+      rel === "rebase_head" ||
+      rel === "cherry_pick_head" ||
+      rel === "revert_head"
     ) {
       return false;
     }

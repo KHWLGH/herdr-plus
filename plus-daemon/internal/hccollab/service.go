@@ -25,25 +25,9 @@ type HCBridge interface {
 	HCSend(ctx context.Context, addr string, text string) (*bool, string, error)
 	HCKeys(ctx context.Context, addr string, keys []string) error
 	HCRun(ctx context.Context, params map[string]any) (map[string]any, error)
-}
-
-// HookRequest captures normalized lifecycle hook inputs across agy, claude, and codex.
-type HookRequest struct {
-	CLI             string `json:"cli"`
-	Event           string `json:"event,omitempty"`
-	TerminalID      string `json:"terminal_id"`
-	Source          string `json:"source,omitempty"`
-	TranscriptPath  string `json:"transcript_path,omitempty"`
-	InvocationNum   int    `json:"invocation_num,omitempty"`
-	InitialNumSteps int    `json:"initial_num_steps,omitempty"`
-}
-
-// HookResult reports whether a concise context anchor should be injected for this hook turn.
-type HookResult struct {
-	Inject    bool   `json:"inject"`
-	Reason    string `json:"reason,omitempty"`
-	Text      string `json:"text,omitempty"`
-	Compacted bool   `json:"compacted,omitempty"`
+	HCKill(ctx context.Context, addr string) error
+	HCRemove(ctx context.Context, addr string) error
+	HCWait(ctx context.Context, params map[string]any) (map[string]any, error)
 }
 
 // SpawnRequest configures spawning a sub-agent using live configured roles & models.
@@ -58,6 +42,34 @@ type SpawnRequest struct {
 	NoParent bool   `json:"no_parent,omitempty"`
 }
 
+// WaitRequest configures event-driven waiting on children or a single worker terminal.
+type WaitRequest struct {
+	Parent     string `json:"parent,omitempty"`
+	Terminal   string `json:"terminal,omitempty"`
+	Children   string `json:"children,omitempty"` // "any" (default when terminal empty) | "all"
+	TimeoutSec int    `json:"timeout_sec,omitempty"`
+}
+
+// ReadRequest configures reading bounded ANSI-stripped output from a worker terminal.
+type ReadRequest struct {
+	Parent   string `json:"parent,omitempty"`
+	Terminal string `json:"terminal"`
+	Lines    int    `json:"lines,omitempty"`
+}
+
+// SendRequest configures sending a follow-up single-line message to a worker terminal.
+type SendRequest struct {
+	Parent   string `json:"parent,omitempty"`
+	Terminal string `json:"terminal"`
+	Text     string `json:"text"`
+}
+
+// CloseRequest configures cleanly terminating and removing a finished worker terminal.
+type CloseRequest struct {
+	Parent   string `json:"parent,omitempty"`
+	Terminal string `json:"terminal"`
+}
+
 // WorkerSummary describes a live child worker for status & context brief outputs.
 type WorkerSummary struct {
 	Address string `json:"address"`
@@ -67,7 +79,7 @@ type WorkerSummary struct {
 	Cwd     string `json:"cwd,omitempty"`
 }
 
-// StatusSnapshot reports live collaboration roles, active children, and anchor stats.
+// StatusSnapshot reports live collaboration roles, active children, durable ledger state, and MCP endpoint.
 type StatusSnapshot struct {
 	OK              bool            `json:"ok"`
 	Parent          string          `json:"parent,omitempty"`
@@ -76,43 +88,49 @@ type StatusSnapshot struct {
 	ReviewerEnabled bool            `json:"reviewer_enabled"`
 	Anchor          AnchorConfig    `json:"anchor"`
 	Workers         []WorkerSummary `json:"workers"`
-	AnchorsTracked  int             `json:"anchors_tracked"`
+	Ledger          *SessionLedger  `json:"ledger,omitempty"`
+	LedgersTracked  int             `json:"ledgers_tracked"`
+	MCPEndpoint     string          `json:"mcp_endpoint"`
 }
 
-type anchorState struct {
-	LastTurn            int
-	LastSteps           int
-	LastTranscriptBytes int64
-	MaxTranscriptBytes  int64
-	LastInjectAt        time.Time
-	LastChildrenSig     string
-	InjectCount         int
-	TurnCounter         int
-}
-
-// Service manages live collaboration config, role-resolved spawns, compact reads,
-// and throttled non-intrusive context anchoring for long-running Planner sessions.
+// Service manages live collaboration config, role-resolved spawns, closed-loop orchestration
+// (`spawn|wait|read|send|close|checkpoint|brief`), durable Collaboration Ledgers, and
+// tool-response anchoring.
 type Service struct {
 	stateDir  string
 	daemonExe string
 	hc        HCBridge
+	ledgers   *LedgerStore
 
-	mu      sync.Mutex
-	cfg     Config
-	anchors map[string]*anchorState
-	nowFn   func() time.Time
+	mu    sync.Mutex
+	cfg   Config
+	nowFn func() time.Time
 }
 
-// NewService constructs a collaboration service backed by HCBridge.
+// NewService constructs a collaboration service backed by HCBridge and durable LedgerStore.
 func NewService(stateDir string, hc HCBridge, daemonExe string) *Service {
+	nowFn := time.Now
 	return &Service{
 		stateDir:  stateDir,
 		daemonExe: strings.TrimSpace(daemonExe),
 		hc:        hc,
+		ledgers:   NewLedgerStore(stateDir, nowFn),
 		cfg:       LoadConfig(stateDir),
-		anchors:   make(map[string]*anchorState),
-		nowFn:     time.Now,
+		nowFn:     nowFn,
 	}
+}
+
+// SetNowFunc overrides the clock for deterministic tests.
+func (s *Service) SetNowFunc(fn func() time.Time) {
+	if fn == nil {
+		fn = time.Now
+	}
+	s.mu.Lock()
+	s.nowFn = fn
+	s.mu.Unlock()
+	s.ledgers.mu.Lock()
+	s.ledgers.nowFn = fn
+	s.ledgers.mu.Unlock()
 }
 
 // Config returns a copy of the active collaboration configuration.
@@ -133,8 +151,6 @@ func (s *Service) UpdateConfig(next Config) Config {
 }
 
 // IsPlannerTerminal identifies live root terminals acting as Herdr Multi-CLI Planners.
-// Normal single-agent sessions and sub-agents return false unless they actively own sub-agents
-// or were explicitly launched in Planner mode.
 func IsPlannerTerminal(t hcreview.TerminalInfo, hasChildren bool) bool {
 	if t.State != "live" || strings.TrimSpace(t.Parent) != "" {
 		return false
@@ -187,242 +203,179 @@ func daemonInvocationHint(daemonExe string) string {
 	return `"$HOME/.herdr/bin/plus-daemon"`
 }
 
-func cleanupCmdHint() string {
-	if runtime.GOOS == "windows" {
-		return "hc kill <name>; hc rm <name>"
+func collectLiveChildren(terms []hcreview.TerminalInfo, parentAddr string) []hcreview.TerminalInfo {
+	parentAddr = strings.TrimSpace(parentAddr)
+	var kids []hcreview.TerminalInfo
+	for _, t := range terms {
+		if t.State != "live" {
+			continue
+		}
+		if parentAddr != "" {
+			if strings.TrimSpace(t.Parent) == parentAddr {
+				kids = append(kids, t)
+			}
+			continue
+		}
+		role := strings.ToLower(strings.TrimSpace(t.Labels["role"]))
+		tpl := strings.ToLower(strings.TrimSpace(t.Template))
+		if t.Parent != "" || role == "executor" || role == "reviewer" || tpl == "executor" || tpl == "reviewer" {
+			kids = append(kids, t)
+		}
 	}
-	return "hc kill <name> && hc rm <name>"
+	sort.Slice(kids, func(i, j int) bool { return kids[i].Address < kids[j].Address })
+	return kids
 }
 
-// BuildBrief generates a concise (~80-100 token) factual anchor reflecting live roles & active workers.
-func (s *Service) BuildBrief(termAddr string, children []hcreview.TerminalInfo, compacted bool) string {
+func toWorkerSummaries(terms []hcreview.TerminalInfo) []WorkerSummary {
+	out := make([]WorkerSummary, 0, len(terms))
+	for _, t := range terms {
+		role := strings.TrimSpace(t.Labels["role"])
+		if role == "" {
+			role = strings.TrimSpace(t.Template)
+		}
+		st := hcreview.ExtractStatusState(t.Status)
+		if st == "" {
+			st = t.State
+		}
+		out = append(out, WorkerSummary{
+			Address: t.Address,
+			Name:    t.Name,
+			Role:    role,
+			Status:  st,
+			Cwd:     t.Cwd,
+		})
+	}
+	return out
+}
+
+func formatCompactWorkerList(children []hcreview.TerminalInfo) string {
+	if len(children) == 0 {
+		return ""
+	}
+	items := make([]string, 0, len(children))
+	for _, c := range children {
+		name := strings.TrimSpace(c.Name)
+		if name == "" {
+			name = c.Address
+		} else if c.Address != "" && c.Address != name {
+			name = fmt.Sprintf("%s[%s]", name, c.Address)
+		}
+		st := hcreview.ExtractStatusState(c.Status)
+		if st == "" {
+			st = c.State
+		}
+		items = append(items, fmt.Sprintf("%s:%s", name, st))
+	}
+	return strings.Join(items, ", ")
+}
+
+func (s *Service) listAndSyncChildren(ctx context.Context, parentAddr string) ([]hcreview.TerminalInfo, *SessionLedger) {
 	cfg := s.Config()
-	return buildBriefWithConfig(cfg, termAddr, children, compacted, s.daemonExe)
+	var liveChildren []hcreview.TerminalInfo
+	if s.hc != nil {
+		if terms, err := s.hc.HCList(ctx, false); err == nil {
+			liveChildren = collectLiveChildren(terms, parentAddr)
+		}
+	}
+	ledger := s.ledgers.SyncLiveWorkers(parentAddr, liveChildren, cfg.Anchor.Enabled && cfg.Anchor.PersistLedger)
+	if ledger == nil {
+		ledger = s.ledgers.Get(parentAddr)
+	}
+	return liveChildren, ledger
 }
 
-func buildBriefWithConfig(cfg Config, termAddr string, children []hcreview.TerminalInfo, compacted bool, daemonExe string) string {
-	header := "[Herdr Planner Context]"
-	if compacted {
-		header = "[Herdr Planner Post-Compaction Anchor]"
+// BuildAnchorFooter produces a concise (~40-65 token) recitation footer attached to
+// `collab` tool responses so live roles, goal, and active workers stay in recent attention.
+func (s *Service) BuildAnchorFooter(parentAddr string, children []hcreview.TerminalInfo, ledger *SessionLedger) string {
+	cfg := s.Config()
+	if !cfg.Anchor.Enabled || !cfg.Anchor.ToolResponseAnchor {
+		return ""
 	}
-
 	revStatus := "OFF"
 	if cfg.ReviewerEnabled {
 		revStatus = "auto-gate ON"
 	}
-	pd := daemonInvocationHint(daemonExe)
-
-	var parts []string
-	if strings.TrimSpace(termAddr) != "" {
-		parts = append(parts, fmt.Sprintf("%s Terminal %s | Role: Planner (delegate code edits/tests to executor; read-only diff audits to reviewer).", header, termAddr))
-	} else {
-		parts = append(parts, fmt.Sprintf("%s Role: Planner (delegate code edits/tests to executor; read-only diff audits to reviewer).", header))
+	parts := []string{
+		fmt.Sprintf("[Collab State] roles: exec=%s, rev=%s(%s)", formatRoleDesc(cfg.Executor), formatRoleDesc(cfg.Reviewer), revStatus),
 	}
-	parts = append(parts, fmt.Sprintf("Live roles: executor=%s, reviewer=%s (%s).",
+	if ledger != nil && ledger.Goal != "" {
+		parts = append(parts, "goal: "+SanitizeInlineText(ledger.Goal, 96))
+	}
+	if ws := formatCompactWorkerList(children); ws != "" {
+		parts = append(parts, "workers: "+ws)
+	} else {
+		parts = append(parts, "workers: none")
+	}
+	if ledger != nil && ledger.NextStep != "" {
+		parts = append(parts, "next: "+SanitizeInlineText(ledger.NextStep, 96))
+	}
+	parts = append(parts, "sync: collab brief | checkpoint: collab checkpoint")
+	return strings.Join(parts, " | ")
+}
+
+// BuildBrief generates a structured, factual Collaboration Brief (~100-180 tokens) combining
+// live role bindings, active/recent workers, and durable Ledger state (Goal, Constraints, Decisions, Next).
+func (s *Service) BuildBrief(termAddr string, children []hcreview.TerminalInfo, ledger *SessionLedger, compacted bool) string {
+	cfg := s.Config()
+	header := "[Herdr Planner Context]"
+	if compacted {
+		header = "[Herdr Planner Recovery Brief]"
+	}
+	revStatus := "OFF"
+	if cfg.ReviewerEnabled {
+		revStatus = "auto-gate ON"
+	}
+	pd := daemonInvocationHint(s.daemonExe)
+
+	var lines []string
+	if strings.TrimSpace(termAddr) != "" {
+		lines = append(lines, fmt.Sprintf("%s Terminal %s | Role: Planner (delegate edits/tests to executor; read-only diff audits to reviewer).", header, termAddr))
+	} else {
+		lines = append(lines, fmt.Sprintf("%s Role: Planner (delegate edits/tests to executor; read-only diff audits to reviewer).", header))
+	}
+	lines = append(lines, fmt.Sprintf("Live roles: executor=%s, reviewer=%s (%s).",
 		formatRoleDesc(cfg.Executor), formatRoleDesc(cfg.Reviewer), revStatus))
 
-	if len(children) > 0 {
-		wItems := make([]string, 0, len(children))
-		for _, c := range children {
-			name := strings.TrimSpace(c.Name)
-			if name == "" {
-				name = c.Address
-			} else if c.Address != "" && c.Address != name {
-				name = fmt.Sprintf("%s[%s]", name, c.Address)
-			}
-			st := hcreview.ExtractStatusState(c.Status)
-			if st == "" {
-				st = c.State
-			}
-			wItems = append(wItems, fmt.Sprintf("%s:%s", name, st))
+	if ledger != nil {
+		if ledger.Goal != "" {
+			lines = append(lines, "Goal: "+ledger.Goal)
 		}
-		parts = append(parts, "Active workers: "+strings.Join(wItems, ", ")+".")
+		if len(ledger.Constraints) > 0 {
+			lines = append(lines, "Constraints: "+strings.Join(ledger.Constraints, "; "))
+		}
+		if len(ledger.Decisions) > 0 {
+			recent := ledger.Decisions
+			if len(recent) > 5 {
+				recent = recent[len(recent)-5:]
+			}
+			lines = append(lines, "Decisions: "+strings.Join(recent, "; "))
+		}
+		if ledger.NextStep != "" {
+			lines = append(lines, "Next: "+ledger.NextStep)
+		}
 	}
 
-	parts = append(parts, fmt.Sprintf(
-		`Commands: spawn executor %s collab spawn executor --name <slug> "<1-line task>" | spawn reviewer %s collab spawn reviewer --name <slug> "<1-line task>" | wait hc wait --children any --timeout 300 | read %s collab read <name> | cleanup %s. Do not instruct sandboxed workers to run hc send.`,
-		pd, pd, pd, cleanupCmdHint(),
+	if ws := formatCompactWorkerList(children); ws != "" {
+		lines = append(lines, "Active workers: "+ws+".")
+	}
+	if ledger != nil && len(ledger.Workers) > 0 {
+		var summaries []string
+		for i := len(ledger.Workers) - 1; i >= 0 && len(summaries) < 4; i-- {
+			w := ledger.Workers[i]
+			if w.LastSummary != "" {
+				summaries = append([]string{fmt.Sprintf("%s(%s): %s", w.Name, w.Status, w.LastSummary)}, summaries...)
+			}
+		}
+		if len(summaries) > 0 {
+			lines = append(lines, "Recent outputs: "+strings.Join(summaries, " | "))
+		}
+	}
+
+	lines = append(lines, fmt.Sprintf(
+		`Commands: %s collab spawn executor|reviewer --name <slug> "<1-line task>" | wait: %s collab wait --children any --timeout 300 | read: %s collab read <name> | send: %s collab send <name> "<1-line>" | close: %s collab close <name> | checkpoint: %s collab checkpoint --goal "..." --decision "..." --next "..." | recovery: %s collab brief. Do not instruct sandboxed workers to run hc send.`,
+		pd, pd, pd, pd, pd, pd, pd,
 	))
-	return strings.Join(parts, " ")
-}
-
-func collectLiveChildren(terms []hcreview.TerminalInfo, parentAddr string) ([]hcreview.TerminalInfo, string) {
-	if parentAddr == "" {
-		return nil, ""
-	}
-	var kids []hcreview.TerminalInfo
-	sigs := make([]string, 0)
-	for _, t := range terms {
-		if t.State == "live" && strings.TrimSpace(t.Parent) == parentAddr {
-			kids = append(kids, t)
-			st := hcreview.ExtractStatusState(t.Status)
-			sigs = append(sigs, t.Address+":"+t.Name+":"+st)
-		}
-	}
-	sort.Slice(kids, func(i, j int) bool { return kids[i].Address < kids[j].Address })
-	sort.Strings(sigs)
-	return kids, strings.Join(sigs, "|")
-}
-
-// EvaluateHook decides whether to emit a lightweight context anchor for an interactive CLI turn.
-// Normal terminals, sub-agents, mid-tool-loop invocations, and short sessions return Inject=false.
-func (s *Service) EvaluateHook(ctx context.Context, req HookRequest) HookResult {
-	s.mu.Lock()
-	cfg := s.cfg
-	nowFn := s.nowFn
-	s.mu.Unlock()
-
-	if !cfg.Anchor.Enabled {
-		return HookResult{Inject: false, Reason: "anchor_disabled"}
-	}
-	termID := strings.TrimSpace(req.TerminalID)
-	if termID == "" {
-		return HookResult{Inject: false, Reason: "missing_hc_terminal_id"}
-	}
-	cli := hcreview.NormalizeCLIKey(req.CLI)
-	if cli == "antigravity" && req.InvocationNum > 1 {
-		return HookResult{Inject: false, Reason: "mid_tool_loop"}
-	}
-	if s.hc == nil {
-		return HookResult{Inject: false, Reason: "hc_unavailable"}
-	}
-
-	term, err := s.hc.HCGet(ctx, termID)
-	if err != nil {
-		return HookResult{Inject: false, Reason: "terminal_lookup_failed"}
-	}
-	allTerms, listErr := s.hc.HCList(ctx, false)
-	var liveChildren []hcreview.TerminalInfo
-	var childrenSig string
-	if listErr == nil {
-		liveChildren, childrenSig = collectLiveChildren(allTerms, termID)
-	}
-	if !IsPlannerTerminal(term, len(liveChildren) > 0) {
-		return HookResult{Inject: false, Reason: "not_planner_terminal"}
-	}
-
-	var transcriptBytes int64
-	if tp := strings.TrimSpace(req.TranscriptPath); tp != "" {
-		if fi, sErr := os.Stat(tp); sErr == nil {
-			transcriptBytes = fi.Size()
-		}
-	}
-
-	now := nowFn()
-	s.mu.Lock()
-	st := s.anchors[termID]
-	if st == nil {
-		st = &anchorState{}
-		s.anchors[termID] = st
-	}
-
-	compacted := strings.EqualFold(strings.TrimSpace(req.Source), "compact")
-	if !compacted && transcriptBytes > 0 && st.MaxTranscriptBytes >= 16384 &&
-		transcriptBytes < int64(float64(st.MaxTranscriptBytes)*0.65) {
-		compacted = true
-	}
-	if compacted && transcriptBytes > 0 {
-		// Reset baseline after compaction so subsequent compactions can still be detected.
-		st.MaxTranscriptBytes = transcriptBytes
-	} else if transcriptBytes > st.MaxTranscriptBytes {
-		st.MaxTranscriptBytes = transcriptBytes
-	}
-	st.LastTranscriptBytes = transcriptBytes
-
-	if strings.EqualFold(req.Event, "UserPromptSubmit") || (cli == "antigravity" && req.InvocationNum <= 1) {
-		st.TurnCounter++
-	}
-	effTurns := max(term.Turn, st.TurnCounter)
-
-	// Short-context silence gate: do not inject when context is still fresh and no workers exist.
-	if !compacted && len(liveChildren) == 0 {
-		if req.InitialNumSteps > 0 {
-			if req.InitialNumSteps < cfg.Anchor.MinSteps {
-				s.mu.Unlock()
-				return HookResult{Inject: false, Reason: "short_context_steps"}
-			}
-		} else if effTurns < cfg.Anchor.MinTurns && transcriptBytes < 45*1024 {
-			s.mu.Unlock()
-			return HookResult{Inject: false, Reason: "short_context_turns"}
-		}
-	}
-
-	shouldInject := false
-	reason := "throttled"
-	cooldown := time.Duration(cfg.Anchor.CooldownSec) * time.Second
-
-	if compacted && cfg.Anchor.CompactAnchor {
-		shouldInject = true
-		reason = "compacted"
-	} else if st.LastInjectAt.IsZero() || now.Sub(st.LastInjectAt) >= cooldown {
-		if len(liveChildren) > 0 && childrenSig != st.LastChildrenSig {
-			shouldInject = true
-			reason = "children_changed"
-		} else if req.InitialNumSteps > 0 {
-			if st.InjectCount == 0 || req.InitialNumSteps-st.LastSteps >= cfg.Anchor.StepStride {
-				shouldInject = true
-				reason = "step_stride"
-			}
-		} else if st.InjectCount == 0 || effTurns-st.LastTurn >= cfg.Anchor.TurnStride {
-			shouldInject = true
-			reason = "turn_stride"
-		}
-	} else {
-		reason = "cooldown"
-	}
-
-	if !shouldInject {
-		s.mu.Unlock()
-		return HookResult{Inject: false, Reason: reason}
-	}
-
-	st.LastTurn = effTurns
-	st.LastSteps = req.InitialNumSteps
-	st.LastInjectAt = now
-	st.LastChildrenSig = childrenSig
-	st.InjectCount++
-	s.mu.Unlock()
-
-	brief := buildBriefWithConfig(cfg, termID, liveChildren, compacted, s.daemonExe)
-	return HookResult{
-		Inject:    true,
-		Reason:    reason,
-		Text:      brief,
-		Compacted: compacted,
-	}
-}
-
-// FormatHookOutput formats an anchor string into the exact JSON payload expected by agy, claude, or codex.
-func FormatHookOutput(cli, event, text string) map[string]any {
-	if strings.TrimSpace(text) == "" {
-		return map[string]any{}
-	}
-	normCLI := hcreview.NormalizeCLIKey(cli)
-	switch normCLI {
-	case "antigravity":
-		return map[string]any{
-			"injectSteps": []map[string]any{
-				{
-					"systemMessage": map[string]any{
-						"systemMessage": text,
-					},
-				},
-			},
-		}
-	case "claude", "codex":
-		ev := strings.TrimSpace(event)
-		if ev == "" {
-			ev = "UserPromptSubmit"
-		}
-		return map[string]any{
-			"hookSpecificOutput": map[string]any{
-				"hookEventName":     ev,
-				"additionalContext": text,
-			},
-		}
-	default:
-		return map[string]any{}
-	}
+	return strings.Join(lines, "\n")
 }
 
 var nameSeq atomic.Uint64
@@ -478,7 +431,8 @@ func writeSpecFile(workerName, role, content string) (string, error) {
 }
 
 // SpawnRole spawns an `executor` or `reviewer` worker using live config, auto-offloading
-// long/multiline prompts to a temp spec file, and applying Herdr's active display theme.
+// long/multiline prompts to a temp spec file, applying Herdr's active display theme, recording
+// the worker in the durable Ledger, and attaching a compact tool-response anchor.
 func (s *Service) SpawnRole(ctx context.Context, req SpawnRequest) (map[string]any, error) {
 	if s.hc == nil {
 		return nil, errors.New("hc bridge unavailable")
@@ -584,6 +538,21 @@ func (s *Service) SpawnRole(ctx context.Context, req SpawnRequest) (map[string]a
 		}
 	}
 
+	persist := cfg.Anchor.Enabled && cfg.Anchor.PersistLedger
+	s.ledgers.RecordWorkerSpawn(parent, cwd, LedgerWorker{
+		Name:        workerName,
+		Address:     addr,
+		Role:        role,
+		CLI:         binding.CLI,
+		Model:       binding.Model,
+		TaskSummary: rawTask,
+		SpecFile:    specPath,
+		Status:      "working",
+	}, persist)
+
+	liveChildren, ledger := s.listAndSyncChildren(ctx, parent)
+	anchor := s.BuildAnchorFooter(parent, liveChildren, ledger)
+
 	out := map[string]any{
 		"ok":       true,
 		"name":     workerName,
@@ -592,86 +561,288 @@ func (s *Service) SpawnRole(ctx context.Context, req SpawnRequest) (map[string]a
 		"cli":      binding.CLI,
 		"model":    binding.Model,
 		"terminal": res,
+		"workers":  toWorkerSummaries(liveChildren),
 	}
 	if specPath != "" {
 		out["spec_file"] = specPath
 	}
+	if anchor != "" {
+		out["anchor"] = anchor
+	}
 	return out, nil
 }
 
-// ReadCompact returns ANSI-stripped, bounded terminal output to minimize Planner context bloat.
-func (s *Service) ReadCompact(ctx context.Context, addr string, lines int) (string, error) {
+// WaitWorkers performs an event-driven wait (`hc terminal.wait`) on children (`any` or `all`)
+// or a single worker terminal, syncs the Ledger, and returns structured status + anchor.
+func (s *Service) WaitWorkers(ctx context.Context, req WaitRequest) (map[string]any, error) {
 	if s.hc == nil {
-		return "", errors.New("hc bridge unavailable")
+		return nil, errors.New("hc bridge unavailable")
 	}
+	parent := strings.TrimSpace(req.Parent)
+	target := strings.TrimSpace(req.Terminal)
+	childrenMode := strings.ToLower(strings.TrimSpace(req.Children))
+	if target == "" && childrenMode == "" {
+		childrenMode = "any"
+	}
+	if childrenMode != "" && childrenMode != "any" && childrenMode != "all" {
+		return nil, fmt.Errorf("invalid children mode %q (expected any or all)", req.Children)
+	}
+	timeoutSec := req.TimeoutSec
+	if timeoutSec <= 0 {
+		timeoutSec = 300
+	}
+	if timeoutSec > 1800 {
+		timeoutSec = 1800
+	}
+
+	params := map[string]any{
+		"timeout": float64(timeoutSec),
+	}
+	if parent != "" {
+		params["caller"] = parent
+	}
+	if childrenMode != "" {
+		params["children"] = childrenMode
+		if target != "" {
+			params["terminal"] = target
+		} else if parent != "" {
+			params["terminal"] = parent
+		}
+	} else {
+		params["terminal"] = target
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec+15)*time.Second)
+	defer cancel()
+	waitRes, err := s.hc.HCWait(waitCtx, params)
+	if err != nil {
+		return nil, err
+	}
+
+	liveChildren, ledger := s.listAndSyncChildren(ctx, parent)
+	anchor := s.BuildAnchorFooter(parent, liveChildren, ledger)
+
+	out := map[string]any{
+		"ok":      true,
+		"parent":  parent,
+		"wait":    waitRes,
+		"workers": toWorkerSummaries(liveChildren),
+	}
+	if anchor != "" {
+		out["anchor"] = anchor
+	}
+	return out, nil
+}
+
+// ReadCompact returns ANSI-stripped, bounded terminal output to minimize Planner context bloat,
+// records a sanitized summary into the Ledger, and returns a compact tool-response anchor.
+func (s *Service) ReadCompact(ctx context.Context, addr string, lines int) (string, error) {
+	res, err := s.ReadWorker(ctx, ReadRequest{Terminal: addr, Lines: lines})
+	if err != nil {
+		return "", err
+	}
+	text, _ := res["text"].(string)
+	return text, nil
+}
+
+// ReadWorker reads compact worker output, updates Ledger summary, and attaches the anchor footer.
+func (s *Service) ReadWorker(ctx context.Context, req ReadRequest) (map[string]any, error) {
+	if s.hc == nil {
+		return nil, errors.New("hc bridge unavailable")
+	}
+	addr := strings.TrimSpace(req.Terminal)
+	if addr == "" {
+		return nil, errors.New("missing terminal")
+	}
+	lines := req.Lines
 	if lines <= 0 {
 		lines = 60
 	}
 	raw, err := s.hc.HCRead(ctx, addr, lines)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	return hcreview.CompactScreen(raw, lines, 4200), nil
+	compact := hcreview.CompactScreen(raw, lines, 4200)
+
+	parent := strings.TrimSpace(req.Parent)
+	if parent == "" {
+		if info, gErr := s.hc.HCGet(ctx, addr); gErr == nil && strings.TrimSpace(info.Parent) != "" {
+			parent = strings.TrimSpace(info.Parent)
+		}
+	}
+	cfg := s.Config()
+	persist := cfg.Anchor.Enabled && cfg.Anchor.PersistLedger
+	s.ledgers.RecordWorkerRead(parent, addr, compact, persist)
+
+	liveChildren, ledger := s.listAndSyncChildren(ctx, parent)
+	anchor := s.BuildAnchorFooter(parent, liveChildren, ledger)
+
+	out := map[string]any{
+		"ok":       true,
+		"terminal": addr,
+		"parent":   parent,
+		"text":     compact,
+		"workers":  toWorkerSummaries(liveChildren),
+	}
+	if anchor != "" {
+		out["anchor"] = anchor
+	}
+	return out, nil
 }
 
-// Status returns live role bindings, active child workers, and anchor tracking count.
+// SendWorker sends a single-line follow-up to a worker with automatic `started:false` Enter recovery.
+func (s *Service) SendWorker(ctx context.Context, req SendRequest) (map[string]any, error) {
+	if s.hc == nil {
+		return nil, errors.New("hc bridge unavailable")
+	}
+	addr := strings.TrimSpace(req.Terminal)
+	text := flattenSingleLine(req.Text)
+	if addr == "" || text == "" {
+		return nil, errors.New("missing terminal or message text")
+	}
+	started, status, err := s.hc.HCSend(ctx, addr, text)
+	if err != nil {
+		return nil, err
+	}
+	recovered := false
+	if started != nil && !*started {
+		if kErr := s.hc.HCKeys(ctx, addr, []string{"enter"}); kErr == nil {
+			recovered = true
+		}
+	}
+
+	parent := strings.TrimSpace(req.Parent)
+	if parent == "" {
+		if info, gErr := s.hc.HCGet(ctx, addr); gErr == nil && strings.TrimSpace(info.Parent) != "" {
+			parent = strings.TrimSpace(info.Parent)
+		}
+	}
+	liveChildren, ledger := s.listAndSyncChildren(ctx, parent)
+	anchor := s.BuildAnchorFooter(parent, liveChildren, ledger)
+
+	out := map[string]any{
+		"ok":        true,
+		"terminal":  addr,
+		"status":    status,
+		"recovered": recovered,
+		"workers":   toWorkerSummaries(liveChildren),
+	}
+	if started != nil {
+		out["started"] = *started
+	}
+	if anchor != "" {
+		out["anchor"] = anchor
+	}
+	return out, nil
+}
+
+// CloseWorker terminates and removes a finished worker cross-platform (`kill` + `rm`) and updates the Ledger.
+func (s *Service) CloseWorker(ctx context.Context, req CloseRequest) (map[string]any, error) {
+	if s.hc == nil {
+		return nil, errors.New("hc bridge unavailable")
+	}
+	addr := strings.TrimSpace(req.Terminal)
+	if addr == "" {
+		return nil, errors.New("missing terminal")
+	}
+	parent := strings.TrimSpace(req.Parent)
+	if parent == "" {
+		if info, gErr := s.hc.HCGet(ctx, addr); gErr == nil && strings.TrimSpace(info.Parent) != "" {
+			parent = strings.TrimSpace(info.Parent)
+		}
+	}
+
+	killErr := s.hc.HCKill(ctx, addr)
+	rmErr := s.hc.HCRemove(ctx, addr)
+	if rmErr != nil && killErr == nil {
+		// Brief retry once if terminal was still transitioning to finished
+		select {
+		case <-time.After(180 * time.Millisecond):
+		case <-ctx.Done():
+		}
+		rmErr = s.hc.HCRemove(ctx, addr)
+	}
+	if killErr != nil && rmErr != nil &&
+		!strings.Contains(strings.ToLower(killErr.Error()), "not_found") &&
+		!strings.Contains(strings.ToLower(rmErr.Error()), "not_found") {
+		return nil, fmt.Errorf("close worker failed (kill: %v; rm: %v)", killErr, rmErr)
+	}
+
+	cfg := s.Config()
+	s.ledgers.RecordWorkerClosed(parent, addr, cfg.Anchor.Enabled && cfg.Anchor.PersistLedger)
+	liveChildren, ledger := s.listAndSyncChildren(ctx, parent)
+	anchor := s.BuildAnchorFooter(parent, liveChildren, ledger)
+
+	out := map[string]any{
+		"ok":       true,
+		"terminal": addr,
+		"closed":   true,
+		"workers":  toWorkerSummaries(liveChildren),
+	}
+	if anchor != "" {
+		out["anchor"] = anchor
+	}
+	return out, nil
+}
+
+// Checkpoint updates durable Planner state (Goal, Constraints, Decisions, NextStep) in the Ledger.
+func (s *Service) Checkpoint(ctx context.Context, req CheckpointRequest) map[string]any {
+	cfg := s.Config()
+	persist := cfg.Anchor.Enabled && cfg.Anchor.PersistLedger
+	updated := s.ledgers.UpsertCheckpoint(req, persist)
+	liveChildren, synced := s.listAndSyncChildren(ctx, req.Parent)
+	if synced != nil {
+		updated = *synced
+	}
+	anchor := s.BuildAnchorFooter(req.Parent, liveChildren, &updated)
+	out := map[string]any{
+		"ok":      true,
+		"ledger":  updated,
+		"workers": toWorkerSummaries(liveChildren),
+	}
+	if anchor != "" {
+		out["anchor"] = anchor
+	}
+	return out
+}
+
+// Ledger returns a specific Planner session ledger (or all ledgers when parent is empty).
+func (s *Service) Ledger(ctx context.Context, parentAddr string) (*SessionLedger, []SessionLedger) {
+	clean := strings.TrimSpace(parentAddr)
+	if clean != "" {
+		_, ledger := s.listAndSyncChildren(ctx, clean)
+		return ledger, nil
+	}
+	return nil, s.ledgers.List()
+}
+
+// ResetLedgers clears a specific session ledger or all ledgers when parentAddr is empty.
+func (s *Service) ResetLedgers(parentAddr string) int {
+	return s.ledgers.Reset(parentAddr)
+}
+
+// Status returns live role bindings, active child workers, durable ledger, and MCP endpoint.
 func (s *Service) Status(ctx context.Context, parentAddr string) StatusSnapshot {
 	cfg := s.Config()
-	snap := StatusSnapshot{
+	cleanParent := strings.TrimSpace(parentAddr)
+	liveChildren, ledger := s.listAndSyncChildren(ctx, cleanParent)
+	return StatusSnapshot{
 		OK:              true,
-		Parent:          strings.TrimSpace(parentAddr),
+		Parent:          cleanParent,
 		Executor:        cfg.Executor,
 		Reviewer:        cfg.Reviewer,
 		ReviewerEnabled: cfg.ReviewerEnabled,
 		Anchor:          cfg.Anchor,
-		Workers:         []WorkerSummary{},
+		Workers:         toWorkerSummaries(liveChildren),
+		Ledger:          ledger,
+		LedgersTracked:  s.ledgers.Count(),
+		MCPEndpoint:     "http://" + daemonAdminAddr() + "/mcp",
 	}
-
-	s.mu.Lock()
-	snap.AnchorsTracked = len(s.anchors)
-	s.mu.Unlock()
-
-	if s.hc != nil {
-		if terms, err := s.hc.HCList(ctx, false); err == nil {
-			for _, t := range terms {
-				if t.State != "live" {
-					continue
-				}
-				if snap.Parent != "" {
-					if strings.TrimSpace(t.Parent) != snap.Parent {
-						continue
-					}
-				} else {
-					role := strings.ToLower(strings.TrimSpace(t.Labels["role"]))
-					tpl := strings.ToLower(strings.TrimSpace(t.Template))
-					if t.Parent == "" && role != "executor" && role != "reviewer" && tpl != "executor" && tpl != "reviewer" {
-						continue
-					}
-				}
-				role := t.Labels["role"]
-				if role == "" {
-					role = t.Template
-				}
-				snap.Workers = append(snap.Workers, WorkerSummary{
-					Address: t.Address,
-					Name:    t.Name,
-					Role:    role,
-					Status:  hcreview.ExtractStatusState(t.Status),
-					Cwd:     t.Cwd,
-				})
-			}
-		}
-	}
-	return snap
 }
 
-// BriefText returns the concise factual context brief for a Planner terminal.
+// BriefText returns the concise factual recovery brief for a Planner terminal.
 func (s *Service) BriefText(ctx context.Context, parentAddr string, compacted bool) string {
-	var children []hcreview.TerminalInfo
-	if s.hc != nil && strings.TrimSpace(parentAddr) != "" {
-		if terms, err := s.hc.HCList(ctx, false); err == nil {
-			children, _ = collectLiveChildren(terms, strings.TrimSpace(parentAddr))
-		}
-	}
-	return s.BuildBrief(strings.TrimSpace(parentAddr), children, compacted)
+	cleanParent := strings.TrimSpace(parentAddr)
+	liveChildren, ledger := s.listAndSyncChildren(ctx, cleanParent)
+	return s.BuildBrief(cleanParent, liveChildren, ledger, compacted)
 }
