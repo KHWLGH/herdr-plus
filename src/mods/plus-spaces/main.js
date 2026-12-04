@@ -3,6 +3,7 @@ import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, layout, checking, keys, window } from "herdr";
 import {
   baseName,
+  bumpGitState,
   createSpaceWithNewTab,
   DEFAULT_SIDEBAR_WIDTH,
   DEFAULT_SPACE_COLOR,
@@ -32,6 +33,7 @@ import {
   recordTimerTick,
   withBgSlot,
 } from "./shared/perf-guard.js";
+import { GIT_READ, invalidateRepoStatus } from "./shared/git-cache.js";
 
 const narrow = () => (findLayoutNode(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
 const rowHeight = ({ tree }) => (tree ? 28 : 30);
@@ -47,7 +49,6 @@ const repoName = (common) => {
 };
 const FALLBACK = 60000;
 const AT_ONCE = 2;
-const GIT_READ = ["--no-optional-locks", "-c", "core.fsmonitor=false"];
 
 async function both(a, b) {
   const done = await Promise.allSettled([a, b]);
@@ -89,7 +90,7 @@ export default class PlusSpaces extends View {
     this.checked = {};
     this.unsure = new Set();
     this.deferredGit = new Set();
-    this.pending = new Set();
+    this.pending = new Map();
     this.busy = {};
     this.ready = {};
     this.at = {};
@@ -274,8 +275,9 @@ export default class PlusSpaces extends View {
     const ms = machines();
     this.syncRetainedSpaces(sp, ps, ms, cx);
     for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;
-    const due = this.due(now, sp, ps, ms);
-    if (due.size) this.refreshGit(due, cx);
+    const { due, fallback } = this.due(now, sp, ps, ms);
+    if (due.size) this.refreshGit(due, cx, "normal");
+    if (fallback.size) this.refreshGit(fallback, cx);
     if (sp.some((s) => !this.shown.has(s.id)) || this.orderingDue(now, ms)) cx.notify();
   }
 
@@ -299,6 +301,7 @@ export default class PlusSpaces extends View {
       }
     }
     const due = new Set([...keys].filter((k) => !(k in this.git)));
+    const fallback = new Set();
     for (const [id, k] of Object.entries(at)) if (this.at[id] && this.at[id] !== k && keys.has(k)) due.add(k);
     this.at = at;
     const spaceOf = {};
@@ -321,10 +324,10 @@ export default class PlusSpaces extends View {
       for (const k of keys) {
         if (!this.git[k] && !this.unsure.has(k)) continue;
         const delay = this.deferredGit.has(k) ? Math.round(5000 * mult) : effectiveFallback;
-        if (!this.folded.has(JSON.parse(k)[0]) && now - (this.checked[k] ?? 0) > delay) due.add(k);
+        if (!due.has(k) && !this.folded.has(JSON.parse(k)[0]) && now - (this.checked[k] ?? 0) > delay) fallback.add(k);
       }
     }
-    return due;
+    return { due, fallback };
   }
 
   sameRepo(key, keys) {
@@ -401,8 +404,10 @@ export default class PlusSpaces extends View {
     });
   }
 
-  refreshGit(keys, cx) {
-    for (const k of keys) this.pending.add(k);
+  refreshGit(keys, cx, priority = "low") {
+    for (const k of keys) {
+      if (priority === "normal" || !this.pending.has(k)) this.pending.set(k, priority);
+    }
     if (this.refreshing) return;
     this.refreshing = true;
     cx.spawn(async (cx) => {
@@ -413,11 +418,11 @@ export default class PlusSpaces extends View {
         await Promise.all(
           Array.from({ length: Math.min(AT_ONCE, keys.length) }, async () => {
             while (next < keys.length) {
-              const key = keys[next++];
+              const [key, priority] = keys[next++];
               const canCheck = isWindowVisible();
               if (canCheck) {
                 const res = await withBgSlot(() => this.check(key, cx), {
-                  priority: "low", maxHoldMs: 12000, label: "spaces.git",
+                  priority, maxHoldMs: 12000, label: "spaces.git",
                 });
                 if (!res.skipped) continue;
               }
@@ -504,13 +509,15 @@ export default class PlusSpaces extends View {
           const visible = isWindowVisible();
           const noisy = isOnlyNoisyGitDirPaths(paths.filter((path) => !/\.lock$/i.test(path)), repo);
           if (!noisy) {
+            invalidateRepoStatus();
+            bumpGitState();
             const mine = JSON.stringify([null, repo]);
             const keys = Object.keys(this.git).filter((k) => this.git[k]?.repo === mine);
             if (!keys.length) break;
-            if (visible) this.refreshGit(keys, cx);
+            if (visible) this.refreshGit(keys, cx, "normal");
             else for (const key of keys) this.deferredGit.add(key);
           }
-          await cx.sleep(visible ? Math.round((noisy ? 600 : 700) * backoffMultiplier()) : 1500);
+          await cx.sleep(visible ? (noisy ? 400 : 250) : 1200);
           if (this.watching.get(repo) !== current) return;
           current = watchFolder(repo);
           this.watching.set(repo, current);

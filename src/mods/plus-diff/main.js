@@ -6,6 +6,7 @@ import {
   panes,
   exec,
   readTextFile,
+  watchFolder,
   theme,
   settings,
   props,
@@ -36,17 +37,17 @@ import {
 } from "./shared/diff-engine.js";
 import { layoutGitGraph, parseGitGraphLog } from "./shared/git-graph.js";
 import { tr, getLang } from "./shared/i18n.js";
-import { withBgSlot } from "./shared/perf-guard.js";
+import { isOnlyNoisyPaths, isWindowActive, isWindowVisible, lruSet, withBgSlot } from "./shared/perf-guard.js";
+import { GIT_DIFF_READ, getRepoStatus, invalidateRepoStatus, resolveGitRoot } from "./shared/git-cache.js";
 
 const textOf = (v) => (v && typeof v === "object" ? tr(v.zh, v.en) : v);
 
-const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 const ROW_H = 22;
 const SIDEBAR_PAGE_SIZE = 150;
 
 async function readGit(args, cwd, on) {
   const { skipped, value } = await withBgSlot(
-    () => exec("git", [...READ, ...args], { cwd, on, timeout: 12000 }),
+    () => exec("git", [...GIT_DIFF_READ, ...args], { cwd, on, timeout: 12000 }),
     { maxHoldMs: 13000, label: "diff.git" },
   );
   if (skipped) throw new Error(tr("Git 正忙，请重试", "Git is busy. Try again."));
@@ -73,7 +74,7 @@ function parseNumstatMap(stdout) {
   for (const line of String(stdout ?? "").split("\0")) {
     const [a, d, ...parts] = line.split("\t");
     if (!parts.length) continue;
-    map[parts.join("\t")] = { add: Number(a) || 0, del: Number(d) || 0, binary: a === "-" };
+    map[toSlash(parts.join("\t"))] = { add: Number(a) || 0, del: Number(d) || 0, binary: a === "-" };
   }
   return map;
 }
@@ -84,7 +85,17 @@ export default class PlusDiff extends View {
     this.root = null;
     this.on = null;
     this.spaceId = null;
+    this.contextKey = "";
+    this.repoRequest = null;
+    this.statusRequest = null;
+    this.graphRequest = null;
+    this.watch = null;
+    this.watchDebounce = null;
+    this.dirtyAt = 0;
+    this.lastRefreshAt = 0;
+    this.wasVisible = false;
     this.branch = "";
+    this.headOid = "";
     this.ahead = 0;
     this.behind = 0;
 
@@ -110,10 +121,13 @@ export default class PlusDiff extends View {
     this.graphFilter = "";
     this.graphCommits = [];
     this.graphLayout = [];
+    this.graphHeadOid = "";
     this.graphStale = true;
     this.selectedCommit = null; // commit object
     this.commitFiles = [];
     this.selectedCommitFile = null;
+    this.commitFilesCache = new Map();
+    this.commitDiffCache = new Map();
 
     // Active Diff state
     this.hunks = [];
@@ -157,6 +171,9 @@ export default class PlusDiff extends View {
     }
 
     if (checking()) return;
+
+    this.wasVisible = this.isTabVisible();
+    cx.timer.every(1000, (cx) => this.pollTick(cx));
 
     cx.spawn(async (cx) => {
       for (;;) {
@@ -241,76 +258,164 @@ export default class PlusDiff extends View {
     setShared("plus.diff.comments", store);
   }
 
-  loadRepo(cx) {
-    this.sidebarFileLimit = SIDEBAR_PAGE_SIZE;
-    this.graphStale = true;
-    const p = props() ?? {};
-    const space = this.resolveSpace();
-    this.spaceId = space?.id ?? null;
-    const on = space?.machine ?? null;
-    this.on = on;
-    const folder = p.root || effectiveSpaceFolder(space, panes());
-    if (!folder) {
-      this.error = { zh: "当前工作区没有关联目录", en: "Current workspace has no linked folder" };
+  isTabVisible() {
+    if (!isWindowVisible()) return false;
+    const tab = spaces().find((space) => space.active)?.tabs?.find((tab) => tab.active);
+    return Boolean(tab && panes().some((pane) => pane.tab === tab.id && pane.mod === "plus-diff"));
+  }
+
+  cancelWatch() {
+    const pending = this.watch?.pending;
+    this.watch = null;
+    this.watchDebounce = null;
+    pending?.cancel();
+  }
+
+  close() {
+    this.cancelWatch();
+    this.repoRequest = this.statusRequest = this.graphRequest = null;
+    this.diffGen++;
+  }
+
+  ensureWatch(root, cx) {
+    if (this.on || !root || !this.isTabVisible()) {
+      this.cancelWatch();
       return;
     }
-    this.loading = true;
-    this.error = null;
+    if (this.watch?.root === root) return;
+    this.cancelWatch();
+    const watch = { root, pending: watchFolder(root) };
+    this.watch = watch;
     cx.spawn(async (cx) => {
       try {
-        const top = await readGit(["rev-parse", "--show-toplevel"], folder, on);
-        if (top.code !== 0) {
-          this.root = null;
-          this.error = { zh: "当前目录不是 Git 仓库", en: "Current directory is not a Git repository" };
-          return;
+        while (this.watch === watch) {
+          const paths = await watch.pending;
+          watch.pending = null;
+          if (this.watch !== watch || !paths.length || !this.isTabVisible()) break;
+          watch.pending = watchFolder(root);
+          if (isOnlyNoisyPaths(paths, root)) continue;
+          this.dirtyAt = Date.now() + 1;
+          const debounce = {};
+          this.watchDebounce = debounce;
+          cx.timer.after(isWindowActive() ? 150 : 500, (cx) => {
+            if (this.watchDebounce !== debounce) return;
+            this.watchDebounce = null;
+            this.pollTick(cx);
+          });
         }
-        this.root = toSlash(top.stdout.trim());
-        if (this.tab === "graph") {
-          await Promise.all([this.refreshWorking(cx), this.refreshGraph(cx)]);
-        } else {
-          await this.refreshWorking(cx);
-        }
-        await this.loadActiveDiff(cx);
-      } catch (e) {
-        this.error = String(e.message ?? e);
-      } finally {
-        this.loading = false;
-        cx.notify();
+      } catch {} finally {
+        if (this.watch === watch) this.cancelWatch();
       }
     });
   }
 
-  async refreshWorking(cx) {
+  pollTick(cx) {
+    const visible = this.isTabVisible();
+    const becameVisible = visible && !this.wasVisible;
+    this.wasVisible = visible;
+    if (!visible) {
+      this.cancelWatch();
+      return;
+    }
+    if (becameVisible) this.dirtyAt = Math.max(this.dirtyAt, Date.now());
+    this.ensureWatch(this.root, cx);
+    if (this.busy || this.repoRequest || this.watchDebounce) return;
+    if (this.dirtyAt || Date.now() - this.lastRefreshAt >= 8000) this.loadRepo(cx, { silent: true });
+  }
+
+  loadRepo(cx, { silent = false, force = false } = {}) {
+    const p = props() ?? {};
+    const space = this.resolveSpace();
+    const spaceId = space?.id ?? null;
+    const on = space?.machine ?? null;
+    const folder = p.root || effectiveSpaceFolder(space, panes());
+    const key = JSON.stringify([spaceId, on, folder]);
+    if (silent && (this.busy || this.repoRequest)) return;
+    if (this.contextKey !== key) {
+      this.cancelWatch();
+      this.contextKey = key;
+      this.root = null;
+      this.headOid = this.graphHeadOid = "";
+      this.graphStale = true;
+      this.diffGen++;
+      this.loadingDiff = false;
+    }
+    this.spaceId = spaceId;
+    this.on = on;
+    this.lastRefreshAt = Date.now();
+    if (!silent) this.sidebarFileLimit = SIDEBAR_PAGE_SIZE;
+    if (!folder) {
+      this.repoRequest = this.statusRequest = this.graphRequest = null;
+      this.loading = false;
+      this.dirtyAt = 0;
+      this.error = { zh: "当前工作区没有关联目录", en: "Current workspace has no linked folder" };
+      if (silent) cx.notify();
+      return;
+    }
+    if (!silent) {
+      this.loading = true;
+      this.error = null;
+      this.graphStale = true;
+      this.graphRequest = null;
+    }
+    const request = {};
+    this.repoRequest = request;
+    this.statusRequest = null;
+    cx.spawn(async (cx) => {
+      try {
+        const root = await resolveGitRoot(folder, on, { force });
+        if (this.repoRequest !== request) return;
+        if (this.root !== root) {
+          this.cancelWatch();
+          this.root = root;
+          this.headOid = this.graphHeadOid = "";
+          this.graphStale = true;
+          this.diffGen++;
+          this.loadingDiff = false;
+        }
+        if (!root) {
+          this.dirtyAt = 0;
+          this.error = { zh: "当前目录不是 Git 仓库", en: "Current directory is not a Git repository" };
+          return;
+        }
+        this.ensureWatch(root, cx);
+        await this.refreshWorking(cx, { force, urgent: !silent || this.dirtyAt > 0 });
+      } catch (e) {
+        if (this.repoRequest === request && !silent) this.error = String(e.message ?? e);
+      } finally {
+        if (this.repoRequest === request) {
+          this.repoRequest = null;
+          this.loading = false;
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  async refreshWorking(cx, { force = false, urgent = false, progressive = true } = {}) {
     if (!this.root) return;
-    const { root, on } = this;
+    const { root, on, contextKey } = this;
+    const request = {};
+    this.statusRequest = request;
+    const current = () => this.statusRequest === request && this.contextKey === contextKey && this.root === root;
     const git = (args) => readGit(args, root, on);
 
-    const br = await git(["symbolic-ref", "--short", "-q", "HEAD"]).catch(() => null);
-    this.branch = br?.code === 0 ? br.stdout.trim() : { zh: "(游离 HEAD)", en: "(Detached HEAD)" };
-    const ab = await git(["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]).catch(() => null);
-    if (ab?.code === 0) {
-      const [a, b] = ab.stdout.trim().split(/\s+/).map(Number);
-      this.ahead = a || 0;
-      this.behind = b || 0;
-    } else {
-      this.ahead = 0;
-      this.behind = 0;
+    const scan = await getRepoStatus(root, on, { after: this.dirtyAt, urgent, force });
+    if (!current()) return;
+    if (scan.skipped) {
+      this.dirtyAt = Date.now() + 1;
+      if (!force) return;
+      throw new Error(tr("Git 正忙，请重试", "Git is busy. Try again."));
     }
+    if (this.dirtyAt <= scan.started) this.dirtyAt = 0;
+    if (!scan.ok) throw scan.error ?? new Error(scan.stderr || `Git status failed (${scan.code})`);
 
-    const st = await git(["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
-    if (st.code !== 0) throw new Error(st.stderr);
-
-    const tokens = st.stdout.split("\0");
+    const { parsed } = scan;
     const staged = [];
     const unstaged = [];
     const uniquePaths = new Set();
 
-    for (let i = 0; i < tokens.length; i++) {
-      const entry = tokens[i];
-      if (!entry) continue;
-      const xy = entry.slice(0, 2);
-      const path = entry.slice(3);
-      if (xy[0] === "R" || xy[0] === "C" || xy[1] === "R" || xy[1] === "C") i++;
+    for (const { xy, path } of parsed.entries) {
       uniquePaths.add(path);
       if (xy === "??") {
         unstaged.push({ path, status: "A", fresh: true, add: 0, del: 0, binary: false });
@@ -324,21 +429,16 @@ export default class PlusDiff extends View {
       }
     }
 
-    const [stagedRes, unstagedRes] = await Promise.all([
-      staged.length ? git(["diff", "--cached", "--numstat", "-z", "--no-renames"]) : null,
-      unstaged.some((f) => !f.fresh) ? git(["diff", "--numstat", "-z", "--no-renames"]) : null,
-    ]);
-    for (const [files, res] of [[staged, stagedRes], [unstaged, unstagedRes]]) {
-      if (res?.code !== 0) continue;
-      const stats = parseNumstatMap(res.stdout);
-      for (const file of files) {
-        if (!file.fresh && stats[file.path]) Object.assign(file, stats[file.path]);
-      }
-    }
-
+    const previousBranch = typeof this.branch === "string" ? this.branch : "";
+    this.branch = parsed.branch || { zh: "(游离 HEAD)", en: "(Detached HEAD)" };
+    this.ahead = parsed.ahead;
+    this.behind = parsed.behind;
+    this.headOid = parsed.oid;
+    if (this.headOid !== this.graphHeadOid || parsed.branch !== previousBranch) this.graphStale = true;
     this.staged = staged;
     this.unstaged = unstaged;
     this.totalChanges = uniquePaths.size;
+    this.error = null;
 
     if (this.spaceId) {
       const curCounts = shared("plus.changes.counts") ?? {};
@@ -347,6 +447,7 @@ export default class PlusDiff extends View {
       }
     }
 
+    const previousSelection = this.workingSelection;
     if (this.workingSelection) {
       const pool = this.workingSelection.section === "staged" ? staged : unstaged;
       if (!pool.some((f) => f.path === this.workingSelection.path)) {
@@ -357,10 +458,41 @@ export default class PlusDiff extends View {
       if (unstaged.length) this.workingSelection = { path: unstaged[0].path, section: "unstaged" };
       else if (staged.length) this.workingSelection = { path: staged[0].path, section: "staged" };
     }
+    if (progressive) cx.notify();
+
+    const refreshDiff = async () => {
+      const previousCommit = this.selectedCommit?.sha;
+      const previousCommitFile = this.selectedCommitFile;
+      if (this.tab === "graph") {
+        if (!this.graphStale && !force) return;
+        await this.refreshGraph(cx, { silent: !this.loading && !force });
+      }
+      const sameSelection = this.tab === "working"
+        ? this.workingSelection === previousSelection
+        : this.selectedCommit?.sha === previousCommit && this.selectedCommitFile === previousCommitFile;
+      if (current()) await this.loadActiveDiff(cx, {
+        silent: !this.loading && !force && sameSelection,
+      });
+    };
+    const [stagedRes, unstagedRes] = await Promise.all([
+      staged.length ? git(["diff", "--cached", "--numstat", "-z", "--no-renames"]).catch(() => null) : null,
+      unstaged.some((f) => !f.fresh) ? git(["diff", "--numstat", "-z", "--no-renames"]).catch(() => null) : null,
+      refreshDiff(),
+    ]);
+    if (!current()) return;
+    for (const [files, res] of [[staged, stagedRes], [unstaged, unstagedRes]]) {
+      if (res?.code !== 0) continue;
+      const stats = parseNumstatMap(res.stdout);
+      for (const file of files) if (!file.fresh && stats[file.path]) Object.assign(file, stats[file.path]);
+    }
+    cx.notify();
   }
 
-  async refreshGraph(cx) {
+  async refreshGraph(cx, { silent = false } = {}) {
     if (!this.root) return;
+    const { root, on, contextKey, headOid } = this;
+    const request = {};
+    this.graphRequest = request;
     const args = [
       "log",
       ...(this.graphAllBranches ? ["--all"] : []),
@@ -370,15 +502,23 @@ export default class PlusDiff extends View {
       "--format=%H%x09%h%x09%P%x09%D%x09%an%x09%cr%x09%s",
       ...(this.historyPath && this.historyPath !== "." ? ["--", this.historyPath] : []),
     ];
-    const r = await readGit(args, this.root, this.on).catch(() => null);
+    const r = await readGit(args, root, on).catch(() => null);
+    if (this.graphRequest !== request || this.contextKey !== contextKey || this.root !== root) return;
     if (!r || r.code !== 0) {
-      this.graphCommits = [];
-      this.graphLayout = [];
+      if (!silent) {
+        this.graphCommits = [];
+        this.graphLayout = [];
+        this.selectedCommit = null;
+        this.commitFiles = [];
+      }
+      this.graphStale = true;
       return;
     }
     const commits = parseGitGraphLog(r.stdout);
     this.graphCommits = commits;
     this.graphLayout = layoutGitGraph(commits);
+    this.graphHeadOid = headOid;
+    this.graphStale = this.headOid !== headOid;
 
     if (this.requestedCommitSha) {
       const reqMatch = commits.find((c) => c.sha === this.requestedCommitSha);
@@ -396,26 +536,33 @@ export default class PlusDiff extends View {
       this.commitFiles = [];
       this.selectedCommitFile = null;
     }
-    this.graphStale = false;
   }
 
   async loadCommitFiles(sha) {
     if (!this.root || !sha) return;
-    const { root, on } = this;
-    const git = (args) => readGit(args, root, on);
-    const [ns, st] = await Promise.all([
-      git(["diff-tree", "--no-commit-id", "--numstat", "-z", "-r", "--root", sha]),
-      git(["diff-tree", "--no-commit-id", "--name-status", "-z", "-r", "--root", sha]),
-    ]);
-    const stats = ns.code === 0 ? parseNumstatMap(ns.stdout) : {};
-    const toks = st.code === 0 ? st.stdout.split("\0").filter(Boolean) : [];
-    const files = [];
-    for (let i = 0; i + 1 < toks.length; i += 2) {
-      const code = toks[i][0] || "M";
-      const path = toks[i + 1];
-      const s = stats[path] ?? { add: 0, del: 0, binary: false };
-      files.push({ path, status: code, fresh: false, ...s });
+    const { root, on, contextKey } = this;
+    const key = `${root}|${sha}`;
+    let files = this.commitFilesCache.get(key);
+    if (files) {
+      lruSet(this.commitFilesCache, key, files, 30);
+    } else {
+      const git = (args) => readGit(args, root, on);
+      const [ns, st] = await Promise.all([
+        git(["diff-tree", "--no-commit-id", "--numstat", "-z", "-r", "--root", sha]),
+        git(["diff-tree", "--no-commit-id", "--name-status", "-z", "-r", "--root", sha]),
+      ]);
+      const stats = ns.code === 0 ? parseNumstatMap(ns.stdout) : Object.create(null);
+      const toks = st.code === 0 ? st.stdout.split("\0").filter(Boolean) : [];
+      files = [];
+      for (let i = 0; i + 1 < toks.length; i += 2) {
+        const code = toks[i][0] || "M";
+        const path = toks[i + 1];
+        const s = stats[toSlash(path)] ?? { add: 0, del: 0, binary: false };
+        files.push({ path, status: code, fresh: false, ...s });
+      }
+      if (ns.code === 0 && st.code === 0) lruSet(this.commitFilesCache, key, files, 30);
     }
+    if (this.contextKey !== contextKey || this.root !== root || this.selectedCommit?.sha !== sha) return;
     this.commitFiles = files;
     if (!this.selectedCommitFile || !files.some((f) => f.path === this.selectedCommitFile)) {
       const histMatch = this.historyPath
@@ -426,10 +573,12 @@ export default class PlusDiff extends View {
     }
   }
 
-  async loadActiveDiff(cx) {
+  async loadActiveDiff(cx, { silent = false } = {}) {
     const gen = ++this.diffGen;
-    this.rowLimit = 500;
-    this.composer = null;
+    if (!silent) {
+      this.rowLimit = 500;
+      this.composer = null;
+    }
     try {
       if (!this.root) return;
 
@@ -492,9 +641,11 @@ export default class PlusDiff extends View {
         return;
       }
 
-      this.loadingDiff = true;
-      this.diffMessage = null;
-      cx.notify();
+      if (!silent) {
+        this.loadingDiff = true;
+        this.diffMessage = null;
+        cx.notify();
+      }
 
       let rawDiff = "";
       let sourceTruncated = false;
@@ -523,22 +674,32 @@ export default class PlusDiff extends View {
       } else {
         const flags = ["--no-ext-diff", "--no-textconv", "--no-color", this.fullContext ? "-U9999" : "-U3"];
         let args;
+        let cacheKey = null;
         if (this.tab === "working") {
           args =
             this.workingSelection.section === "staged"
               ? ["diff", "--cached", ...flags, "--", targetFile]
               : ["diff", ...flags, "--", targetFile];
         } else {
-          args = ["diff-tree", "--no-commit-id", "-p", "--root", ...flags, this.selectedCommit.sha, "--", targetFile];
+          const sha = this.selectedCommit.sha;
+          cacheKey = `${this.root}|${sha}|${targetFile}|${this.fullContext ? 1 : 0}`;
+          args = ["diff-tree", "--no-commit-id", "-p", "--root", ...flags, sha, "--", targetFile];
         }
-        const r = await readGit(args, this.root, this.on);
-        if (this.diffGen !== gen) return;
-        if (r.code !== 0) throw new Error(r.stderr || r.stdout);
-        rawDiff = r.stdout;
+        const cached = cacheKey ? this.commitDiffCache.get(cacheKey) : undefined;
+        if (cached === undefined) {
+          const r = await readGit(args, this.root, this.on);
+          if (this.diffGen !== gen) return;
+          if (r.code !== 0) throw new Error(r.stderr || r.stdout);
+          rawDiff = r.stdout;
+        } else {
+          rawDiff = cached;
+        }
+        if (cacheKey) lruSet(this.commitDiffCache, cacheKey, rawDiff, 30);
       }
 
       const hunks = parseUnifiedDiff(rawDiff);
       if (sourceTruncated) hunks.truncated = true;
+      this.diffMessage = null;
       this.hunks = hunks;
       this.sideRows = null;
       this.uniRows = null;
@@ -546,7 +707,7 @@ export default class PlusDiff extends View {
         this.sideRows = [];
         this.uniRows = [];
         if (!hunks.truncated) {
-          this.diffMessage = fileObj.binary
+          this.diffMessage = fileObj.binary || /^Binary files /m.test(rawDiff)
             ? { zh: "二进制文件已修改", en: "Binary file changed" }
             : { zh: "无文本差异", en: "No text diff" };
         }
@@ -556,7 +717,7 @@ export default class PlusDiff extends View {
         this.ensureUniRows();
       }
     } catch (e) {
-      if (this.diffGen !== gen) return;
+      if (this.diffGen !== gen || silent) return;
       this.diffMessage = { zh: `加载差异失败：${e.message ?? e}`, en: `Failed to load diff: ${e.message ?? e}` };
       this.hunks = [];
       this.sideRows = [];
@@ -581,17 +742,23 @@ export default class PlusDiff extends View {
     return this.tab === "working" ? this.workingSelection?.path ?? null : this.selectedCommitFile ?? null;
   }
 
+  async refreshAfterGitOp(root, on, cx) {
+    invalidateRepoStatus(root, on);
+    bumpGitState();
+    this.lastBumpAt = shared("plus.git.bump");
+    if (this.root === root && this.on === on) await this.refreshWorking(cx, { force: true });
+  }
+
   runWorkingGitOp(args, cx, { fromRender = false } = {}) {
     if (!this.root || this.busy) return;
+    const { root, on } = this;
     this.busy = true;
     if (!fromRender) cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const r = await exec("git", args, { cwd: this.root, on: this.on, timeout: 20000 });
+        const r = await exec("git", args, { cwd: root, on, timeout: 20000 });
         if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
-        await this.refreshWorking(cx);
-        await this.loadActiveDiff(cx);
-        bumpGitState();
+        await this.refreshAfterGitOp(root, on, cx);
       } catch (e) {
         notify({ title: tr("Git 操作失败", "Git operation failed"), body: String(e.message ?? e), level: "error" });
       } finally {
@@ -603,23 +770,22 @@ export default class PlusDiff extends View {
 
   executeDiscardFile(payload, cx, { fromRender = false } = {}) {
     if (!this.root || this.busy) return;
+    const { root, on } = this;
     this.busy = true;
     if (!fromRender) cx.notify();
     cx.spawn(async (cx) => {
       try {
         if (payload.all) {
-          const r = await exec("git", ["checkout", "--", "."], { cwd: this.root, on: this.on, timeout: 20000 });
+          const r = await exec("git", ["checkout", "--", "."], { cwd: root, on, timeout: 20000 });
           if (r.code !== 0) throw new Error(r.stderr || r.stdout);
-          await exec("git", ["clean", "-fd"], { cwd: this.root, on: this.on, timeout: 20000 });
+          await exec("git", ["clean", "-fd"], { cwd: root, on, timeout: 20000 });
         } else if (payload.fresh) {
-          await exec("git", ["clean", "-f", "--", payload.path], { cwd: this.root, on: this.on, timeout: 20000 });
+          await exec("git", ["clean", "-f", "--", payload.path], { cwd: root, on, timeout: 20000 });
         } else {
-          const r = await exec("git", ["checkout", "--", payload.path], { cwd: this.root, on: this.on, timeout: 20000 });
+          const r = await exec("git", ["checkout", "--", payload.path], { cwd: root, on, timeout: 20000 });
           if (r.code !== 0) throw new Error(r.stderr || r.stdout);
         }
-        await this.refreshWorking(cx);
-        await this.loadActiveDiff(cx);
-        bumpGitState();
+        await this.refreshAfterGitOp(root, on, cx);
       } catch (e) {
         notify({ title: tr("丢弃失败", "Discard failed"), body: String(e.message ?? e), level: "error" });
       } finally {
@@ -632,25 +798,28 @@ export default class PlusDiff extends View {
   commitChanges(cx) {
     const msg = this.commitMsg.trim();
     if (!msg || !this.root || this.busy || (!this.staged.length && !this.unstaged.length)) return;
+    const { root, on, contextKey } = this;
     const hasStaged = this.staged.length > 0;
     this.busy = true;
     cx.notify();
     cx.spawn(async (cx) => {
+      let stagedAll = false;
       try {
         const steps = hasStaged ? [["commit", "-m", msg]] : [["add", "-A"], ["commit", "-m", msg]];
         for (const args of steps) {
-          const r = await exec("git", args, { cwd: this.root, on: this.on, timeout: 20000 });
+          const r = await exec("git", args, { cwd: root, on, timeout: 20000 });
           if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+          stagedAll = args[0] === "add";
         }
-        this.commitMsg = "";
-        this.commitInput.set_value("");
+        if (this.contextKey === contextKey) {
+          this.commitMsg = "";
+          this.commitInput.set_value("");
+          this.graphStale = true;
+        }
         notify({ title: tr("Git 提交成功", "Git commit succeeded"), body: msg, level: "success", timeout: 2500 });
-        this.graphStale = true;
-        await this.refreshWorking(cx);
-        if (this.tab === "graph") await this.refreshGraph(cx);
-        await this.loadActiveDiff(cx);
-        bumpGitState();
+        await this.refreshAfterGitOp(root, on, cx);
       } catch (e) {
+        if (stagedAll) await this.refreshAfterGitOp(root, on, cx).catch(() => {});
         notify({ title: tr("提交失败", "Commit failed"), body: String(e.message ?? e), level: "error" });
       } finally {
         this.busy = false;
@@ -662,6 +831,7 @@ export default class PlusDiff extends View {
   applyHunkOp(hunk, op, cx, { fromRender = false } = {}) {
     const targetFile = this.workingSelection?.path;
     if (!targetFile || !this.root || this.busy || hunk.truncated) return;
+    const { root, on } = this;
     this.busy = true;
     if (!fromRender) cx.notify();
     cx.spawn(async (cx) => {
@@ -677,11 +847,9 @@ export default class PlusDiff extends View {
             : op === "unstage"
               ? ["apply", "--cached", "-R", "--unidiff-zero", patchPath]
               : ["apply", "-R", "--unidiff-zero", patchPath];
-        const r = await exec("git", args, { cwd: this.root, on: this.on, timeout: 20000 });
+        const r = await exec("git", args, { cwd: root, on, timeout: 20000 });
         if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
-        await this.refreshWorking(cx);
-        await this.loadActiveDiff(cx);
-        bumpGitState();
+        await this.refreshAfterGitOp(root, on, cx);
       } catch (e) {
         notify({ title: tr("区块操作失败", "Hunk operation failed"), body: String(e.message ?? e), level: "error" });
       } finally {
@@ -1874,10 +2042,13 @@ export default class PlusDiff extends View {
     }
 
     const bumpAt = shared("plus.git.bump") ?? 0;
-    if (bumpAt && bumpAt !== this.lastBumpAt) {
+    const bumped = bumpAt && bumpAt !== this.lastBumpAt;
+    if (bumped) {
       this.lastBumpAt = bumpAt;
-      this.loadRepo(cx);
+      this.graphStale = true;
+      this.dirtyAt = Math.max(this.dirtyAt, bumpAt + 1);
     }
+    if (bumped || this.wasVisible !== this.isTabVisible()) this.pollTick(cx);
 
     const discHunk = shared("plus.diff.discardHunk");
     if (discHunk?.token && discHunk.token !== this.lastDiscardToken) {
@@ -1981,8 +2152,7 @@ export default class PlusDiff extends View {
                     this.tab = "working";
                     cx.notify();
                     cx.spawn(async (cx) => {
-                      await this.refreshWorking(cx).catch(() => {});
-                      await this.loadActiveDiff(cx);
+                      await this.refreshWorking(cx, { urgent: true }).catch(() => {});
                     });
                   },
                 ),
@@ -2059,7 +2229,7 @@ export default class PlusDiff extends View {
               tr("收起全屏视图并停靠到右侧 Git 侧栏", "Dock back to the right Git sidebar"),
             ),
           )
-          .child(pill("git-ref", "", false, (_e, cx) => this.loadRepo(cx), "refresh", tr("刷新 Git 状态与提交树", "Refresh Git status and commit graph"))),
+          .child(pill("git-ref", "", false, (_e, cx) => this.loadRepo(cx, { force: true }), "refresh", tr("刷新 Git 状态与提交树", "Refresh Git status and commit graph"))),
       )
       .when(Boolean(this.error), (el) => el.child(div().p(20).text_color(t.ansi1).child(textOf(this.error))))
       .when(!this.error && this.tab === "graph", (el) => el.child(this.renderGraphView(t, monoFont, activeCodeSize)))

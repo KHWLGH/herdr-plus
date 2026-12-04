@@ -2,76 +2,41 @@ import * as fs from "fs/promises";
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from "gpui-base";
 import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, shared, setShared, notify, checking, props } from "herdr";
-import { baseName, confirmIfNeeded, effectiveSpaceFolder, joinPath, openDiffTab, sendToActiveAgent, withAlpha } from "./shared/utils.js";
+import { baseName, bumpGitState, confirmIfNeeded, effectiveSpaceFolder, joinPath, openDiffTab, sendToActiveAgent, toSlash, withAlpha } from "./shared/utils.js";
+import { GIT_DIFF_READ, getRepoStatus, invalidateRepoStatus, resolveGitRoot } from "./shared/git-cache.js";
 import { layoutGitGraph, parseGitGraphLog } from "./shared/git-graph.js";
 import { tr, getLang } from "./shared/i18n.js";
 import {
-  backoffMultiplier,
   isOnlyNoisyPaths,
   isPanelTabVisible,
   isWindowActive,
   isWindowVisible,
+  lruSet,
   recordTimerTick,
   safeMax,
-  withBgSlot,
 } from "./shared/perf-guard.js";
 
 const textOf = (v) => (v && typeof v === "object" ? tr(v.zh, v.en) : v);
 
-const scans = (globalThis[Symbol.for("herdr.plus.changesStatus.v1")] ??= new Map());
-
-async function repoStatus(root, on, { after, visiting, urgent }, cx, isCurrent, canRefresh) {
-  const repo = JSON.stringify([on, root]);
-  const now = Date.now();
-  for (const [key, scan] of scans) {
-    if (scan.pollAt <= now || (!scan.pollAt && scan.task.is_done())) scans.delete(key);
-  }
-  while (canRefresh()) {
-    let scan = scans.get(repo);
-    const pending = scan && !scan.pollAt && !scan.task.is_done();
-    const reusable =
-      scan?.status?.code === 0 &&
-      Date.now() < scan.pollAt &&
-      (scan.started >= after || (!urgent && Date.now() < scan.watchAt));
-    if (!reusable && (!pending || (visiting && scan.started !== undefined && scan.started < after))) {
-      const next = {};
-      next.task = cx.spawn(async (cx) => {
-        await cx.sleep(25);
-        if (!canRefresh()) return;
-        try {
-          const res = await withBgSlot(() => {
-            if (!canRefresh()) return null;
-            next.started = Date.now();
-            return exec(
-              "git",
-              ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"],
-              { cwd: root, on, timeout: 10000 },
-            );
-          }, { priority: urgent ? "normal" : "low", maxHoldMs: 12000, label: "changes.status" });
-          next.skipped = res.skipped || res.value === null;
-          next.status = res.value;
-        } catch (error) {
-          next.error = error;
-        } finally {
-          const finished = Date.now();
-          const duration = finished - (next.started ?? finished);
-          const delay = duration < 500 ? 0 : Math.min(60000, 5 * duration);
-          const mult = backoffMultiplier();
-          next.pollAt = finished + Math.round((next.skipped ? 5000 : Math.max(10000, delay)) * mult);
-          next.watchAt = next.skipped ? next.pollAt : finished + Math.round(Math.max(delay * mult, (mult - 1) * 500));
-          if (next.status?.code !== 0 && scans.get(repo) === next) scans.delete(repo);
-        }
-      });
-      scans.set(repo, next);
-      scan = next;
-    }
-    while (!scan.pollAt && !scan.task.is_done() && isCurrent()) await cx.sleep(150);
-    if (!canRefresh()) return null;
-    if (!scan.pollAt) continue;
-    return scan;
-  }
-  return null;
-}
+const EMPTY_SNAPSHOT = {
+  root: null,
+  branch: "",
+  headOid: "",
+  staged: [],
+  unstaged: [],
+  open: null,
+  rows: [],
+  longest: 0,
+  limited: false,
+  graphHeadOid: "",
+  graphCommits: [],
+  graphLayout: [],
+  selectedCommit: null,
+  commitFiles: [],
+  selectedCommitFile: null,
+  commitDiffRows: [],
+  commitDiffTruncated: false,
+};
 
 function location() {
   const sp = spaces();
@@ -84,7 +49,6 @@ function location() {
   return { cwd, on, spaceId: space?.id ?? null };
 }
 const key = () => JSON.stringify(location());
-const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 const countLines = (text) => (text ? text.split("\n").length - Number(text.endsWith("\n")) : 0);
 const wideGlyph = /[\p{Ideographic}\p{Emoji_Presentation}\p{Extended_Pictographic}\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\ufe10-\ufe19\ufe30-\ufe6f\uff01-\uff60\uffe0-\uffe6]/gu;
 
@@ -122,11 +86,11 @@ function diffRows(lines) {
 }
 
 function parseNumstat(stdout) {
-  const map = {};
+  const map = Object.create(null);
   for (const entry of String(stdout ?? "").split("\0")) {
     const [a, d, ...parts] = entry.split("\t");
     if (!parts.length) continue;
-    const path = parts.join("\t");
+    const path = toSlash(parts.join("\t"));
     map[path] = { add: Number(a) || 0, del: Number(d) || 0, binary: a === "-" };
   }
   return map;
@@ -135,22 +99,15 @@ function parseNumstat(stdout) {
 export default class PlusChanges extends View {
   init(_props, cx) {
     this.mode = "working"; // "working" | "graph"
-    this.staged = [];
-    this.unstaged = [];
-    this.rows = [];
-    this.longest = 0;
+    Object.assign(this, EMPTY_SNAPSHOT);
+    this.saved = new Map();
+    this.commitFilesCache = new Map();
+    this.commitDiffCache = new Map();
     this.fileRowLimit = 120;
     this.wasVisible = false;
 
     this.graphAllBranches = true;
     this.graphFilter = "";
-    this.graphCommits = [];
-    this.graphLayout = [];
-    this.selectedCommit = null;
-    this.commitFiles = [];
-    this.selectedCommitFile = null;
-    this.commitDiffRows = [];
-    this.commitDiffTruncated = false;
     this.requestedSidebarCommitSha = null;
     const initSideReq = shared("plus.git.sidebar");
     this.lastSidebarReqAt = !initSideReq?.at || Date.now() - initSideReq.at > 5000 ? (initSideReq?.at ?? 0) : 0;
@@ -158,14 +115,11 @@ export default class PlusChanges extends View {
     this.lastBumpAt = shared("plus.git.bump") ?? 0;
 
     this.message = "";
-    this.branch = "";
-    this.open = null;
     this.foldStaged = false;
     this.foldUnstaged = false;
     this.hoveredRow = null;
     this.lastDiscardToken = null;
     this.context = null;
-    this.root = null;
     this.on = null;
     this.error = null;
     this.note = null;
@@ -173,7 +127,6 @@ export default class PlusChanges extends View {
     this.loadingGraph = false;
     this.busy = false;
     this.typing = false;
-    this.limited = false;
     this.handle = cx.focus_handle();
 
     this.inputLang = getLang();
@@ -249,6 +202,10 @@ export default class PlusChanges extends View {
     pending?.cancel();
   }
 
+  close() {
+    this.cancelWatch(this.context);
+  }
+
   refreshIfDue(cx) {
     recordTimerTick("plus-changes.poll", 500);
     const context = this.context;
@@ -259,44 +216,45 @@ export default class PlusChanges extends View {
       this.cancelWatch(context);
       return;
     }
-    const active = isWindowActive();
-    const refocused = active && this.windowActive === false;
-    this.windowActive = active;
-    if (!context) return;
-    if (refocused && (context.dirtyAt || !context.watch)) context.catchUp = true;
-    if (!active || this.loading || this.busy) return;
+    if (!context || !this.current(context)) {
+      this.refresh(cx);
+      return;
+    }
+    if (this.loading || this.busy) return;
     const now = Date.now();
-    const pollAt = context.pollAt + (backoffMultiplier() - 1) * 10000;
-    const due = context.retryAt
-      ? now >= context.retryAt
-      : context.catchUp || (context.dirtyAt && now >= context.watchAt) || now >= pollAt;
-    if (due) this.refresh(cx);
+    const pollAt = Math.max(context.pollAt, isWindowActive() ? 0 : (context.lastStatus ?? 0) + 12000);
+    const watchDue = context.dirtyAt && !context.watch?.debounce && now >= context.watchAt;
+    if (context.catchUp || watchDue || (!context.watch?.debounce && now >= pollAt)) {
+      this.refresh(cx, context.force);
+    }
   }
 
   watch(root, context, cx) {
     if (context.on || context.watch?.root === root || !this.isPanelVisible() || !isWindowVisible()) return;
     this.cancelWatch(context);
-    const watch = { root };
+    const watch = { root, pending: watchFolder(root) };
     context.watch = watch;
     cx.spawn(async (cx) => {
       try {
         while (this.context === context && context.watch === watch) {
           if (!this.isPanelVisible() || !isWindowVisible()) break;
-          watch.pending = watchFolder(root);
           const paths = await watch.pending;
           watch.pending = null;
           if (!paths.length || context.watch !== watch || !this.isPanelVisible() || !isWindowVisible()) break;
-          if (isOnlyNoisyPaths(paths, root)) {
-            await cx.sleep(Math.round(500 * backoffMultiplier()));
-            continue;
-          }
+          watch.pending = watchFolder(root);
+          if (isOnlyNoisyPaths(paths, root)) continue;
           if (!this.current(context)) break;
           context.dirtyAt = Date.now() + 1;
-          this.refreshIfDue(cx);
-          await cx.sleep(Math.round(450 * backoffMultiplier()));
+          const debounce = {};
+          watch.debounce = debounce;
+          cx.timer.after(isWindowActive() ? 120 : 450, (cx) => {
+            if (context.watch !== watch || watch.debounce !== debounce) return;
+            watch.debounce = null;
+            this.refreshIfDue(cx);
+          });
         }
       } catch {} finally {
-        if (context.watch === watch) context.watch = null;
+        if (context.watch === watch) this.cancelWatch(context);
       }
     });
   }
@@ -318,28 +276,23 @@ export default class PlusChanges extends View {
     const next = JSON.stringify(loc);
     const visiting = next !== this.context?.key;
     if (visiting) {
-      this.cancelWatch(this.context);
+      const previous = this.context;
+      if (previous) {
+        this.cancelWatch(previous);
+        const snapshot = Object.fromEntries(Object.keys(EMPTY_SNAPSHOT).map((field) => [field, this[field]]));
+        lruSet(this.saved, previous.key, snapshot, 10);
+      }
+      const saved = this.saved.get(next);
+      if (saved) lruSet(this.saved, next, saved, 10);
+      Object.assign(this, saved ?? EMPTY_SNAPSHOT);
       this.context = { key: next, on, spaceId, dirtyAt: 0 };
-      this.root = null;
-      this.staged = [];
-      this.unstaged = [];
-      this.open = null;
-      this.branch = "";
+      this.on = on;
       this.fileRowLimit = 120;
-      this.setLines([]);
-      this.graphCommits = [];
-      this.graphLayout = [];
-      this.selectedCommit = null;
-      this.commitFiles = [];
-      this.selectedCommitFile = null;
-      this.commitDiffRows = [];
-      this.commitDiffTruncated = false;
       this.message = "";
       this.input.set_value("");
       this.error = null;
       this.note = null;
       this.closed = false;
-      this.limited = false;
       this.loading = false;
       this.loadingGraph = false;
     }
@@ -355,7 +308,6 @@ export default class PlusChanges extends View {
     if (!cwd) {
       context.catchUp = false;
       context.dirtyAt = 0;
-      context.retryAt = 0;
       context.pollAt = now + 10000;
       return;
     }
@@ -363,96 +315,50 @@ export default class PlusChanges extends View {
       if (force) {
         context.catchUp = true;
         context.dirtyAt = now + 1;
+        context.force = true;
       }
       return;
     }
-    if (force || (context.catchUp && !context.dirtyAt)) context.dirtyAt = now + 1;
     const request = {
-      after: visiting ? now + 1 : context.dirtyAt || (context.lastStatus ?? -1) + 1,
-      visiting: visiting || force,
+      after: context.dirtyAt || (visiting || context.catchUp ? now : (context.lastStatus ?? -1) + 1),
       urgent: force || visiting || context.catchUp,
     };
-    const canRefresh = () => this.current(context) && visible() && (force || visiting || isWindowActive());
+    const canRefresh = () => this.current(context) && visible();
     context.catchUp = false;
-    context.retryAt = 0;
+    context.force = false;
     context.pollAt = context.watchAt = now + 10000;
     this.loading = true;
     cx.spawn(async (cx) => {
       try {
         if (!canRefresh()) return;
-        if (context.gitRoot === undefined) {
-          const top = await exec("git", [...READ, "rev-parse", "--show-toplevel"], { cwd, on, timeout: 6000 });
-          if (!this.current(context)) return;
-          context.gitRoot = top.code === 0 ? top.stdout.trim() : /not a git repository/i.test(top.stderr) ? null : undefined;
-          if (context.gitRoot === undefined) throw new Error(top.stderr || top.stdout);
-        }
+        const root = await resolveGitRoot(cwd, on, { force });
         if (!canRefresh()) return;
-        const root = context.gitRoot;
+        if (this.root && this.root !== root) {
+          this.cancelWatch(context);
+          Object.assign(this, EMPTY_SNAPSHOT);
+        }
         if (!root) {
-          this.root = null;
-          this.staged = [];
-          this.unstaged = [];
-          this.setLines([]);
-          this.open = null;
-          this.branch = "";
-          this.graphCommits = [];
-          this.graphLayout = [];
-          this.selectedCommit = null;
-          this.commitFiles = [];
-          this.selectedCommitFile = null;
-          this.commitDiffRows = [];
-          this.commitDiffTruncated = false;
+          context.dirtyAt = 0;
           this.error = { zh: "当前目录不是 Git 仓库", en: "Current directory is not a Git repository" };
           this.updateSharedCount(spaceId, 0);
           return;
         }
-        const git = (args) => exec("git", [...READ, ...args], { cwd: root, on, timeout: 10000 });
+        const git = (args) => exec("git", [...GIT_DIFF_READ, ...args], { cwd: root, on, timeout: 10000 });
         this.watch(root, context, cx);
-        const scan = await repoStatus(root, on, request, cx, () => this.context === context, canRefresh);
-        if (!scan) return;
-        const { status, started, pollAt, watchAt } = scan;
+        const scan = await getRepoStatus(root, on, { after: request.after, urgent: request.urgent || context.dirtyAt > 0, force });
+        if (!canRefresh()) return;
+        const { parsed, started, pollAt, watchAt } = scan;
         context.pollAt = pollAt;
         context.watchAt = watchAt;
-        if (scan.skipped) {
-          context.retryAt = pollAt;
-          return;
-        }
+        if (scan.skipped) return;
         context.lastStatus = started;
         if (context.dirtyAt <= started) context.dirtyAt = 0;
-        if (scan.error) throw scan.error;
-        if (status.code !== 0) throw new Error(status.stderr);
-        if (request.urgent && request.after > started) context.catchUp = true;
-
-        const br = await git(["symbolic-ref", "--short", "-q", "HEAD"]).catch(() => null);
-        if (!canRefresh()) return;
-        const branchName = br?.code === 0 ? br.stdout.trim() : "HEAD";
-
-        const tokens = status.stdout.split("\0");
-        const parsedEntries = [];
-        for (let i = 0; i < tokens.length; i++) {
-          const entry = tokens[i];
-          if (!entry) continue;
-          const xy = entry.slice(0, 2);
-          const path = entry.slice(3);
-          if (xy[0] === "R" || xy[0] === "C" || xy[1] === "R" || xy[1] === "C") i++;
-          parsedEntries.push({ xy, path });
-        }
-        const shown = parsedEntries.slice(0, 1000);
-        let stagedStats = {};
-        let unstagedStats = {};
-        if (shown.some((entry) => entry.xy !== "??")) {
-          const [stagedRes, unstagedRes] = await Promise.all([
-            git(["diff", "--cached", "--numstat", "-z", "--no-renames"]),
-            git(["diff", "--numstat", "-z", "--no-renames"]),
-          ]);
-          if (stagedRes.code === 0) stagedStats = parseNumstat(stagedRes.stdout);
-          if (unstagedRes.code === 0) unstagedStats = parseNumstat(unstagedRes.stdout);
-        }
+        if (!scan.ok) throw scan.error ?? new Error(scan.stderr || `Git status failed (${scan.code})`);
 
         const staged = [];
         const unstaged = [];
         const uniquePaths = new Set();
-        for (const { xy, path } of shown) {
+        for (const { xy, path } of parsed.entries.slice(0, 1000)) {
           uniquePaths.add(path);
           const x = xy[0];
           const y = xy[1];
@@ -461,22 +367,22 @@ export default class PlusChanges extends View {
             continue;
           }
           if (x !== " " && x !== "?") {
-            const st = stagedStats[path] ?? { add: 0, del: 0, binary: false };
-            staged.push({ path, status: x, fresh: false, ...st });
+            staged.push({ path, status: x, fresh: false, add: 0, del: 0, binary: false });
           }
           if (y !== " ") {
-            const st = unstagedStats[path] ?? { add: 0, del: 0, binary: false };
-            unstaged.push({ path, status: y, fresh: false, ...st });
+            unstaged.push({ path, status: y, fresh: false, add: 0, del: 0, binary: false });
           }
         }
 
-        if (!canRefresh()) return;
         this.root = root;
         this.on = on;
+        const branchName = parsed.branch || "HEAD";
+        if (this.branch !== branchName) this.graphHeadOid = "";
         this.branch = branchName;
+        this.headOid = parsed.oid || "";
         this.staged = staged;
         this.unstaged = unstaged;
-        this.limited = parsedEntries.length > 1000;
+        this.limited = parsed.entries.length > 1000;
         this.error = null;
         this.updateSharedCount(spaceId, uniquePaths.size);
 
@@ -491,22 +397,36 @@ export default class PlusChanges extends View {
           if (unstaged.length) this.open = { path: unstaged[0].path, section: "unstaged" };
           else if (staged.length) this.open = { path: staged[0].path, section: "staged" };
         }
-        if (this.open) {
-          try {
-            await this.load(this.open.path, this.open.section, context);
-          } catch {
-            if (this.current(context)) {
+        cx.notify();
+
+        const open = this.open;
+        const [stagedRes, unstagedRes] = await Promise.all([
+          staged.length ? git(["diff", "--cached", "--numstat", "-z", "--no-renames"]).catch(() => null) : null,
+          unstaged.some((f) => !f.fresh) ? git(["diff", "--numstat", "-z", "--no-renames"]).catch(() => null) : null,
+          open && this.load(open.path, open.section, context).catch(() => {
+            if (this.current(context) && this.open === open) {
               this.setLines([tr("无法预览差异（文件过大或无法读取）", "Unable to preview diff (file too large or unreadable)")]);
             }
-          }
+          }),
+        ]);
+        if (!this.current(context)) return;
+        for (const [files, res] of [[staged, stagedRes], [unstaged, unstagedRes]]) {
+          if (res?.code !== 0) continue;
+          const stats = parseNumstat(res.stdout);
+          for (const file of files) if (!file.fresh && stats[file.path]) Object.assign(file, stats[file.path]);
         }
-        if (canRefresh() && (this.mode === "graph" || this.requestedSidebarCommitSha)) {
+        cx.notify();
+        if (canRefresh() && (this.mode === "graph" || this.requestedSidebarCommitSha) &&
+            (force || this.requestedSidebarCommitSha || this.graphHeadOid !== this.headOid || !this.graphCommits.length)) {
           await this.loadGraph(context);
         }
       } catch (e) {
         if (this.current(context)) this.error = String(e);
       } finally {
         if (this.context === context) this.loading = false;
+        if (canRefresh() && (context.dirtyAt > 0 || context.catchUp)) {
+          cx.timer.after(80, (cx) => this.refreshIfDue(cx));
+        }
         cx.notify();
       }
     });
@@ -514,10 +434,13 @@ export default class PlusChanges extends View {
 
   async loadGraph(context) {
     if (!this.root || !this.current(context) || !this.isPanelVisible() || !isWindowVisible()) return;
+    const { root, on, headOid } = this;
+    const request = {};
+    context.graphRequest = request;
     this.loadingGraph = true;
     try {
       const args = [
-        ...READ,
+        ...GIT_DIFF_READ,
         "log",
         ...(this.graphAllBranches ? ["--all"] : []),
         "--topo-order",
@@ -526,8 +449,8 @@ export default class PlusChanges extends View {
         "--format=%H%x09%h%x09%P%x09%D%x09%an%x09%cr%x09%s",
         ...(this.historyPath && this.historyPath !== "." ? ["--", this.historyPath] : []),
       ];
-      const r = await exec("git", args, { cwd: this.root, on: this.on, timeout: 10000 }).catch(() => null);
-      if (!this.current(context)) return;
+      const r = await exec("git", args, { cwd: root, on, timeout: 10000 }).catch(() => null);
+      if (!this.current(context) || this.root !== root || context.graphRequest !== request) return;
       if (!r || r.code !== 0) {
         this.graphCommits = [];
         this.graphLayout = [];
@@ -539,6 +462,7 @@ export default class PlusChanges extends View {
         return;
       }
       const commits = parseGitGraphLog(r.stdout);
+      this.graphHeadOid = headOid;
       this.graphCommits = commits;
       this.graphLayout = layoutGitGraph(commits);
       if (this.requestedSidebarCommitSha) {
@@ -559,27 +483,35 @@ export default class PlusChanges extends View {
         this.commitDiffTruncated = false;
       }
     } finally {
-      if (this.current(context)) this.loadingGraph = false;
+      if (this.context === context && context.graphRequest === request) this.loadingGraph = false;
     }
   }
 
   async loadCommitFiles(sha, context) {
     if (!this.root || !sha || !this.current(context) || !this.isPanelVisible() || !isWindowVisible()) return;
-    const git = (args) => exec("git", [...READ, ...args], { cwd: this.root, on: this.on, timeout: 10000 });
-    const [ns, st] = await Promise.all([
-      git(["diff-tree", "--no-commit-id", "--numstat", "-z", "-r", "--root", sha]),
-      git(["diff-tree", "--no-commit-id", "--name-status", "-z", "-r", "--root", sha]),
-    ]);
-    if (!this.current(context)) return;
-    const stats = ns.code === 0 ? parseNumstat(ns.stdout) : {};
-    const toks = st.code === 0 ? st.stdout.split("\0").filter(Boolean) : [];
-    const files = [];
-    for (let i = 0; i + 1 < toks.length; i += 2) {
-      const code = toks[i][0] || "M";
-      const path = toks[i + 1];
-      const s = stats[path] ?? { add: 0, del: 0, binary: false };
-      files.push({ path, status: code, fresh: false, ...s });
+    const { root, on } = this;
+    const key = `${root}|${sha}`;
+    let files = this.commitFilesCache.get(key);
+    if (files) {
+      lruSet(this.commitFilesCache, key, files, 30);
+    } else {
+      const git = (args) => exec("git", [...GIT_DIFF_READ, ...args], { cwd: root, on, timeout: 10000 });
+      const [ns, st] = await Promise.all([
+        git(["diff-tree", "--no-commit-id", "--numstat", "-z", "-r", "--root", sha]),
+        git(["diff-tree", "--no-commit-id", "--name-status", "-z", "-r", "--root", sha]),
+      ]);
+      const stats = ns.code === 0 ? parseNumstat(ns.stdout) : Object.create(null);
+      const toks = st.code === 0 ? st.stdout.split("\0").filter(Boolean) : [];
+      files = [];
+      for (let i = 0; i + 1 < toks.length; i += 2) {
+        const code = toks[i][0] || "M";
+        const path = toks[i + 1];
+        const s = stats[toSlash(path)] ?? { add: 0, del: 0, binary: false };
+        files.push({ path, status: code, fresh: false, ...s });
+      }
+      if (ns.code === 0 && st.code === 0) lruSet(this.commitFilesCache, key, files, 30);
     }
+    if (!this.current(context) || this.root !== root || this.selectedCommit?.sha !== sha) return;
     this.commitFiles = files;
     if (!this.selectedCommitFile || !files.some((f) => f.path === this.selectedCommitFile)) {
       this.selectedCommitFile = files[0]?.path ?? null;
@@ -595,23 +527,34 @@ export default class PlusChanges extends View {
 
   async loadCommitFileDiff(sha, fileObj, context) {
     if (!this.root || !sha || !fileObj || !this.current(context) || !this.isPanelVisible() || !isWindowVisible()) return;
+    const { root, on } = this;
+    const { path } = fileObj;
+    const key = `${root}|${sha}|${path}`;
+    const current = () => this.current(context) && this.root === root &&
+      this.selectedCommit?.sha === sha && this.selectedCommitFile === path;
     try {
-      const args = [...READ, "diff-tree", "--no-commit-id", "-p", "--root", "--no-ext-diff", "--no-textconv", "--no-color", sha, "--", fileObj.path];
-      const r = await exec("git", args, { cwd: this.root, on: this.on, timeout: 10000 });
-      if (!this.current(context) || this.selectedCommit?.sha !== sha || this.selectedCommitFile !== fileObj.path) return;
-      if (r.code !== 0) throw new Error(r.stderr || r.stdout);
-      const all = r.stdout.replace(/\n$/, "").split("\n");
-      const first = all.findIndex((l) => l.startsWith("@@"));
-      const lines =
-        first < 0
-          ? [fileObj.binary ? tr("二进制文件已更改", "Binary file changed") : tr("无文本差异", "No text diff")]
-          : all.slice(first);
-      this.commitDiffTruncated = lines.length > 200;
-      this.commitDiffRows = diffRows(
-        lines.slice(0, 200).map((line) => (line.length > 2000 ? line.slice(0, 2000) + "…" : line)),
-      );
+      let preview = this.commitDiffCache.get(key);
+      if (!preview) {
+        const args = [...GIT_DIFF_READ, "diff-tree", "--no-commit-id", "-p", "--root", "--no-ext-diff", "--no-textconv", "--no-color", sha, "--", path];
+        const r = await exec("git", args, { cwd: root, on, timeout: 10000 });
+        if (r.code !== 0) throw new Error(r.stderr || r.stdout);
+        const all = r.stdout.replace(/\n$/, "").split("\n");
+        const first = all.findIndex((l) => l.startsWith("@@"));
+        preview = {
+          rows: first < 0 ? null : diffRows(
+            all.slice(first, first + 200).map((line) => (line.length > 2000 ? line.slice(0, 2000) + "…" : line)),
+          ),
+          truncated: first >= 0 && all.length - first > 200,
+        };
+      }
+      lruSet(this.commitDiffCache, key, preview, 30);
+      if (!current()) return;
+      this.commitDiffTruncated = preview.truncated;
+      this.commitDiffRows = preview.rows ?? diffRows([
+        fileObj.binary ? tr("二进制文件已更改", "Binary file changed") : tr("无文本差异", "No text diff"),
+      ]);
     } catch (e) {
-      if (this.current(context)) {
+      if (current()) {
         this.commitDiffTruncated = false;
         this.commitDiffRows = diffRows([
           tr(`无法预览差异：${e.message ?? e}`, `Failed to preview diff: ${e.message ?? e}`),
@@ -641,17 +584,18 @@ export default class PlusChanges extends View {
         ];
       }
     } else {
-      const args = [...READ, "diff", ...(section === "staged" ? ["--cached"] : []), "--no-ext-diff", "--no-textconv", "--no-color", "--", path];
+      const args = [...GIT_DIFF_READ, "diff", ...(section === "staged" ? ["--cached"] : []), "--no-ext-diff", "--no-textconv", "--no-color", "--", path];
       const r = await exec("git", args, { cwd: root, on, timeout: 10000 });
       if (r.code !== 0) throw new Error(r.stderr);
       const all = r.stdout.replace(/\n$/, "").split("\n");
       const first = all.findIndex((l) => l.startsWith("@@"));
+      const binary = file.binary || all.some((line) => line.startsWith("Binary files "));
       lines =
         first < 0
-          ? [file.binary ? tr("二进制文件已更改", "Binary file changed") : tr("无文本差异", "No text diff")]
+          ? [binary ? tr("二进制文件已更改", "Binary file changed") : tr("无文本差异", "No text diff")]
           : all.slice(first);
     }
-    if (this.current(context) && this.open?.path === path && this.open?.section === section) {
+    if (this.current(context) && this.root === root && this.open?.path === path && this.open?.section === section) {
       this.setLines(
         lines.slice(0, 1500).map((line) => (line.length > 4000 ? line.slice(0, 4000) + tr("…（单行过长已截断）", "… (line truncated)") : line)),
       );
@@ -685,6 +629,15 @@ export default class PlusChanges extends View {
     cx.notify();
   }
 
+  refreshAfterGitOp(root, on, cx) {
+    invalidateRepoStatus(root, on);
+    bumpGitState();
+    this.lastBumpAt = shared("plus.git.bump");
+    this.busy = false;
+    this.refresh(cx, true);
+    cx.notify();
+  }
+
   runGitOp(args, cx) {
     if (!this.root || this.busy) return;
     const root = this.root;
@@ -700,9 +653,7 @@ export default class PlusChanges extends View {
       } catch (e) {
         if (this.current(context)) this.note = String(e.message ?? e);
       } finally {
-        this.busy = false;
-        this.refresh(cx, true);
-        cx.notify();
+        this.refreshAfterGitOp(root, on, cx);
       }
     });
   }
@@ -734,9 +685,7 @@ export default class PlusChanges extends View {
       } catch (e) {
         if (this.current(context)) this.note = { zh: `丢弃失败：${e.message ?? e}`, en: `Discard failed: ${e.message ?? e}` };
       } finally {
-        this.busy = false;
-        this.refresh(cx, true);
-        cx.notify();
+        this.refreshAfterGitOp(root, on, cx);
       }
     });
   }
@@ -761,14 +710,11 @@ export default class PlusChanges extends View {
           this.message = "";
           this.input.set_value("");
           notify({ title: tr("Git 提交成功", "Git commit succeeded"), body: message, level: "success", timeout: 2500 });
-          await this.loadGraph(context).catch(() => {});
         }
       } catch (e) {
         if (this.current(context)) this.note = { zh: `提交失败：${e}`, en: `Commit failed: ${e}` };
       } finally {
-        this.busy = false;
-        this.refresh(cx, true);
-        cx.notify();
+        this.refreshAfterGitOp(root, on, cx);
       }
     });
     cx.notify();
@@ -1644,9 +1590,16 @@ export default class PlusChanges extends View {
     if (bumped) this.lastBumpAt = bumpAt;
 
     const visiting = key() !== this.context?.key;
-    if (visible && (becameVisible || bumped)) this.refresh(cx, true);
-    else if (visiting) this.refresh(cx);
-    else if (visible) this.refreshIfDue(cx);
+    if (visiting) this.refresh(cx);
+    if (bumped && this.context) {
+      this.context.catchUp = true;
+      this.context.dirtyAt = Math.max(this.context.dirtyAt, bumpAt + 1);
+      this.graphHeadOid = "";
+    }
+    if (visible && this.context) {
+      if (becameVisible && !visiting) this.context.catchUp = true;
+      this.refreshIfDue(cx);
+    }
 
     const sideReq = shared("plus.git.sidebar");
     if (visible && sideReq?.at && sideReq.at !== this.lastSidebarReqAt && (!sideReq.spaceId || sideReq.spaceId === this.context?.spaceId)) {
@@ -1776,7 +1729,7 @@ export default class PlusChanges extends View {
               .child(
                 segBtn("chg-mode-gr", tr("提交树", "Graph"), this.mode === "graph", (_e, cx) => {
                   this.mode = "graph";
-                  if (this.root && this.context && this.graphLayout.length === 0) {
+                  if (this.root && this.context && (this.graphLayout.length === 0 || this.graphHeadOid !== this.headOid)) {
                     const context = this.context;
                     cx.spawn(async (cx) => {
                       await this.loadGraph(context).catch(() => {});

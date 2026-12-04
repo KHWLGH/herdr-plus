@@ -56,9 +56,9 @@ function reapStaleSlots(st, now) {
 function currentLimit(st, priority) {
   const lvl = pressureLevelFromScore(st.score, Date.now(), st.highUntil);
   if (priority === "high") return 6;
-  if (lvl >= 2) return 1;
-  if (lvl >= 1) return 2;
-  return 3;
+  if (lvl >= 2) return 2;
+  if (lvl >= 1) return 3;
+  return 4;
 }
 
 function drainQueue(st) {
@@ -115,9 +115,9 @@ export function recordTimerTick(id, expectedMs) {
   // Ignore huge gaps caused by OS sleep/hibernate/background suspension
   if (elapsed > 30000) return;
   const lag = elapsed - expectedMs;
-  if (lag > Math.max(900, expectedMs * 1.5)) {
-    st.score = Math.min(100, st.score + Math.min(30, lag / 120));
-    if (lag > 2500) st.highUntil = Math.max(st.highUntil, now + 12000);
+  if (lag > Math.max(1500, expectedMs * 2)) {
+    st.score = Math.min(100, st.score + Math.min(20, lag / 180));
+    if (lag > 4000) st.highUntil = Math.max(st.highUntil, now + 8000);
   }
 }
 
@@ -126,17 +126,17 @@ export function recordExecDuration(durationMs, { failed = false, timedOut = fals
   const now = Date.now();
   decayScore(st, now);
   if (timedOut) {
-    st.score = Math.min(100, st.score + 40);
-    st.highUntil = Math.max(st.highUntil, now + 15000);
+    st.score = Math.min(100, st.score + 30);
+    st.highUntil = Math.max(st.highUntil, now + 10000);
     return;
   }
-  if (durationMs >= 3000) {
-    st.score = Math.min(100, st.score + 28);
-    st.highUntil = Math.max(st.highUntil, now + 10000);
-  } else if (durationMs >= 1200) {
-    st.score = Math.min(100, st.score + 12);
-  } else if (durationMs < 350 && !failed && st.score > 0) {
-    st.score = Math.max(0, st.score - 6);
+  if (durationMs >= 4500) {
+    st.score = Math.min(100, st.score + 25);
+    st.highUntil = Math.max(st.highUntil, now + 8000);
+  } else if (durationMs >= 2500) {
+    st.score = Math.min(100, st.score + 14);
+  } else if (durationMs < 400 && !failed && st.score > 0) {
+    st.score = Math.max(0, st.score - 8);
   }
 }
 
@@ -149,8 +149,8 @@ export function pressureLevel() {
 
 export function backoffMultiplier() {
   const lvl = pressureLevel();
-  if (lvl >= 2) return 5;
-  if (lvl >= 1) return 2.5;
+  if (lvl >= 2) return 2.5;
+  if (lvl >= 1) return 1.5;
   return 1;
 }
 

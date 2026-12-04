@@ -1,3 +1,4 @@
+import * as fs from "fs/promises";
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { spaces, panes, focused, exec, watchFolder, theme, checking, openOverlay, shared, notify, props } from "herdr";
@@ -7,6 +8,7 @@ import {
   effectiveSpaceFolder,
   execPwsh,
   isWindowsExec,
+  isWslMode,
   joinPath,
   openDiffTab,
   openInExplorer,
@@ -28,62 +30,7 @@ import {
   recordTimerTick,
   withBgSlot,
 } from "./shared/perf-guard.js";
-
-const scans = (globalThis[Symbol.for("herdr.plus.repoStatus.v2")] ??= new Map());
-const GIT_READ = ["--no-optional-locks", "-c", "core.fsmonitor=false"];
-
-async function repoStatus(root, on, { after, visiting, urgent }, cx, isCurrent, canRefresh) {
-  const repo = JSON.stringify([on, root]);
-  const now = Date.now();
-  for (const [k, scan] of scans) {
-    if (scan.pollAt <= now || (!scan.pollAt && scan.task.is_done())) scans.delete(k);
-  }
-  while (canRefresh()) {
-    let scan = scans.get(repo);
-    const pending = scan && !scan.pollAt && !scan.task.is_done();
-    const reusable =
-      scan?.status?.code === 0 &&
-      Date.now() < scan.pollAt &&
-      (scan.started >= after || (!urgent && Date.now() < scan.watchAt));
-    if (!reusable && (!pending || (visiting && scan.started !== undefined && scan.started < after))) {
-      const next = {};
-      next.task = cx.spawn(async (cx) => {
-        await cx.sleep(25);
-        if (!canRefresh()) return;
-        try {
-          const res = await withBgSlot(() => {
-            if (!canRefresh()) return null;
-            next.started = Date.now();
-            return exec(
-              "git",
-              [...GIT_READ, "status", "--porcelain=v1", "-z", "--no-renames", "--ignored=matching", "--untracked-files=all"],
-              { cwd: root, on, timeout: 10000 },
-            );
-          }, { priority: urgent ? "normal" : "low", maxHoldMs: 12000, label: "files.status" });
-          next.skipped = res.skipped || res.value === null;
-          next.status = res.value;
-        } catch (error) {
-          next.error = error;
-        } finally {
-          const finished = Date.now();
-          const duration = finished - (next.started ?? finished);
-          const delay = duration < 500 ? 0 : Math.min(60000, 5 * duration);
-          const mult = backoffMultiplier();
-          next.pollAt = finished + Math.round((next.skipped ? 5000 : Math.max(10000, delay)) * mult);
-          next.watchAt = next.skipped ? next.pollAt : finished + Math.round(Math.max(delay * mult, (mult - 1) * 500));
-          if (next.status?.code !== 0 && scans.get(repo) === next) scans.delete(repo);
-        }
-      });
-      scans.set(repo, next);
-      scan = next;
-    }
-    while (!scan.pollAt && !scan.task.is_done() && isCurrent()) await cx.sleep(150);
-    if (!canRefresh()) return null;
-    if (!scan.pollAt) continue;
-    return scan;
-  }
-  return null;
-}
+import { resolveGitRoot, getRepoStatus, invalidateRepoStatus } from "./shared/git-cache.js";
 
 function location() {
   const sp = spaces();
@@ -99,6 +46,10 @@ function location() {
 const key = () => JSON.stringify(location());
 const PER_FOLDER = 500;
 const TOTAL = 5000;
+const INDEX_LIMIT = 3000;
+const INDEX_PRUNED_DIRS = new Set([".git", "node_modules", "target", "dist", "build", ".venv", "__pycache__", ".next", ".cache"]);
+const ADMIN_BASE = "http://127.0.0.1:17502";
+let daemonFsDeadUntil = 0;
 const WINDOWS_FILE_INDEX = String.raw`
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $root = [IO.DirectoryInfo]::new((Get-Location).ProviderPath)
@@ -132,7 +83,57 @@ const MARK_TIPS = {
 };
 const COLOR_PRIO = { ansi1: 4, blocked: 3, ansi4: 2, ansi2: 1 };
 
-async function directory(path, on) {
+async function daemonFs(route, path, limit, timeout, cx) {
+  if (Date.now() < daemonFsDeadUntil) return null;
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  let timer;
+  try {
+    let res;
+    try {
+      const url = `${ADMIN_BASE}/api/fs/${route}?path=${encodeURIComponent(path)}&limit=${limit}`;
+      const deadline = new Promise((resolve) => {
+        timer = cx.timer.after(timeout, () => {
+          resolve(null);
+          controller?.abort();
+        });
+      });
+      res = await Promise.race([fetch(url, controller ? { signal: controller.signal } : undefined), deadline]);
+    } catch {}
+    if (!res) {
+      daemonFsDeadUntil = Date.now() + 12000;
+      return null;
+    }
+    if (route === "dir" && (res.status === 400 || res.status === 404)) {
+      const data = await res.json().catch(() => null);
+      throw new Error(data?.error || tr("无法读取该目录", "Unable to read directory"));
+    }
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => null);
+    return data?.ok ? data : null;
+  } finally {
+    timer?.cancel();
+  }
+}
+
+async function directory(path, on, cx) {
+  const windows = isWindowsExec(on);
+  if (!on && !isWslMode()) {
+    const localPath = windows ? toNativePath(path) : path;
+    try {
+      const dirents = await fs.readdir(localPath, { withFileTypes: true });
+      const entries = [];
+      for (const d of dirents) {
+        if (d.name === ".git") continue;
+        entries.push({ name: d.name, dir: d.isDirectory() });
+        if (entries.length === PER_FOLDER + 1) break;
+      }
+      return entries;
+    } catch {
+      const data = await daemonFs("dir", localPath, PER_FOLDER + 1, 1500, cx);
+      if (data) return data.entries;
+    }
+  }
+
   const windowsPowershellDir = async () => {
     const r = await execPwsh(
       [
@@ -149,7 +150,7 @@ async function directory(path, on) {
     return Array.isArray(result) ? result : [result];
   };
 
-  if (isWindowsExec(on)) {
+  if (windows) {
     const r = await exec(
       "cmd",
       ["/d", "/c", "chcp 65001>nul & dir /b /ad . 2>nul & echo //FILES//& dir /b /a-d . 2>nul & exit /b 0"],
@@ -188,6 +189,34 @@ async function directory(path, on) {
   return out;
 }
 
+async function nativeFileIndex(root, windows) {
+  const files = [];
+  const dirs = [""];
+  const rootPrefix = root.endsWith("/") ? root : `${root}/`;
+  for (let i = 0; i < dirs.length; i++) {
+    const rel = dirs[i];
+    const path = rel ? `${rootPrefix}${rel}` : root;
+    let entries;
+    try {
+      entries = await fs.readdir(windows ? toNativePath(path) : path, { withFileTypes: true });
+    } catch (e) {
+      if (!rel) throw e;
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.name === ".git") continue;
+      const child = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (!INDEX_PRUNED_DIRS.has(entry.name)) dirs.push(child);
+      } else {
+        files.push(child);
+        if (files.length === INDEX_LIMIT) return files;
+      }
+    }
+  }
+  return files;
+}
+
 function fuzzyScore(text, query) {
   const t = text.toLowerCase();
   const q = query.toLowerCase();
@@ -218,6 +247,7 @@ export default class PlusFiles extends View {
     this.ignoredFiles = new Set();
     this.gitRoot = null;
     this.allFiles = null;
+    this.allFilesDirty = false;
     this.indexing = false;
     this.query = "";
     this.onlyChanges = false;
@@ -258,7 +288,7 @@ export default class PlusFiles extends View {
       if (this.searchInput !== input) return;
       this.query = input.value().trim();
       this.rowLimit = 400;
-      if (this.query && !this.allFiles && !this.indexing) this.loadAllFiles(cx);
+      if (this.query && (!this.allFiles || this.allFilesDirty) && !this.indexing) this.loadAllFiles(cx);
       cx.notify();
     });
     input.on("focus", () => {
@@ -279,6 +309,11 @@ export default class PlusFiles extends View {
     const { pending } = context.watch;
     context.watch = null;
     pending?.cancel();
+  }
+
+  close() {
+    this.cancelWatch(this.context);
+    this.context = null;
   }
 
   saveSnapshot() {
@@ -311,19 +346,19 @@ export default class PlusFiles extends View {
     this.windowActive = active;
     if (!context) return;
     if (refocused && (context.dirtyAt || !context.watch)) context.catchUp = true;
-    if (!active || this.loading) return;
+    if (this.loading) return;
     const now = Date.now();
-    const pollAt = context.pollAt + (backoffMultiplier() - 1) * 10000;
+    const pollAt = context.pollAt + (backoffMultiplier() - 1) * 10000 + (active ? 0 : 6000);
     const due = context.retryAt
       ? now >= context.retryAt
-      : context.catchUp || (context.dirtyAt && now >= context.watchAt) || now >= pollAt;
+      : context.catchUp || (context.dirtyAt && !context.watch?.timerPending) || now >= pollAt;
     if (due) this.refresh(cx);
   }
 
   watch(root, context, cx) {
     if (context.on || context.watch?.root === root || !this.isPanelVisible() || !isWindowVisible()) return;
     this.cancelWatch(context);
-    const watch = { root };
+    const watch = { root, timerPending: false };
     context.watch = watch;
     cx.spawn(async (cx) => {
       try {
@@ -333,15 +368,17 @@ export default class PlusFiles extends View {
           const paths = await watch.pending;
           watch.pending = null;
           if (!paths.length || context.watch !== watch || !this.isPanelVisible() || !isWindowVisible()) break;
-          if (isOnlyNoisyPaths(paths, root)) {
-            await cx.sleep(Math.round(500 * backoffMultiplier()));
-            continue;
-          }
+          if (isOnlyNoisyPaths(paths, root)) continue;
           if (!this.current(context)) break;
           context.dirtyAt = Date.now() + 1;
-          this.allFiles = null;
-          this.refreshIfDue(cx);
-          await cx.sleep(Math.round(450 * backoffMultiplier()));
+          this.allFilesDirty = true;
+          if (!watch.timerPending) {
+            watch.timerPending = true;
+            cx.timer.after(isWindowActive() ? 120 : 450, (cx) => {
+              watch.timerPending = false;
+              if (this.current(context) && context.watch === watch) this.refreshIfDue(cx);
+            });
+          }
         }
       } catch {} finally {
         if (context.watch === watch) context.watch = null;
@@ -350,12 +387,12 @@ export default class PlusFiles extends View {
   }
 
   current(context) {
-    return this.context === context && key() === context.key;
+    return Boolean(context) && this.context === context && key() === context.key;
   }
 
-  async loadFolder(path, context) {
+  async loadFolder(path, context, cx) {
     const { on, cwd: root } = context;
-    const entries = await directory(path ? `${toSlash(root)}/${path}` : root, on);
+    const entries = await directory(path ? `${root.replace(/\/$/, "")}/${path}` : root, on, cx);
     if (!this.current(context) || (path && !this.folders.has(path))) return;
     const used = [...this.entries.entries()].filter(([p]) => p !== path).reduce((n, [, e]) => n + e.length, 0);
     this.entries.set(
@@ -367,38 +404,65 @@ export default class PlusFiles extends View {
     if (entries.length > PER_FOLDER || used + entries.length > TOTAL) this.limited = true;
   }
 
+  removeFolder(path) {
+    const prefix = `${path}/`;
+    for (const folder of this.folders) {
+      if (folder === path || folder.startsWith(prefix)) this.folders.delete(folder);
+    }
+    for (const folder of this.entries.keys()) {
+      if (folder === path || folder.startsWith(prefix)) this.entries.delete(folder);
+    }
+  }
+
   loadAllFiles(cx) {
     if (!this.root || this.indexing || !this.isPanelVisible() || !isWindowVisible()) return;
     const context = this.context;
+    if (!this.current(context) || Date.now() < context.indexRetryAt) return;
     const { cwd: root, on } = context;
+    this.allFilesDirty = false;
     this.indexing = true;
     cx.spawn(async (cx) => {
       try {
-        let list = [];
-        const g = await exec("git", ["ls-files", "-co", "--exclude-standard", "-z"], { cwd: root, on, timeout: 10000 }).catch(() => null);
+        const gitRoot = context.gitRoot === undefined ? await resolveGitRoot(root, on) : context.gitRoot;
         if (!this.current(context) || !this.isPanelVisible() || !isWindowVisible()) return;
-        if (g?.code === 0) {
-          list = g.stdout.split("\0").filter(Boolean).slice(0, 5000);
-        } else if (isWindowsExec(on)) {
+        const windows = isWindowsExec(on);
+        let list = null;
+        if (gitRoot) {
+          const g = await exec("git", ["--no-optional-locks", "ls-files", "-co", "--exclude-standard", "-z"], { cwd: root, on, timeout: 10000 }).catch(() => null);
+          if (g?.code === 0) list = g.stdout.split("\0").filter(Boolean).slice(0, TOTAL);
+        } else if (!on && !isWslMode()) {
+          try {
+            list = await nativeFileIndex(root, windows);
+          } catch {
+            const data = await daemonFs("index", windows ? toNativePath(root) : root, INDEX_LIMIT, 3500, cx);
+            list = data?.files ?? null;
+          }
+        }
+        if (!list && windows) {
           const r = await execPwsh(
             ["-NoProfile", "-Command", WINDOWS_FILE_INDEX],
             { cwd: toNativePath(root), timeout: 10000 },
           );
           if (r.code === 0) list = r.stdout.split(/\r?\n/).filter(Boolean).map(toSlash);
-        } else {
+        } else if (!list) {
           const r = await exec(
             "find",
             [".", "-maxdepth", "6", "-type", "f", "-not", "-path", "*/.git/*", "-not", "-path", "*/node_modules/*"],
             { cwd: root, on, timeout: 10000 },
           );
-          if (r.code === 0) list = r.stdout.split("\n").filter(Boolean).map((p) => p.replace(/^\.\//, "")).slice(0, 3000);
+          if (r.code === 0) list = r.stdout.split("\n").filter(Boolean).map((p) => p.replace(/^\.\//, "")).slice(0, INDEX_LIMIT);
         }
+        if (!this.current(context)) return;
+        if (!list) throw new Error("Unable to index files");
+        this.allFiles = list;
+        this.treeRev++;
+        this.saveSnapshot();
+      } catch {
         if (this.current(context)) {
-          this.allFiles = list;
-          this.treeRev++;
-          this.saveSnapshot();
+          this.allFilesDirty = true;
+          context.indexRetryAt = Date.now() + 5000;
         }
-      } catch {} finally {
+      } finally {
         if (this.context === context) this.indexing = false;
         cx.notify();
       }
@@ -428,6 +492,7 @@ export default class PlusFiles extends View {
       this.ignoredFiles = saved ? new Set(saved.ignoredFiles) : new Set();
       this.gitRoot = saved?.gitRoot ?? null;
       this.allFiles = saved?.allFiles ?? null;
+      this.allFilesDirty = Boolean(this.allFiles);
       this.indexing = false;
       this.error = null;
       this.limited = false;
@@ -441,7 +506,7 @@ export default class PlusFiles extends View {
     if (!visible()) {
       this.cancelWatch(context);
       context.catchUp = true;
-      context.pollAt = context.watchAt = now + 10000;
+      context.pollAt = now + 10000;
       return;
     }
     if (!cwd) {
@@ -460,14 +525,14 @@ export default class PlusFiles extends View {
     }
     if (force || (context.catchUp && !context.dirtyAt)) context.dirtyAt = now + 1;
     const request = {
-      after: visiting || force ? now + 1 : context.dirtyAt || (context.lastStatus ?? -1) + 1,
-      visiting: visiting || force,
+      after: visiting || force ? now : context.dirtyAt || (context.lastStatus ?? -1) + 1,
       urgent: force || visiting || context.catchUp,
     };
-    const canRefresh = () => this.current(context) && visible() && (force || visiting || isWindowActive());
+    const isFastLocal = !on && !isWslMode();
+    const canRefresh = () => this.current(context) && visible();
     context.catchUp = false;
     context.retryAt = 0;
-    context.pollAt = context.watchAt = now + 10000;
+    context.pollAt = now + 10000;
     this.loading = true;
     this.limited = false;
     cx.spawn(async (cx) => {
@@ -480,16 +545,26 @@ export default class PlusFiles extends View {
         const targets = ["", ...this.folders];
         let cursor = 0;
         let listingSkipped = false;
-        const workerCount = Math.min(backoffMultiplier() > 1 ? 1 : 2, targets.length);
+        const workerCount = Math.min(isFastLocal ? 8 : 2, targets.length);
         const results = await Promise.allSettled(
           Array.from({ length: workerCount }, async () => {
             while (!listingSkipped && cursor < targets.length && canRefresh()) {
               const p = targets[cursor++];
-              const res = await withBgSlot(
-                () => canRefresh() ? this.loadFolder(p, context) : null,
-                { priority: force || visiting ? "normal" : "low", maxHoldMs: 12000, label: "files.dirs" },
-              );
-              listingSkipped ||= res.skipped;
+              if (p && !this.folders.has(p)) continue;
+              try {
+                if (isFastLocal) {
+                  await this.loadFolder(p, context, cx);
+                } else {
+                  const res = await withBgSlot(
+                    () => canRefresh() ? this.loadFolder(p, context, cx) : null,
+                    { priority: force || visiting || dirtyAtListing ? "normal" : "low", maxHoldMs: 12000, label: "files.dirs" },
+                  );
+                  listingSkipped ||= res.skipped;
+                }
+              } catch (e) {
+                if (!p) throw e;
+                if (this.current(context)) this.removeFolder(p);
+              }
             }
           }),
         );
@@ -504,12 +579,11 @@ export default class PlusFiles extends View {
           return;
         }
 
-        // Phase 2: resolve gitRoot once per context and load status + ignored entries
-        if (context.gitRoot === undefined) {
-          const top = await exec("git", [...GIT_READ, "rev-parse", "--show-toplevel"], { cwd, on, timeout: 6000 }).catch(() => null);
+        // Phase 2: load shared Git status and ignored entries.
+        if (context.gitRoot === undefined || force) {
+          const gitRoot = await resolveGitRoot(cwd, on, { force });
           if (!canRefresh()) return;
-          if (top?.code === 0) context.gitRoot = toSlash(top.stdout.trim());
-          else if (/not a git repository/i.test(top?.stderr ?? "")) context.gitRoot = null;
+          context.gitRoot = gitRoot === null ? null : toSlash(gitRoot);
         }
         this.gitRoot = context.gitRoot ?? null;
 
@@ -525,97 +599,78 @@ export default class PlusFiles extends View {
           const gitRootLow = gitRoot.toLowerCase();
           const rootSlash = toSlash(cwd).replace(/\/+$/, "");
           const rootLow = rootSlash.toLowerCase();
-          const scan = await repoStatus(gitRoot, on, request, cx, () => this.context === context, canRefresh);
-          if (!scan) return;
-          const { status, started, pollAt, watchAt } = scan;
+          const scan = await getRepoStatus(gitRoot, on, { after: request.after, urgent: request.urgent || context.dirtyAt > 0, force });
+          if (!canRefresh()) return;
+          const { started, pollAt } = scan;
           context.pollAt = pollAt;
-          context.watchAt = watchAt;
-          if (scan.skipped) {
+          if (scan.skipped || !scan.ok || !scan.parsed) {
             context.retryAt = pollAt;
+            this.saveSnapshot();
             return;
           }
           context.lastStatus = started;
           covered = Math.min(dirtyAtListing, started);
           if (request.urgent && request.after > started) context.catchUp = true;
 
-          if (status?.code === 0) {
-            const tokens = status.stdout.split("\0");
-            let parsed = 0;
-            for (let i = 0; i < tokens.length; i++) {
-              const entry = tokens[i];
-              if (!entry) continue;
-              const xy = entry.slice(0, 2);
-              const rawRel = entry.slice(3);
-              if (!rawRel) continue;
-              if (xy[0] === "R" || xy[0] === "C" || xy[1] === "R" || xy[1] === "C") {
-                i++; // skip source path in -z output
-              }
-              const repoRel = toSlash(rawRel).replace(/^\/+/, "");
-              if (xy === "!!") {
-                if (repoRel.endsWith("/")) {
-                  ignoredDirs.add(`${gitRootLow}/${repoRel.slice(0, -1).toLowerCase()}`);
-                } else {
-                  const ignAbs = `${gitRootLow}/${repoRel.toLowerCase()}`;
-                  ignoredFiles.add(ignAbs);
-                  ignoredDirs.add(ignAbs);
-                }
-                continue;
-              }
-              if (parsed >= TOTAL) continue;
-              parsed++;
+          for (const item of scan.parsed.ignored) {
+            const repoRel = toSlash(item).replace(/^\/+/, "").replace(/\/+$/, "");
+            if (!repoRel) continue;
+            const ignAbs = `${gitRootLow}/${repoRel.toLowerCase()}`;
+            ignoredDirs.add(ignAbs);
+            if (!item.endsWith("/")) ignoredFiles.add(ignAbs);
+          }
+          for (const { xy, path } of scan.parsed.entries.slice(0, TOTAL)) {
+            const repoRel = toSlash(path).replace(/^\/+/, "");
 
-              let info;
-              if (xy.includes("U") || xy === "AA" || xy === "DD") {
-                info = { badge: "!", colorKey: "ansi1", staged: true, unstaged: true, untracked: false, repoRel };
-              } else if (xy === "??") {
-                info = { badge: "U", colorKey: "ansi2", staged: false, unstaged: false, untracked: true, repoRel };
-              } else if (xy[0] === "A") {
-                info = { badge: "A", colorKey: "ansi2", staged: true, unstaged: xy[1] !== " ", untracked: false, repoRel };
-              } else if (xy[0] === "D" || xy[1] === "D") {
-                info = { badge: "D", colorKey: "ansi1", staged: xy[0] !== " ", unstaged: xy[1] !== " ", untracked: false, repoRel };
-              } else if (xy[0] === "R") {
-                info = { badge: "R", colorKey: "ansi4", staged: true, unstaged: xy[1] !== " ", untracked: false, repoRel };
+            let info;
+            if (xy.includes("U") || xy === "AA" || xy === "DD") {
+              info = { badge: "!", colorKey: "ansi1", staged: true, unstaged: true, untracked: false, repoRel };
+            } else if (xy === "??") {
+              info = { badge: "U", colorKey: "ansi2", staged: false, unstaged: false, untracked: true, repoRel };
+            } else if (xy[0] === "A") {
+              info = { badge: "A", colorKey: "ansi2", staged: true, unstaged: xy[1] !== " ", untracked: false, repoRel };
+            } else if (xy[0] === "D" || xy[1] === "D") {
+              info = { badge: "D", colorKey: "ansi1", staged: xy[0] !== " ", unstaged: xy[1] !== " ", untracked: false, repoRel };
+            } else if (xy[0] === "R") {
+              info = { badge: "R", colorKey: "ansi4", staged: true, unstaged: xy[1] !== " ", untracked: false, repoRel };
+            } else {
+              info = { badge: "M", colorKey: "blocked", staged: xy[0] !== " " && xy[0] !== "?", unstaged: xy[1] !== " ", untracked: false, repoRel };
+            }
+
+            const absLow = `${gitRootLow}/${repoRel.toLowerCase()}`;
+            marks[absLow] = info;
+
+            // Propagate change count & highest-priority color up parent directories
+            const segs = repoRel.split("/");
+            for (let s = 1; s < segs.length; s++) {
+              const dirLow = `${gitRootLow}/${segs.slice(0, s).join("/").toLowerCase()}`;
+              const existing = folderMarks[dirLow];
+              if (!existing) {
+                folderMarks[dirLow] = { count: 1, colorKey: info.colorKey };
               } else {
-                info = { badge: "M", colorKey: "blocked", staged: xy[0] !== " " && xy[0] !== "?", unstaged: xy[1] !== " ", untracked: false, repoRel };
-              }
-
-              const absLow = `${gitRootLow}/${repoRel.toLowerCase()}`;
-              marks[absLow] = info;
-
-              // Propagate change count & highest-priority color up parent directories
-              const segs = repoRel.split("/");
-              for (let s = 1; s < segs.length; s++) {
-                const dirLow = `${gitRootLow}/${segs.slice(0, s).join("/").toLowerCase()}`;
-                const existing = folderMarks[dirLow];
-                if (!existing) {
-                  folderMarks[dirLow] = { count: 1, colorKey: info.colorKey };
-                } else {
-                  existing.count++;
-                  if ((COLOR_PRIO[info.colorKey] ?? 0) > (COLOR_PRIO[existing.colorKey] ?? 0)) {
-                    existing.colorKey = info.colorKey;
-                  }
+                existing.count++;
+                if ((COLOR_PRIO[info.colorKey] ?? 0) > (COLOR_PRIO[existing.colorKey] ?? 0)) {
+                  existing.colorKey = info.colorKey;
                 }
               }
+            }
 
-              // Track changes under current workspace root for "仅看变更" filter
-              const absSlash = `${gitRoot}/${repoRel}`;
-              const absNormLow = absSlash.toLowerCase();
-              if (absNormLow.startsWith(rootLow + "/")) {
-                const relToRoot = absSlash.slice(rootSlash.length + 1);
-                const slash = relToRoot.lastIndexOf("/");
-                changedList.push({
-                  relPath: relToRoot,
-                  name: baseName(relToRoot),
-                  depth: 0,
-                  dir: false,
-                  subLabel: slash > 0 ? relToRoot.slice(0, slash) : "",
-                });
-              }
+            // Track changes under current workspace root for "仅看变更" filter
+            const absSlash = `${gitRoot}/${repoRel}`;
+            const absNormLow = absSlash.toLowerCase();
+            if (absNormLow.startsWith(rootLow + "/")) {
+              const relToRoot = absSlash.slice(rootSlash.length + 1);
+              const slash = relToRoot.lastIndexOf("/");
+              changedList.push({
+                relPath: relToRoot,
+                name: baseName(relToRoot),
+                depth: 0,
+                dir: false,
+                subLabel: slash > 0 ? relToRoot.slice(0, slash) : "",
+              });
             }
           }
           changedList.sort((a, b) => a.relPath.localeCompare(b.relPath));
-        } else {
-          context.watchAt = Date.now();
         }
 
         if (!this.current(context)) return;
@@ -629,9 +684,17 @@ export default class PlusFiles extends View {
         this.error = null;
         this.saveSnapshot();
       } catch (e) {
-        if (this.current(context)) this.error = String(e);
+        if (this.current(context)) {
+          this.error = String(e);
+          context.retryAt = context.pollAt;
+        }
       } finally {
         if (this.context === context) this.loading = false;
+        if (this.current(context) && (context.dirtyAt > 0 || context.catchUp) && visible()) {
+          cx.timer.after(80, (cx) => {
+            if (this.current(context)) this.refreshIfDue(cx);
+          });
+        }
         cx.notify();
       }
     });
@@ -646,6 +709,7 @@ export default class PlusFiles extends View {
         const args = untracked ? ["clean", "-f", "--", repoRelPath] : ["checkout", "--", repoRelPath];
         const r = await exec("git", args, { cwd: gitRoot, on });
         if (r.code !== 0) throw new Error(r.stderr || r.stdout || `exit ${r.code}`);
+        invalidateRepoStatus(gitRoot, on);
         bumpGitState();
         notify({ title: tr("已丢弃文件更改", "Changes discarded"), body: repoRelPath, level: "success", timeout: 2000 });
         if (this.current(context)) this.refresh(cx, true);
@@ -657,12 +721,7 @@ export default class PlusFiles extends View {
 
   toggle(path, cx) {
     if (this.folders.has(path)) {
-      for (const folder of [...this.folders]) {
-        if (folder === path || folder.startsWith(path + "/")) {
-          this.folders.delete(folder);
-          this.entries.delete(folder);
-        }
-      }
+      this.removeFolder(path);
       this.treeRev++;
     } else {
       this.folders.add(path);
@@ -672,7 +731,7 @@ export default class PlusFiles extends View {
         this.pending.add(path);
         cx.spawn(async (cx) => {
           try {
-            await this.loadFolder(path, context);
+            await this.loadFolder(path, context, cx);
             if (this.current(context)) {
               this.treeRev++;
               this.saveSnapshot();
@@ -957,6 +1016,7 @@ export default class PlusFiles extends View {
     const becameVisible = visible && !this.wasVisible;
     this.wasVisible = visible;
     if (!visible) this.cancelWatch(this.context);
+    if (becameVisible) this.allFilesDirty = true;
 
     const bumpAt = shared("plus.git.bump") ?? 0;
     const bumped = bumpAt && bumpAt !== this.lastBumpAt;
@@ -972,8 +1032,7 @@ export default class PlusFiles extends View {
     if (visible && (becameVisible || bumped)) this.refresh(cx, true);
     else if (visiting) this.refresh(cx);
     else if (visible) this.refreshIfDue(cx);
-    if (becameVisible) this.allFiles = null;
-    if (visible && (becameVisible || visiting) && this.query && !this.allFiles) this.loadAllFiles(cx);
+    if (this.query && (!this.allFiles || this.allFilesDirty) && !this.indexing) this.loadAllFiles(cx);
 
     const t = theme();
     const toolBtn = (id, iconName, tip, fn) =>
@@ -1071,7 +1130,8 @@ export default class PlusFiles extends View {
           )
           .child(
             toolBtn("files-refresh", "refresh", tr("刷新目录", "Refresh"), (_e, cx) => {
-              this.allFiles = null;
+              this.allFilesDirty = true;
+              if (this.context) this.context.indexRetryAt = 0;
               this.refresh(cx, true);
             }),
           )
