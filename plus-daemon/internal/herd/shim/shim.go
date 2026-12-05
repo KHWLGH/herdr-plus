@@ -21,11 +21,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/herd/identity"
+	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/herd/peercenter"
 	"github.com/KHWLGH/herdr-plus/plus-daemon/internal/proc"
 )
 
@@ -223,6 +225,7 @@ type Server struct {
 	hcVersion    string
 	listenAddr   string
 	ln           net.Listener
+	mobiles      map[string]mobileHeartbeat
 	seenNonces   map[string]int64
 	active       map[*activeConn]struct{}
 	onCRLUpdated func(revokedIDs []string)
@@ -241,6 +244,7 @@ func NewServer(cfg *identity.HerdConfig, crl *identity.RevocationStore, listenAd
 		crl:          crl,
 		hcCoreExe:    coreExe,
 		listenAddr:   listenAddr,
+		mobiles:      make(map[string]mobileHeartbeat),
 		seenNonces:   make(map[string]int64),
 		active:       make(map[*activeConn]struct{}),
 		onCRLUpdated: onCRLUpdated,
@@ -413,6 +417,11 @@ func (s *Server) handleHelloHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.Cert.Role == identity.RoleMobile {
+		s.mu.Lock()
+		s.mobiles[req.Cert.NodeID] = mobileHeartbeat{req.Cert, time.Now().Add(30 * time.Second)}
+		s.mu.Unlock()
+	}
 	s.refreshHCVersion()
 	serverNonceBytes := make([]byte, 12)
 	_, _ = io.ReadFull(rand.Reader, serverNonceBytes)
@@ -442,6 +451,44 @@ func (s *Server) handleHelloHTTP(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
+}
+
+type mobileHeartbeat struct {
+	cert    identity.NodeCert
+	expires time.Time
+}
+
+// Authenticated direct clients have no EasyTier route. Merge recent signed hellos
+// with overlay observations without ever mounting a controller as a desktop.
+func (s *Server) MobilePresence(mesh []peercenter.Candidate) []peercenter.Candidate {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	byID := make(map[string]peercenter.Candidate)
+	for _, p := range mesh {
+		if s.crl == nil || !s.crl.IsRevoked(p.NodeID) {
+			byID[p.NodeID] = p
+		}
+	}
+	for id, p := range s.mobiles {
+		if s.crl != nil && (s.crl.IsRevoked(id) || p.cert.Grant != nil && s.crl.IsRevoked(p.cert.Grant.GrantID)) {
+			delete(byID, id)
+			continue
+		}
+		if time.Now().After(p.expires) {
+			delete(s.mobiles, id)
+			continue
+		}
+		if _, ok := byID[id]; !ok {
+			pub, _ := hex.DecodeString(p.cert.NodePub)
+			byID[id] = peercenter.Candidate{NodeID: id, Role: identity.RoleMobile, Hostname: p.cert.Alias, VIP: identity.DeriveDeterministicVIP(p.cert.HerdID, pub, 0), LinkMode: "Direct"}
+		}
+	}
+	out := make([]peercenter.Candidate, 0, len(byID))
+	for _, p := range byID {
+		out = append(out, p)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].NodeID < out[j].NodeID })
+	return out
 }
 
 func (s *Server) handleDialStream(conn net.Conn, br *bufio.Reader) {

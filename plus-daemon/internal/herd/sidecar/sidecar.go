@@ -24,6 +24,7 @@ import (
 )
 
 const (
+	DefaultVersion    = "v2.7.1"
 	DefaultRPCPortal  = "127.0.0.1:25888"
 	DefaultSocks5Port = 25889
 	HerdServicePort   = 17501
@@ -491,7 +492,7 @@ func dialViaSocks5(proxyAddr, targetAddr string, timeout time.Duration) (net.Con
 // InstallEasyTier downloads the official EasyTier release zip for the current OS/arch into ~/.herdr/bin.
 func InstallEasyTier(ctx context.Context, version string) (string, error) {
 	if version == "" {
-		version = "v2.4.5"
+		version = DefaultVersion
 	}
 	if !strings.HasPrefix(version, "v") {
 		version = "v" + version
@@ -538,7 +539,12 @@ func InstallEasyTier(ctx context.Context, version string) (string, error) {
 		return "", fmt.Errorf("download HTTP %d from %s", resp.StatusCode, url)
 	}
 
-	tmpZip := filepath.Join(binDir, "easytier-download.zip")
+	stage, err := os.MkdirTemp(binDir, ".easytier-install-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(stage)
+	tmpZip := filepath.Join(stage, "download.zip")
 	f, err := os.Create(tmpZip)
 	if err != nil {
 		return "", err
@@ -557,35 +563,51 @@ func InstallEasyTier(ctx context.Context, version string) (string, error) {
 	}
 	defer zr.Close()
 
-	wantCore := exeName("easytier-core")
-	wantCLI := exeName("easytier-cli")
-	extracted := 0
+	required := []string{exeName("easytier-cli"), exeName("easytier-core")}
+	if runtime.GOOS == "windows" {
+		// The release executables import this userspace DLL even when --no-tun is set.
+		required = append([]string{"Packet.dll"}, required...)
+	}
+	found := make(map[string]bool)
 	for _, zf := range zr.File {
 		base := filepath.Base(zf.Name)
-		// Strictly skip Packet.dll / wintun.dll — Herdr-Plus uses pure userspace --no-tun --use-smoltcp!
-		if !strings.EqualFold(base, wantCore) && !strings.EqualFold(base, wantCLI) {
+		name := ""
+		for _, want := range required {
+			if strings.EqualFold(base, want) {
+				name = want
+				break
+			}
+		}
+		if name == "" || zf.FileInfo().IsDir() {
 			continue
 		}
 		rc, err := zf.Open()
 		if err != nil {
 			continue
 		}
-		dst := filepath.Join(binDir, base)
+		dst := filepath.Join(stage, name)
 		out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0755)
 		if err != nil {
 			rc.Close()
 			return "", err
 		}
 		_, copyErr := io.Copy(out, rc)
-		out.Close()
+		closeErr := out.Close()
 		rc.Close()
-		if copyErr != nil {
-			return "", copyErr
+		if err := errors.Join(copyErr, closeErr); err != nil {
+			return "", err
 		}
-		extracted++
+		found[name] = true
 	}
-	if extracted == 0 {
-		return "", errors.New("easytier-core not found inside archive")
+	for _, name := range required {
+		if !found[name] {
+			return "", fmt.Errorf("missing %s in EasyTier release", name)
+		}
+	}
+	for _, name := range required {
+		if err := os.Rename(filepath.Join(stage, name), filepath.Join(binDir, name)); err != nil {
+			return "", fmt.Errorf("install %s (stop the running sidecar before updating): %w", name, err)
+		}
 	}
 	return binDir, nil
 }

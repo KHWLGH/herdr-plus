@@ -883,7 +883,7 @@ export default class PlusMachineAdd extends View {
               .child(div().child(`${tr("群网络", "Mesh")}: ${st.network_name} · NodeID: ${st.node_id}`))
               .child(div().flex_1())
               .child(
-                sc.installed
+                sc.installed && (sc.running || !sc.last_error)
                   ? div()
                       .text_color(sc.running ? t.ansi2 : t.muted)
                       .child(
@@ -894,7 +894,7 @@ export default class PlusMachineAdd extends View {
                   : h_flex()
                       .gap(6)
                       .items_center()
-                      .child(div().text_color(t.ansi3).child(tr("⚠ 未检测到 easytier-core 边车", "⚠ easytier-core not installed")))
+                      .child(div().text_color(t.ansi3).child(sc.last_error || tr("未检测到 easytier-core", "easytier-core not installed")))
                       .child(
                         div()
                           .id("herd-install-et")
@@ -910,7 +910,7 @@ export default class PlusMachineAdd extends View {
                           .child(
                             this.installingSidecar
                               ? tr("正在下载安装…", "Downloading…")
-                              : tr("一键下载用户态引擎", "Install Userspace Engine"),
+                              : sc.installed ? tr("修复组网引擎", "Repair mesh engine") : tr("安装组网引擎", "Install mesh engine"),
                           ),
                       ),
               ),

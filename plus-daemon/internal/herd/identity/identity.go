@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -284,7 +285,7 @@ func CreateInviteURI(cfg *HerdConfig, maxRole string, ttl time.Duration) (string
 		Secret:    cfg.HerdSecret,
 		EnrollSec: hex.EncodeToString(enrollSeed),
 		Grant:     grant,
-		Bootstrap: cfg.BootstrapPeers,
+		Bootstrap: inviteBootstrap(cfg.BootstrapPeers),
 	}
 	rawJSON, err := json.Marshal(payload)
 	if err != nil {
@@ -302,6 +303,36 @@ func CreateInviteURI(cfg *HerdConfig, maxRole string, ttl time.Duration) (string
 
 	token := base64.RawURLEncoding.EncodeToString(compressed.Bytes())
 	return "herdr-plus://join?v=1&t=" + token, nil
+}
+
+// Include a few actual underlay addresses in the private invitation. Global IPv6
+// can reach the desktop even when public seeds fail on another network.
+func inviteBootstrap(configured []string) []string {
+	seeds := append([]string(nil), configured...)
+	seen := make(map[string]bool)
+	for _, seed := range seeds {
+		seen[seed] = true
+	}
+	added := map[bool]int{}
+	addrs, _ := net.InterfaceAddrs()
+	for _, addr := range addrs {
+		netAddr, ok := addr.(*net.IPNet)
+		if !ok || !netAddr.IP.IsGlobalUnicast() || len(seeds) >= 64 {
+			continue
+		}
+		ip := netAddr.IP
+		v4 := ip.To4()
+		if v4 != nil && v4[0] == 10 && v4[1] == 144 {
+			continue // The Herd VIP is not an underlay connector.
+		}
+		seed := "tcp://" + net.JoinHostPort(ip.String(), "11010")
+		if !seen[seed] && added[v4 != nil] < 4 {
+			seeds = append(seeds, seed)
+			seen[seed] = true
+			added[v4 != nil]++
+		}
+	}
+	return seeds
 }
 
 // JoinFromInviteURI decodes an invite URI or raw token and issues a local NodeCert offline.

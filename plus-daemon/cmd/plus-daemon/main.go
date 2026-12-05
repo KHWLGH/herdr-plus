@@ -35,7 +35,7 @@ import (
 )
 
 const (
-	Version       = "0.3.0"
+	Version       = "0.3.1"
 	AdminHTTPAddr = "127.0.0.1:17502"
 )
 
@@ -180,7 +180,7 @@ Usage:
   plus-daemon herd policy <full-mesh|server-only|controller-only>
   plus-daemon herd revoke <node_id> [--reason ...]
   plus-daemon herd leave
-  plus-daemon sidecar status | install [--version v2.4.5]
+  plus-daemon sidecar status | install [--version v2.7.1]
   plus-daemon sessions list [--cwd <dir>] [--agent <id>] [--query <q>] [--include-archived] [--limit 200]
   plus-daemon sessions read --agent <id> --id <session_id> [--path <file>]
   plus-daemon sessions delete --agent <id> --id <session_id> [--path <file>]
@@ -582,7 +582,7 @@ func runSidecarCmd(args []string) error {
 	}
 	if args[0] == "install" {
 		fs := flag.NewFlagSet("sidecar install", flag.ContinueOnError)
-		ver := fs.String("version", "v2.4.5", "EasyTier release tag")
+		ver := fs.String("version", sidecar.DefaultVersion, "EasyTier release tag")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
@@ -880,6 +880,7 @@ func runServe(stateDir string, args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	listenAddr := fs.String("listen", "127.0.0.1:17501", "Herd service listen address")
 	admAddr := fs.String("admin", adminAddr(), "Local admin HTTP listen address")
+	discoveryPort := fs.Int("discovery-port", sidecar.DiscoveryPort, "LAN discovery UDP port (0 disables it)")
 	rpcPortal := fs.String("rpc-portal", sidecar.DefaultRPCPortal, "EasyTier RPC portal")
 	_ = rpcPortal
 	if err := fs.Parse(args); err != nil {
@@ -906,6 +907,7 @@ func runServe(stateDir string, args []string) error {
 		scMgr   *sidecar.Manager
 		shimSrv *shim.Server
 		rec     *reconciler.Reconciler
+		lan     *net.UDPConn
 	}
 	var (
 		compMu       sync.RWMutex // Publish and read complete component sets.
@@ -923,6 +925,9 @@ func runServe(stateDir string, args []string) error {
 	stopComponents := func(c *components) {
 		if c == nil {
 			return
+		}
+		if c.lan != nil {
+			_ = c.lan.Close()
 		}
 		if c.shimSrv != nil {
 			c.shimSrv.Stop()
@@ -957,7 +962,14 @@ func runServe(stateDir string, args []string) error {
 			probe := shim.NewProbeClient(cfg, next.crl, onCRL)
 			next.rec = reconciler.NewReconciler(stateDir, cfg, selfExe, next.scMgr, probe,
 				reconciler.ExecHCRunner{}, next.crl, next.shimSrv.DisconnectRevoked)
-			_ = next.shimSrv.Start()
+			if err := next.shimSrv.Start(); err != nil {
+				fmt.Fprintf(os.Stderr, "Herd control listener: %v\n", err)
+			} else if *discoveryPort > 0 && cfg.Cert.Role == identity.RoleDesktop && cfg.Cert.MountPolicy != identity.PolicyControllerOnly {
+				next.lan, err = sidecar.ServeLANDiscovery(cfg, next.shimSrv.Addr(), *discoveryPort)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "LAN discovery: %v\n", err)
+				}
+			}
 			next.rec.StartupReconcile(ctx)
 		}
 
@@ -1031,9 +1043,7 @@ func runServe(stateDir string, args []string) error {
 			if pList != nil {
 				resp.Peers = pList
 			}
-			if mList != nil {
-				resp.MobilePeers = mList
-			}
+			resp.MobilePeers = c.shimSrv.MobilePresence(mList)
 		}
 		_ = json.NewEncoder(w).Encode(resp)
 	}))

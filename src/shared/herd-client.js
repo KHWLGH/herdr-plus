@@ -151,8 +151,8 @@ export async function triggerHerdReconcile() {
   }
 }
 
-export async function installEasyTierSidecar(version = "v2.4.5") {
-  return await runDaemonJSON(["sidecar", "install", "--version", version], 120000);
+export async function installEasyTierSidecar(version) {
+  return await runDaemonJSON(["sidecar", "install", ...(version ? ["--version", version] : [])], 120000);
 }
 
 let ensureDaemonPromise = null;
