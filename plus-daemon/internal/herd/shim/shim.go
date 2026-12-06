@@ -815,7 +815,9 @@ func readWSFrame(r io.Reader) (opcode byte, payload []byte, err error) {
 }
 
 func writeWSFrame(w io.Writer, opcode byte, payload []byte) error {
-	var hdr []byte
+	// Control replies and core output may write concurrently. Give net.Conn one
+	// complete frame per Write so a pong cannot split a data header and payload.
+	hdr := make([]byte, 0, 10+len(payload))
 	hdr = append(hdr, 0x80|(opcode&0x0F))
 	n := len(payload)
 	switch {
@@ -829,14 +831,12 @@ func writeWSFrame(w io.Writer, opcode byte, payload []byte) error {
 		hdr = append(hdr, 127)
 		hdr = append(hdr, ext[:]...)
 	}
-	if _, err := w.Write(hdr); err != nil {
-		return err
+	frame := append(hdr, payload...)
+	written, err := w.Write(frame)
+	if err == nil && written != len(frame) {
+		return io.ErrShortWrite
 	}
-	if n > 0 {
-		_, err := w.Write(payload)
-		return err
-	}
-	return nil
+	return err
 }
 
 func writeWSCloseFrame(w io.Writer, code uint16, reason string) {

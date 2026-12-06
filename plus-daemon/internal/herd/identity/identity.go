@@ -30,9 +30,32 @@ const (
 	PolicyControllerOnly = "controller-only"
 )
 
-var DefaultBootstrapPeers = []string{
-	"tcp://public.easytier.top:11010",
-	"tcp://public.easytier.cn:11010",
+var DefaultBootstrapPeers = []string{"tcp://sh.akkio.cc:33355", "tcp://lax.akkio.cc:33355"}
+
+func effectiveBootstrap(peers []string) []string {
+	useDefaults := len(peers) == 0
+	result := make([]string, 0, len(peers))
+	seen := make(map[string]bool)
+	add := func(peer string) {
+		if !seen[peer] {
+			result = append(result, peer)
+			seen[peer] = true
+		}
+	}
+	for _, peer := range peers {
+		switch peer {
+		case "tcp://public.easytier.top:11010", "tcp://public.easytier.cn:11010", "txt://srv.easytier.cn":
+			useDefaults = true
+		default:
+			add(peer)
+		}
+	}
+	if useDefaults {
+		for _, peer := range DefaultBootstrapPeers {
+			add(peer)
+		}
+	}
+	return result
 }
 
 // EnrollGrant allows an invite token holder to sign a hardware-local NodeCert offline
@@ -222,9 +245,7 @@ func InitNewHerd(alias, mountPolicy string, bootstrap []string) (*HerdConfig, er
 	cert.Sig = hex.EncodeToString(sig)
 
 	vip := DeriveDeterministicVIP(herdID, nodePub, 0)
-	if len(bootstrap) == 0 {
-		bootstrap = append([]string(nil), DefaultBootstrapPeers...)
-	}
+	bootstrap = effectiveBootstrap(bootstrap)
 
 	return &HerdConfig{
 		Version:        1,
@@ -423,9 +444,7 @@ func JoinFromInviteURI(rawURI, alias, role, mountPolicy string) (*HerdConfig, er
 
 	vip := DeriveDeterministicVIP(herdID, nodePub, 0)
 	bootstrap := inv.Bootstrap
-	if len(bootstrap) == 0 {
-		bootstrap = append([]string(nil), DefaultBootstrapPeers...)
-	}
+	bootstrap = effectiveBootstrap(bootstrap)
 
 	return &HerdConfig{
 		Version:        1,
@@ -653,5 +672,6 @@ func LoadHerdConfig(stateDir string) (*HerdConfig, error) {
 	if err := json.Unmarshal(b, &cfg); err != nil {
 		return nil, err
 	}
+	cfg.BootstrapPeers = effectiveBootstrap(cfg.BootstrapPeers)
 	return &cfg, nil
 }
