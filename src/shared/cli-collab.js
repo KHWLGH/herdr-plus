@@ -17,7 +17,7 @@ import { tr } from "./i18n.js";
 
 export const COLLAB_ROLES_KEY = "plus.collab.roles";
 export const COLLAB_SKILL_SYNCED_KEY = "plus.collab.skillSyncedAt";
-export const COLLAB_SKILL_VERSION = 8;
+export const COLLAB_SKILL_VERSION = 9;
 export const COLLAB_SKILL_VER_KEY = "plus.collab.skillVersion";
 export const COLLAB_TPL_SYNCED_KEY = "plus.collab.templatesSyncedAt";
 export const COLLAB_TPL_SIG_KEY = "plus.collab.templatesSig";
@@ -697,7 +697,6 @@ export function buildExecutorTemplateMd(commandLine) {
     "You are the **Executor** sub-agent running inside a managed `herdr-core` (`hc`) terminal.",
     "- Focus strictly on the concrete coding, fixing, or verification task assigned by your parent Planner.",
     "- Stay within the requested files and scope. Do NOT spawn nested sub-agents unless explicitly instructed.",
-    "- On Windows, use PowerShell 7 (`pwsh`) or Herdr `hc` terminals — never invoke legacy Windows PowerShell 5.1 (`powershell.exe`).",
     "- When finished or blocked, output a concise final summary (changed files, verification results, or exact blockers) directly in your response and end your turn. Do NOT attempt to invoke `hc` inside a sandboxed shell; the parent Planner automatically detects turn completion via `hc wait` and reads your response via `hc read`.",
     "",
   ].join("\n");
@@ -713,7 +712,6 @@ export function buildReviewerTemplateMd(commandLine) {
     "You are the **Reviewer** read-only sub-agent running inside a managed `herdr-core` (`hc`) terminal.",
     "- Inspect git diffs, modified files, and test results to verify correctness, edge cases, and adherence to scope.",
     "- NEVER edit, write, or delete project files, and do NOT spawn nested sub-agents.",
-    "- On Windows, use PowerShell 7 (`pwsh`) or Herdr `hc` terminals — never invoke legacy Windows PowerShell 5.1 (`powershell.exe`).",
     "- Output concise, actionable review findings (severity, exact file/line, concrete fix if needed) directly in your response and end your turn. Do NOT invoke `hc` inside a sandboxed shell; your parent Planner automatically detects completion via `hc wait` and reads your output via `hc read`.",
     "",
   ].join("\n");
@@ -821,10 +819,6 @@ export function buildHerdrCollabSkillMd({
     `   - Record your high-level plan, constraints, key decisions, and next step at phase milestones or before compaction: \`${pd} collab checkpoint --goal "<objective>" --decision "<why>" --next "<next step>"\`.`,
     `   - **After any context compaction or session resume**, run \`${pd} collab brief\` as your FIRST step to reload your durable Goal, Constraints, Decisions, Live Roles, and Active/Recent Workers.`,
     "   - Optional standard MCP interface: `plus-daemon` also exposes the same 7 tools (`collab_brief`, `collab_checkpoint`, `collab_spawn`, `collab_wait`, `collab_read`, `collab_send`, `collab_close`) and `herdr://collab/ledger` over Streamable HTTP (`http://127.0.0.1:17502/mcp`) and stdio (`plus-daemon mcp`).",
-    "6. **Modern Shell Standard (PowerShell 7 `pwsh` / Herdr `hc`, No PowerShell 5.1)**:",
-    windows
-      ? "   - On Windows, prefer **PowerShell 7 (`pwsh`)** or Herdr `hc` terminals; do NOT invoke legacy `powershell.exe` (5.1)."
-      : "   - Unix/macOS: prefer `plus-daemon collab close <name>` (or `hc kill <name> && hc rm <name>`). On Windows hosts, prefer PowerShell 7 (`pwsh`) or Herdr `hc` terminals (never legacy `powershell.exe` 5.1).",
     "",
     "## General Rules",
     "- Never run one-shot print modes (`-p`) inside interactive worker tabs; always keep sub-agent CLIs interactive so users can peek, split, and steer them.",
@@ -1114,7 +1108,6 @@ export function buildPlannerSystemPrompt({
       `Wait in a loop with ${waitCmd} (never --children all).`,
       `Read results with ${readCmd}; do not instruct sandboxed workers to run hc send; clean up finished workers with ${cleanup}.`,
       recoveryHint,
-      windows ? "On Windows use pwsh or Herdr terminals, never legacy powershell.exe 5.1." : "",
     ]
       .filter(Boolean)
       .join(" "),
@@ -1187,8 +1180,7 @@ export function buildPlannerBootstrapTask({
   lines.push(
     "- Guardrails: keep inline prompts single-line (< 350 chars, zero newlines; use `--spec` or a scratch markdown file for complex specs), do NOT tell sandboxed workers to run `hc send`, follow up with `hc send --json <name> \"<1-line msg>\"` (`hc keys <name> enter` if `started: false`), and clean up with `" +
       cleanupCmd +
-      "`." +
-      (win ? " On Windows, use `pwsh` or Herdr terminals (never `powershell.exe` 5.1)." : ""),
+      "`.",
   );
 
   const cleanTask = String(userTask ?? "").trim();
@@ -1418,11 +1410,10 @@ export async function spawnSubagentWorker({
 
   const workerName = sanitizeHcName(name, role === "reviewer" ? "rev" : "exec");
   const win = !machine && isWindows();
-  const shellHint = win ? " Use PowerShell 7 (pwsh) or Herdr terminals, never legacy powershell.exe 5.1." : "";
   const roleGuard =
     role === "reviewer"
-      ? `Read-only review: inspect diffs, code, and test results without editing files or spawning sub-agents.${shellHint} Output concise findings with file paths and line numbers, then end your turn.`
-      : `Stay within scope, do not spawn sub-agents, verify your changes.${shellHint} Output a concise final summary before ending your turn.`;
+      ? "Read-only review: inspect diffs, code, and test results without editing files or spawning sub-agents. Output concise findings with file paths and line numbers, then end your turn."
+      : "Stay within scope, do not spawn sub-agents, verify your changes. Output a concise final summary before ending your turn.";
 
   let launchTask = "";
   const isLongOrMultiline = cleanTask.length > 360 || /[\r\n]/.test(cleanTask);

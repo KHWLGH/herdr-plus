@@ -468,19 +468,9 @@ func (s *Service) SpawnRole(ctx context.Context, req SpawnRequest) (map[string]a
 	}
 
 	workerName := SanitizeWorkerName(req.Name, map[string]string{"reviewer": "rev", "executor": "exec"}[role])
-	shellHint := ""
-	if runtime.GOOS == "windows" {
-		shellHint = " Use PowerShell 7 (pwsh) or Herdr terminals, never legacy powershell.exe 5.1."
-	}
-	roleGuard := fmt.Sprintf(
-		"Stay within scope, do not spawn sub-agents, verify your changes.%s Output a concise final summary before ending your turn.",
-		shellHint,
-	)
+	roleGuard := "Stay within scope, do not spawn sub-agents, verify your changes. Output a concise final summary before ending your turn."
 	if role == "reviewer" {
-		roleGuard = fmt.Sprintf(
-			"Read-only review: inspect diffs, code, and test results without editing files or spawning sub-agents.%s Output concise findings with file paths and line numbers, then end your turn.",
-			shellHint,
-		)
+		roleGuard = "Read-only review: inspect diffs, code, and test results without editing files or spawning sub-agents. Output concise findings with file paths and line numbers, then end your turn."
 	}
 
 	var launchTask string

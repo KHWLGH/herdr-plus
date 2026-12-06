@@ -299,6 +299,9 @@ func TestFullCollabLifecycle(t *testing.T) {
 	if !strings.Contains(joined, "codex --no-daemon -m gpt-5-codex -c model_reasoning_effort=xhigh -s workspace-write -a on-request") {
 		t.Fatalf("unexpected resolved codex argv: %v", argv)
 	}
+	if strings.Contains(joined, "PowerShell 7") || strings.Contains(joined, "powershell.exe") {
+		t.Fatalf("expected no forced PowerShell 7 restriction in spawned task prompt, got: %v", argv)
+	}
 	if hc.lastKeysFor != "t99" || len(hc.lastKeys) != 1 || hc.lastKeys[0] != "enter" {
 		t.Fatalf("expected draft recovery enter key when started=false, got for=%q keys=%v", hc.lastKeysFor, hc.lastKeys)
 	}
