@@ -158,6 +158,7 @@ const NAMED = [
   ["app.zoom_out", {}, "App", "缩小界面", "Zoom out", "zoom out smaller font size 缩小 缩放"],
   ["app.zoom_reset", {}, "App", "重置界面缩放", "Reset zoom", "zoom reset default font size 重置 缩放"],
   ["app.check_updates", {}, "App", "检查 Herdr 软件更新", "Check for updates", "update check version 检查 更新"],
+  ["app.download_update", {}, "App", "下载可用的 Herdr 更新", "Download available update", "update download stage 下载 更新"],
   ["app.whats_new", {}, "App", "查看版本更新说明", "What's new", "whats new release notes changelog 更新日志 新特性"],
   ["app.welcome", {}, "App", "重新打开欢迎引导", "Welcome screen", "welcome intro onboarding 欢迎 引导"],
   ["app.feedback", {}, "App", "提交使用反馈", "Send feedback", "feedback bug report 反馈"],

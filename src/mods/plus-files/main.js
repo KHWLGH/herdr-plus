@@ -1004,7 +1004,7 @@ export default class PlusFiles extends View {
       const folderMark = it.dir ? (this.folderMarks[absKey] ?? null) : null;
       const repoRel = this.repoRelFor(absSlash);
       const isMd = !it.dir && /\.(md|mdx|markdown)$/i.test(it.name);
-      const isImg = !it.dir && /\.(png|jpe?g|webp|gif|svg|bmp|ico)$/i.test(it.name);
+      const isImg = !it.dir && /\.(png|apng|jpe?g|jpe|jfif|webp|gif|svg|bmp|dib|ico|cur|tiff?|avif|heic|heif|jxl|dds|tga|qoi|psd|exr|hdr|jxr|wdp|hdp|kra|ora|p[bgpn]m|pam|cr[23]|nef|arw|dng|raf|orf|rw2|pef|srw|rwl)$/i.test(it.name);
       const fileIcon = it.dir ? "folder" : isMd ? "file-text" : isImg ? "image" : "file";
       return { ...it, absPath, dragPath, ignored, mark, folderMark, repoRel, isMd, isImg, fileIcon };
     });

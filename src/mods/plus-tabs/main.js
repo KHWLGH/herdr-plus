@@ -1,6 +1,6 @@
-import { View, div, svg, image } from "gpui-kit";
-import { Button, h_flex, Scrollbar, ScrollHandle } from "gpui-base";
-import { agents, spaces, panes, terminals, focused, watchFolder, run, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand, notify, checking } from "herdr";
+import { View, div, svg, image, PathBuilder, Background } from "gpui-kit";
+import { Button, h_flex, v_flex, ScrollHandle } from "gpui-base";
+import { agents, spaces, panes, terminals, focused, watchFolder, run, openOverlay, closeOverlay, props, theme, window, shared, setShared, layout, settings, nextCommand, notify, checking } from "herdr";
 import {
   closePaneKeepSpace,
   closeTabKeepSpace,
@@ -62,6 +62,14 @@ function isLiveSubagent(terminal) {
   );
 }
 
+function modIconName(modName) {
+  if (modName === "plus-diff") return "git-branch";
+  if (modName === "plus-sessions") return "messages";
+  if (modName === "plus-subagents") return "layers";
+  if (modName === "plus-empty") return NEW_TAB_ICON;
+  return "file-text";
+}
+
 function label(tab, lead) {
   if (lead?.mod === "plus-empty") return tr("新标签页", "New Tab");
   const prog = lead?.program?.name;
@@ -75,6 +83,11 @@ function label(tab, lead) {
 
 export default class PlusTabs extends View {
   init(_props, cx) {
+    if (props()?.hidden) {
+      this.menu = { ids: props().hidden, at: 0, focus: cx.focus_handle(), scroll: ScrollHandle.new() };
+      this.menu.focus.focus();
+      return;
+    }
     this.pressed = null;
     this.middlePressed = null;
     this.hoveredTab = null;
@@ -82,7 +95,12 @@ export default class PlusTabs extends View {
     this.rowWidth = null;
     this.sidebarMode = undefined;
     this.lastScrollWidth = 0;
-    this.tabWidths = new Map();
+    this.shown = [];
+    this.widths = new Map();
+    this.edges = { left: [], right: [] };
+    this.measuring = null;
+    this.shape = "";
+    this.lastWheelStepAt = 0;
     this.lastForceCloseAt = shared("plus.tabs.forceClose")?.at ?? 0;
     this.handledPendingNewTabTokens = new Set();
     this.blockedSince = new Map();
@@ -136,49 +154,124 @@ export default class PlusTabs extends View {
     });
   }
 
+  measure(cx) {
+    if (checking() || !this.shown.length || this.measuring) return;
+    this.measuring = cx.timer.after(30, (cx) => {
+      this.measuring = null;
+      const next = this.hidden();
+      const key = (e) => `${e.left}|${e.right}`;
+      if (key(next) !== key(this.edges)) {
+        this.edges = next;
+        cx.notify();
+      }
+    });
+  }
+
+  hidden() {
+    const off = this.scroll?.offset?.()?.x ?? 0;
+    const view = this.scroll?.viewport_size?.()?.width ?? 0;
+    const left = [];
+    const right = [];
+    if (view <= 0) return { left, right };
+    let x = 0;
+    for (const { id } of this.shown) {
+      const w = this.widths.get(id);
+      if (w === undefined) return this.edges;
+      if (x < off - 1) left.unshift(id);
+      else if (x + w > off + view + 1) right.push(id);
+      x += w;
+    }
+    return { left, right };
+  }
+
   wheel(e) {
+    // Only switch tabs with wheel when Alt is held; bare scroll/inertia should only scroll the tab strip.
+    if (!e?.modifiers?.alt) return;
+    const now = Date.now();
+    if (now - (this.lastWheelStepAt ?? 0) < 120) return;
     if (e.delta_lines) {
-      if (e.delta_lines.y) run(e.delta_lines.y > 0 ? "tab.prev" : "tab.next");
+      const dy = e.delta_lines.y ?? 0;
+      const dx = e.delta_lines.x ?? 0;
+      if (dy && Math.abs(dy) >= Math.abs(dx)) {
+        this.lastWheelStepAt = now;
+        run(dy > 0 ? "tab.prev" : "tab.next");
+      }
       return;
     }
+    const dy = e.delta?.y ?? 0;
+    const dx = e.delta?.x ?? 0;
+    if (Math.abs(dx) > Math.abs(dy)) return;
     const s = this.swipe;
-    const now = Date.now();
-    if (e.touch_phase === "started" || now - s.at > 250 || e.delta.y * s.acc < 0) Object.assign(s, { acc: 0, steps: 0 });
+    if (e.touch_phase === "started" || now - s.at > 250 || dy * s.acc < 0) Object.assign(s, { acc: 0, steps: 0 });
     s.at = now;
-    s.acc += e.delta.y;
+    s.acc += dy;
     const need = s.steps ? 60 : 20;
-    if (Math.abs(s.acc) < need || now - s.last < 100) return;
+    if (Math.abs(s.acc) < need) return;
     s.acc -= Math.sign(s.acc) * need;
     s.steps++;
     s.last = now;
-    run(e.delta.y > 0 ? "tab.prev" : "tab.next");
+    this.lastWheelStepAt = now;
+    run(dy > 0 ? "tab.prev" : "tab.next");
   }
 
-  syncPanel(space, panel, body, enabled) {
+  savedPanels() {
+    try {
+      const panels = JSON.parse(localStorage.getItem("panels") ?? "{}");
+      if (panels && typeof panels === "object" && !Array.isArray(panels)) return panels;
+    } catch {}
+    return {};
+  }
+
+  savePanel(spaceId, value) {
+    if (checking()) return;
+    const panels = this.savedPanels();
+    if (panels[spaceId] === value) return;
+    this.panels = { ...panels, [spaceId]: value };
+    localStorage.setItem("panels", JSON.stringify(this.panels));
+  }
+
+  showPanel(value, cx) {
+    const pending = { want: value };
+    this.pending = pending;
+    if (!checking() && cx?.timer) {
+      cx.timer.after(1000, (cx) => {
+        if (this.pending !== pending) return;
+        this.pending = null;
+        cx.notify();
+      });
+    }
+    if (value) {
+      run("layout.select", { stack: "panel-body", child: value });
+      run("layout.show", { id: "panel" });
+    } else {
+      run("layout.hide", { id: "panel" });
+    }
+  }
+
+  choosePanel(space, value, cx) {
+    if (space) this.savePanel(space.id, value);
+    this.showPanel(value, cx);
+  }
+
+  syncPanel(space, panel, body, enabled, cx) {
     if (!space || !panel) return;
     const now = panel.hidden ? null : body?.active ?? null;
+    const stored = this.savedPanels()[space.id];
     if (space.id !== this.space) {
-      const first = this.space === undefined;
+      const switching = this.space !== undefined;
       this.space = space.id;
       this.pending = null;
-      if (!(first && !(space.id in this.panels))) {
-        const stored = this.panels[space.id] ?? null;
-        const want = enabled.includes(stored) ? stored : null;
-        if (want !== now) {
-          this.pending = { want, until: Date.now() + 1000 };
-          if (want) { run("layout.select", { stack: "panel-body", child: want }); run("layout.show", { id: "panel" }); }
-          else run("layout.hide", { id: "panel" });
-          return;
-        }
+      const want = enabled.includes(stored) ? stored : null;
+      if (switching && want !== now) {
+        this.showPanel(want, cx);
+        return;
       }
     }
-    if (this.pending) {
-      if (this.pending.want !== now && Date.now() < this.pending.until) return;
-      this.pending = null;
+    if (this.pending && this.pending.want !== now) return;
+    this.pending = null;
+    if (now !== null || typeof stored !== "string" || enabled.includes(stored)) {
+      this.savePanel(space.id, now);
     }
-    if (this.panels[space.id] === now) return;
-    this.panels[space.id] = now;
-    localStorage.setItem("panels", JSON.stringify(this.panels));
   }
 
   emitReviewNotification(rec) {
@@ -340,8 +433,14 @@ export default class PlusTabs extends View {
   }
 
   close() {
+    this.measuring?.cancel?.();
+    this.measuring = null;
     this.cancelGitWatch(this.gitCtx);
     this.gitCtx = null;
+    this.scroll?.release?.();
+    this.scroll = null;
+    this.menu?.scroll?.release?.();
+    if (this.menu) this.menu.scroll = null;
   }
 
   activeGitLocation() {
@@ -540,8 +639,82 @@ export default class PlusTabs extends View {
     });
   }
 
+  renderMenu(t) {
+    const close = () => closeOverlay(props().overlay);
+    const allPanes = panes();
+    const rawTabs = spaces().find((s) => s.active)?.tabs ?? [];
+    const pinnedSet = new Set(shared("plus.tabs.pinned") ?? []);
+    const ordered = [...rawTabs.filter((tab) => pinnedSet.has(tab.id)), ...rawTabs.filter((tab) => !pinnedSet.has(tab.id))];
+    const tabs = ordered.filter((tab) => this.menu.ids.includes(tab.id));
+    const pick = (tab) => {
+      close();
+      run("tab.select", { id: tab.id });
+    };
+    return v_flex()
+      .id("hidden-tabs")
+      .track_focus(this.menu.focus)
+      .w_full()
+      .min_h(0)
+      .p(5)
+      .bg(t.popover)
+      .text_size(12.8)
+      .when(tabs.length > 9, (el) => el.h(300).overflow_y_scrollbar().mode("hover").track_scroll(this.menu.scroll))
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") close();
+        else if ((e.key === "up" || e.key === "down") && tabs.length) {
+          this.menu.at = (this.menu.at + (e.key === "down" ? 1 : tabs.length - 1)) % tabs.length;
+          if (tabs.length > 9) this.menu.scroll.scroll_to_item(this.menu.at);
+        } else if (e.key === "enter") {
+          if (tabs[this.menu.at]) pick(tabs[this.menu.at]);
+        } else return;
+        cx.stop_propagation();
+        cx.notify();
+      })
+      .children(
+        tabs.map((tab, i) => {
+          const lead = allPanes.find((p) => p.tab === tab.id && p.program?.agent) ?? allPanes.find((p) => p.tab === tab.id);
+          const program = lead?.program;
+          const modName = !program?.icon && lead?.mod ? lead.mod : null;
+          const isPinned = pinnedSet.has(tab.id);
+          return h_flex()
+            .id(`hidden-tab-${tab.id}`)
+            .h(31)
+            .px(8)
+            .gap(9)
+            .rounded(7)
+            .items_center()
+            .flex_none()
+            .text_color(t.foreground)
+            .when(i === this.menu.at, (el) => el.bg(t.selected))
+            .hover((s) => s.bg(t.hover))
+            .cursor_pointer()
+            .on_click(() => pick(tab))
+            .when(isPinned, (el) => el.child(svg("mods/plus-tabs/assets/pin.svg").size(11).flex_none().text_color(t.accent)))
+            .child(
+              div()
+                .size(14)
+                .flex_none()
+                .when(Boolean(program?.icon), (el) =>
+                  el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)),
+                )
+                .when(!program?.icon && Boolean(modName), (el) =>
+                  el.child(svg(`mods/plus-tabs/assets/${modIconName(modName)}.svg`).size(14).text_color(t.muted)),
+                ),
+            )
+            .child(div().flex_1().min_w(0).truncate().child(label(tab, lead)))
+            .when(tab.status === "working", (el) =>
+              el.child(svg("mods/plus-tabs/assets/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)),
+            )
+            .when(tab.status === "blocked" || tab.status === "done", (el) =>
+              el.child(div().size(6).rounded(3).flex_none().bg(t[tab.status])),
+            );
+        }),
+      );
+  }
+
   render(cx) {
     const t = theme();
+    if (this.menu) return this.renderMenu(t);
     const allSpaces = spaces();
     const allPanes = panes();
     const root = layout();
@@ -574,9 +747,6 @@ export default class PlusTabs extends View {
     const normalTabs = rawTabs.filter((tab) => !pinnedSet.has(tab.id));
     const shown = [...pinnedTabs, ...normalTabs];
     const shownIds = new Set(shown.map((tab) => tab.id));
-    for (const id of this.tabWidths.keys()) {
-      if (!shownIds.has(id)) this.tabWidths.delete(id);
-    }
 
     const active = shown.findIndex((tab) => tab.active);
     const selected = shown[active]?.id;
@@ -605,7 +775,7 @@ export default class PlusTabs extends View {
     const body = findLayoutNode(root, "panel-body");
     const rawEnabled = shared("workspace.panels") ?? ["files", "changes", "sessions", "subagents"];
     const enabled = [...new Set([...rawEnabled, "sessions", "subagents"])];
-    this.syncPanel(space, panel, body, enabled);
+    this.syncPanel(space, panel, body, enabled, cx);
     if (!checking()) this.tickGitBadge(cx, { fromRender: true });
 
     const changeCount = (shared("plus.changes.counts") ?? {})[space?.id] ?? 0;
@@ -671,6 +841,7 @@ export default class PlusTabs extends View {
 
       const tabEl = h_flex()
         .id(`tab-${c.id}`)
+        .relative()
         .h(TAB_HEIGHT)
         .px(squeeze ? 4 : isPinned ? 9 : 12)
         .gap(squeeze ? 4 : 6)
@@ -692,16 +863,17 @@ export default class PlusTabs extends View {
         })
         .on_mouse_down("left", (e, cx) => {
           cx.stop_propagation();
-          this.pressed = i;
+          this.pressed = c.id;
           if (e.click_count === 2) run("tab.rename", { id: c.id });
         })
-        .on_mouse_up("left", () => {
+        .on_mouse_up("left", (_e, cx) => {
+          cx.stop_propagation();
           const from = this.pressed;
           this.pressed = null;
-          if (from !== null && from !== i && shown[from]) {
+          if (from && from !== c.id && shownIds.has(from)) {
             const targetIdx = rawTabs.findIndex((x) => x.id === c.id);
-            if (targetIdx >= 0) run("tab.move", { id: shown[from].id, index: targetIdx + 1 });
-          } else {
+            if (targetIdx >= 0) run("tab.move", { id: from, index: targetIdx + 1 });
+          } else if (from === c.id) {
             run("tab.select", { id: c.id });
           }
         })
@@ -738,19 +910,7 @@ export default class PlusTabs extends View {
         )
         .when(showTabIcons && Boolean(modName), (el) =>
           el.child(
-            svg(
-              `mods/plus-tabs/assets/${
-                modName === "plus-diff"
-                  ? "git-branch"
-                  : modName === "plus-sessions"
-                    ? "messages"
-                    : modName === "plus-subagents"
-                      ? "layers"
-                      : modName === "plus-empty"
-                        ? NEW_TAB_ICON
-                        : "file-text"
-              }.svg`,
-            )
+            svg(`mods/plus-tabs/assets/${modIconName(modName)}.svg`)
               .size(13.5)
               .flex_none()
               .text_color(c.active ? t.accent : t.muted),
@@ -766,7 +926,7 @@ export default class PlusTabs extends View {
         .when(!squeeze && (c.status === "blocked" || c.status === "done"), (el) =>
           el.child(div().size(6).rounded(3).bg(t[c.status])),
         )
-        .when(showClose, (el) =>
+        .when(c.active && showClose, (el) =>
           el.child(
             div()
               .id(`close-${c.id}`)
@@ -775,6 +935,27 @@ export default class PlusTabs extends View {
               .text_color(closeInk ?? t.dim)
               .hover((s) => s.bg(t.hover).text_color(ink))
               .on_mouse_down("left", stop)
+              .on_mouse_up("left", stop)
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                closeTab(c);
+              })
+              .child(svg("mods/plus-tabs/assets/close.svg").size(11.5)),
+          ),
+        )
+        .when(!c.active && showClose, (el) =>
+          el.child(
+            div()
+              .id(`close-${c.id}`)
+              .absolute()
+              .right(5)
+              .p(2)
+              .rounded(4)
+              .bg(t.hover)
+              .text_color(t.dim)
+              .hover((s) => s.bg(t.raised).text_color(ink))
+              .on_mouse_down("left", stop)
+              .on_mouse_up("left", stop)
               .on_click((_e, cx) => {
                 cx.stop_propagation();
                 closeTab(c);
@@ -791,18 +972,88 @@ export default class PlusTabs extends View {
         .flex_none()
         .when(c.active && !compact, (el) => el.px(9))
         .on_size_change((size, cx) => {
-          const width = size?.width ?? 0;
-          if (Math.abs(width - (this.tabWidths.get(c.id) ?? 0)) <= 1) return;
-          this.tabWidths.set(c.id, width);
+          const width = (size?.width ?? 0) / zoom;
+          if (Math.abs(width - (this.widths.get(c.id) ?? 0)) <= 0.5) return;
+          this.widths.set(c.id, width);
           if (i <= active) {
             this.scroll.scroll_to_item(active);
             cx.notify();
           }
+          this.measure(cx);
         })
         .child(tabEl)
         .when(c.active && !compact, (el) => el.child(foot("left").left(0)))
         .when(c.active && !compact, (el) => el.child(foot("right").right(0)));
     };
+
+    this.shown = shown;
+    for (const id of this.widths.keys()) {
+      if (!shownIds.has(id)) this.widths.delete(id);
+    }
+    if (!shown.length) {
+      this.measuring?.cancel?.();
+      this.measuring = null;
+      this.edges = { left: [], right: [] };
+    }
+    const shape = `${[...shownIds]}|${selected}|${this.rowWidth}`;
+    if (shape !== this.shape) {
+      this.shape = shape;
+      this.measure(cx);
+    }
+    const hiddenLeft = this.edges.left.filter((id) => shownIds.has(id));
+    const hiddenRight = this.edges.right.filter((id) => shownIds.has(id));
+    const more = (side, hidden) =>
+      div()
+        .h(TAB_HEIGHT)
+        .self_end()
+        .flex_none()
+        .flex()
+        .items_center()
+        .when(side === "left", (el) => el.mr(2))
+        .when(side === "right", (el) => el.ml(2).mr(4))
+        .child(
+          h_flex()
+            .id(`more-${side}`)
+            .h(22)
+            .px(7)
+            .items_center()
+            .rounded(11)
+            .text_size(11.5)
+            .font_medium()
+            .cursor_pointer()
+            .bg(t.raised)
+            .text_color(t.muted)
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .tooltip(tr(`还有 ${hidden.length} 个标签页`, `${hidden.length} more tabs`))
+            .on_mouse_down("left", stop)
+            .on_click(() =>
+              openOverlay({
+                mod: "plus-tabs",
+                kind: "popup",
+                width: 220,
+                height: Math.min(310, hidden.length * 31 + 10),
+                props: { hidden },
+              }),
+            )
+            .child(side === "left" ? `‹ ${hidden.length}` : `${hidden.length} ›`),
+        );
+    const rect = PathBuilder.fill().move_to("0%", "0%").line_to("100%", "0%").line_to("100%", "100%").line_to("0%", "100%").close().build();
+    const fade = (side) =>
+      div()
+        .absolute()
+        .top(0)
+        .h_full()
+        .w(36)
+        .when(side === "left", (el) => el.left(0))
+        .when(side === "right", (el) => el.right(0))
+        .child(
+          globalThis.window
+            .paint_path(rect, Background.linear_gradient(side === "left" ? 270 : 90, withAlpha(t.chrome, "00"), t.chrome))
+            .absolute()
+            .top(0)
+            .left(0)
+            .size_full(),
+        );
 
     const panelButton = (id, labelText, iconName) => {
       const on = panel && !panel.hidden && body?.active === id;
@@ -821,13 +1072,7 @@ export default class PlusTabs extends View {
         .text_color(on ? t.foreground : t.muted)
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_mouse_down("left", stop)
-        .on_click(() => {
-          if (on) run("layout.hide", { id: "panel" });
-          else {
-            run("layout.select", { stack: "panel-body", child: id });
-            run("layout.show", { id: "panel" });
-          }
-        })
+        .on_click((_e, cx) => this.choosePanel(space, on ? null : id, cx))
         .child(svg(`mods/plus-tabs/assets/${iconName}.svg`).size(13.5))
         .when(showPanelLabels, (el) => el.child(labelText));
     };
@@ -868,7 +1113,6 @@ export default class PlusTabs extends View {
       .on_mouse_up("middle", () => {
         this.middlePressed = null;
       })
-      .on_scroll_wheel((e) => this.wheel(e))
       .when(Boolean(sidebar?.hidden), (el) =>
         el.child(
           h_flex()
@@ -893,6 +1137,7 @@ export default class PlusTabs extends View {
             ),
         ),
       )
+      .when(hiddenLeft.length > 0, (el) => el.child(more("left", hiddenLeft)))
       .child(
         div()
           .relative()
@@ -906,6 +1151,10 @@ export default class PlusTabs extends View {
               .items_end()
               .overflow_x_scroll()
               .track_scroll(this.scroll)
+              .on_scroll_wheel((e, cx) => {
+                this.wheel(e);
+                this.measure(cx);
+              })
               .on_size_change((size, cx) => {
                 const width = size?.width ?? 0;
                 if (Math.abs(width - this.lastScrollWidth) <= 1) return;
@@ -914,13 +1163,14 @@ export default class PlusTabs extends View {
                   this.scroll.scroll_to_item(active);
                   cx.notify();
                 }
+                this.measure(cx);
               })
               .children(shown.map(item)),
           )
-          .when(shown.length > 0, (el) =>
-            el.child(Scrollbar.horizontal("tab-scroll").viewport_from_layout().absolute().top(6).left(0).right(0).h(9)),
-          ),
+          .when(hiddenLeft.length > 0, (el) => el.child(fade("left")))
+          .when(hiddenRight.length > 0, (el) => el.child(fade("right"))),
       )
+      .when(hiddenRight.length > 0, (el) => el.child(more("right", hiddenRight)))
       .child(
         div()
           .h(TAB_HEIGHT)
@@ -984,13 +1234,13 @@ export default class PlusTabs extends View {
                 ),
               )
               .on_mouse_down("left", stop)
-              .on_click((e) => {
+              .on_click((e, cx) => {
                 if (e?.modifiers?.control || e?.modifiers?.shift) {
                   openSessionsTab(space?.id);
                   return;
                 }
                 if (sessPanelOn) {
-                  run("layout.hide", { id: "panel" });
+                  this.choosePanel(space, null, cx);
                 } else if (sessTabActive) {
                   const activeSessTab = shown.find(
                     (tb) => tb.active && allPanes.some((p) => p.tab === tb.id && p.mod === "plus-sessions"),
@@ -998,11 +1248,9 @@ export default class PlusTabs extends View {
                   if (activeSessTab) {
                     closeTabKeepSpace(activeSessTab.id, { skipConfirm: true });
                   }
-                  run("layout.select", { stack: "panel-body", child: "sessions" });
-                  run("layout.show", { id: "panel" });
+                  this.choosePanel(space, "sessions", cx);
                 } else {
-                  run("layout.select", { stack: "panel-body", child: "sessions" });
-                  run("layout.show", { id: "panel" });
+                  this.choosePanel(space, "sessions", cx);
                 }
               })
               .child(svg("mods/plus-tabs/assets/messages.svg").size(13.5))
@@ -1029,13 +1277,13 @@ export default class PlusTabs extends View {
                 ),
               )
               .on_mouse_down("left", stop)
-              .on_click((e) => {
+              .on_click((e, cx) => {
                 if (e?.modifiers?.control || e?.modifiers?.shift) {
                   openSubagentsTab(space?.id);
                   return;
                 }
                 if (subPanelOn) {
-                  run("layout.hide", { id: "panel" });
+                  this.choosePanel(space, null, cx);
                 } else if (subTabActive) {
                   const activeSubTab = shown.find(
                     (tb) => tb.active && allPanes.some((p) => p.tab === tb.id && p.mod === "plus-subagents"),
@@ -1043,11 +1291,9 @@ export default class PlusTabs extends View {
                   if (activeSubTab) {
                     closeTabKeepSpace(activeSubTab.id, { skipConfirm: true });
                   }
-                  run("layout.select", { stack: "panel-body", child: "subagents" });
-                  run("layout.show", { id: "panel" });
+                  this.choosePanel(space, "subagents", cx);
                 } else {
-                  run("layout.select", { stack: "panel-body", child: "subagents" });
-                  run("layout.show", { id: "panel" });
+                  this.choosePanel(space, "subagents", cx);
                 }
               })
               .child(svg("mods/plus-tabs/assets/layers.svg").size(13.5))
@@ -1081,23 +1327,21 @@ export default class PlusTabs extends View {
               .hover((s) => s.bg(t.hover).text_color(t.foreground))
               .tooltip(tr("切换右侧 Git 面板（变更与提交树）· Ctrl+点击打开全屏双栏视图", "Toggle Git sidebar (changes & commit graph) · Ctrl+Click for full diff tab"))
               .on_mouse_down("left", stop)
-              .on_click((e) => {
+              .on_click((e, cx) => {
                 if (e?.modifiers?.control || e?.modifiers?.shift) {
                   openDiffTab(space?.id);
                   return;
                 }
                 if (gitPanelOn) {
-                  run("layout.hide", { id: "panel" });
+                  this.choosePanel(space, null, cx);
                 } else if (diffActive) {
                   const activeDiffTab = shown.find((tb) => tb.active && allPanes.some((p) => p.tab === tb.id && p.mod === "plus-diff"));
                   if (activeDiffTab) {
                     closeTabKeepSpace(activeDiffTab.id, { skipConfirm: true });
                   }
-                  run("layout.select", { stack: "panel-body", child: "changes" });
-                  run("layout.show", { id: "panel" });
+                  this.choosePanel(space, "changes", cx);
                 } else {
-                  run("layout.select", { stack: "panel-body", child: "changes" });
-                  run("layout.show", { id: "panel" });
+                  this.choosePanel(space, "changes", cx);
                 }
               })
               .child(svg("mods/plus-tabs/assets/git-branch.svg").size(13.5))

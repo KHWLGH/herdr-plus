@@ -133,8 +133,12 @@ export default class PlusChrome extends View {
         height: 320,
         props: { menu: "machines" },
       });
-    const { app, core } = updates();
-    const updateReady = Boolean(app?.ready || (core?.ready && !core?.managed));
+    const { app, core, mode } = updates();
+    const updateReady = Boolean(
+      app?.ready ||
+      (app?.available && !(mode === "auto" && app?.downloading)) ||
+      (core?.ready && !core?.managed),
+    );
     const settingsBtn = this.button(t, "sheet-settings", "settings", tr("设置", "Settings"), () =>
       run("mod.open", { name: "plus-settings" }),
     )

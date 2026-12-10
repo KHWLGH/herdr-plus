@@ -2099,73 +2099,171 @@ export default class PlusSettings extends View {
 
   updates(t) {
     const u = updates();
+    const a = u.app ?? {};
+    const c = u.core ?? {};
+    const mode = u.mode ?? "auto";
+    const checks = !u.off_because && u.checks !== false;
     const at = (secs) => {
       const d = new Date(secs * 1000);
       return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
     };
-    const checked = u.checked ? tr(` 上次检查 ${at(u.checked)}。`, ` Last checked at ${at(u.checked)}.`) : "";
-    const result = u.checking
-      ? tr("正在检查更新…", "Checking for updates…")
-      : u.checked
-        ? tr(`已是最新版本。${checked}`, `Up to date.${checked}`)
-        : tr("暂未完成检查，请检查网络连接后重试。", "Not checked yet — check your connection and try again.");
     const asked = this.asked && Date.now() - this.asked < 3000;
-    const check = (id) =>
-      !u.checks
-        ? null
-        : u.checking && this.asked
-          ? div().px(12).py(5).text_size(13).text_color(t.dim).child(tr("正在检查…", "Checking…"))
-          : asked && u.checked && !u.checking
-            ? div().px(12).py(5).text_size(13).text_color(t.ansi2).child(tr("✓ 已是最新", "✓ Up to date"))
-            : this.button(t, id, tr("立即检查", "Check now"), (_e, cx) => {
-                this.asked = Date.now();
-                this.updateChecking = updates().checking;
-                run("app.check_updates");
-                cx.notify();
-              });
+    const current = !a.ready && !a.available && !c.ready;
+    const result = u.checking
+      ? null
+      : u.checked
+        ? `${current ? `${asked ? "✓ " : ""}${tr("已是最新版本。", "Up to date.")} ` : ""}${tr(`上次检查 ${at(u.checked)}。`, `Checked at ${at(u.checked)}.`)}`
+        : u.check_failed
+          ? tr("暂未完成检查，请检查网络连接后重试。", "No successful check. Check your connection and try again.")
+          : mode === "off"
+            ? tr("自动检查已关闭。", "Automatic checks are off.")
+            : tr("每小时自动检查一次更新。", "Checks for updates every hour.");
+    const check = u.checking
+      ? div().px(12).py(5).text_size(13).text_color(t.dim).child(tr("正在检查…", "Checking…"))
+      : this.button(t, "st-check-updates", tr("立即检查", "Check now"), (_e, cx) => {
+          this.asked = Date.now();
+          this.updateChecking = updates().checking;
+          run("app.check_updates");
+          cx.notify();
+        });
     const primary = (id, label, f) => this.primaryButton(t, id, label, f);
-    const app = !u.app.updates
-      ? [tr("源码构建版本：请通过 Git 拉取更新。", "Built from source — pull updates via Git."), null]
-      : u.app.ready
+    const disabled = tr(
+      `已通过环境变量 ${u.off_because || "HERDR_APP_NO_UPDATE"} 关闭更新。`,
+      `Updates are turned off by ${u.off_because || "HERDR_APP_NO_UPDATE"}.`,
+    );
+    const ready = !u.off_because && a.updates && a.ready;
+    const staged = !ready
+      ? null
+      : mode === "auto"
+        ? tr(`新版本 ${ready} 已就绪，退出或重启时将自动安装。`, `${ready} is ready. It installs when you quit or restart.`)
+        : tr(`新版本 ${ready} 已就绪，请重启以安装更新。`, `${ready} is ready. Restart to install it.`);
+    let app;
+    if (u.off_because) {
+      app = [disabled, null];
+    } else if (!a.updates) {
+      app = [tr("源码构建版本：请通过 Git 拉取更新。", "This build updates with git."), null];
+    } else if (a.downloading) {
+      app = [
+        a.available
+          ? tr(`正在下载 ${a.available}…`, `Downloading ${a.available}…`)
+          : tr("正在下载更新…", "Downloading…"),
+        null,
+      ];
+    } else if (a.available || a.error) {
+      app = [
+        a.error
+          ? tr(`下载失败：${a.error}`, `Download failed. ${a.error}`)
+          : tr(`已有新版本 ${a.available} 可供下载。`, `${a.available} is available.`),
+        a.available
+          ? primary("st-app-download", a.error ? tr("重试", "Try again") : tr("下载更新", "Download"), () =>
+              run("app.download_update"),
+            )
+          : null,
+      ];
+    } else {
+      app = [null, null];
+    }
+    const core = u.off_because
+      ? [tr("应用内核心更新已关闭。", "In-app core updates are off."), null]
+      : c.managed
         ? [
-            tr(`新版本 ${u.app.ready} 已就绪，可立即重启更新（或退出时自动更新）。`, `Version ${u.app.ready} is ready to install on restart.`),
-            primary("st-app-update", tr("重启并更新", "Restart & Update"), () => run("app.update")),
+            tr(
+              `由 ${c.managed} 托管：请通过包管理器更新。${c.ready ? ` 已有新版本 ${c.ready}。` : ""}`,
+              `Managed by ${c.managed}.${c.ready ? ` ${c.ready} is available.` : ""}`,
+            ),
+            null,
           ]
-        : [result, check("st-check-app")];
-    const c = u.core;
-    const core = c.managed
-      ? [
-          tr(
-            `由 ${c.managed} 托管：请通过包管理器更新。${c.ready ? ` 已有新版本 ${c.ready}。` : ""}`,
-            `Managed by ${c.managed}: update via your package manager.${c.ready ? ` ${c.ready} available.` : ""}`,
-          ),
-          u.checks ? check("st-check-core") : null,
-        ]
-      : c.updating
-        ? [tr("正在更新…你的终端会保持运行。", "Updating… your terminals stay running."), null]
-        : c.error
-          ? [tr(`更新失败：${c.error}`, `Update failed: ${c.error}`), primary("st-core-retry", tr("重试", "Retry"), () => run("app.update_core"))]
-          : c.ready
+        : c.updating
+          ? [tr("正在更新…你的终端会保持运行。", "Updating… your terminals stay running."), null]
+          : c.error
             ? [
-                tr(`新版本 ${c.ready} 已就绪，更新期间终端保持运行。`, `Version ${c.ready} is ready; terminals stay alive during update.`),
-                primary("st-core-update", tr("更新 herdr-core", "Update herdr-core"), () => run("app.update_core")),
+                tr(`更新失败：${c.error}`, `The update failed: ${c.error}`),
+                primary("st-core-retry", tr("重试", "Retry"), () => run("app.update_core")),
               ]
-            : u.checks
-              ? [result, check("st-check-core")]
-              : [tr("未检查：源码构建版本不自动检查更新。", "Not checked: source builds do not auto-check updates."), null];
-    const appRow = this.row(t, `Herdr ${u.app.version}`, app[0],
-      h_flex().max_w_full().gap(8).flex_wrap()
-        .child(this.button(t, "st-whats-new", tr("更新日志", "What's New"), () => {
-          closeOverlay(props()?.overlay);
-          run("app.whats_new");
-        }))
-        .when(Boolean(app[1]), (el) => el.child(app[1])));
-    return v_flex().w_full().gap(26)
-      .child(this.group(t, tr("Herdr 客户端", "Herdr App"), [appRow]))
-      .child(this.group(t, tr("herdr-core 后台核心", "herdr-core Daemon"), [
-        this.row(t, `herdr-core ${c.version ?? ""}`, core[0], core[1] ?? div()),
-      ], tr("Herdr 每小时检测客户端与核心更新。herdr-core 托管终端进程，更新期间终端会继续运行。",
-        "Herdr checks for app and core updates hourly. herdr-core keeps terminal processes running during updates.")));
+            : c.ready
+              ? [
+                  tr(
+                    `新版本 ${c.ready} 已就绪，更新期间终端保持运行。`,
+                    `${c.ready} is available. Your terminals keep running through the update.`,
+                  ),
+                  primary("st-core-update", tr("更新 herdr-core", "Update herdr-core"), () => run("app.update_core")),
+                ]
+              : checks
+                ? [null, null]
+                : [tr("当前构建不自动检查核心更新。", "This build does not check for new core releases."), null];
+
+    const descriptions = {
+      auto: tr("每小时检查一次，并在退出或重启时自动安装已下载的更新。", "Checks hourly and installs downloaded updates when you quit or restart."),
+      notify: tr("每小时检查一次，由你决定何时下载与重启。", "Checks hourly. You choose when to download and restart."),
+      off: tr("仅在你点击「立即检查」时检查更新。", "Checks only when you choose Check now."),
+    };
+    const modeChoices = [
+      { value: "auto", label: tr("自动", "Automatic") },
+      { value: "notify", label: tr("仅提醒", "Notify only") },
+      { value: "off", label: tr("关闭", "Off") },
+    ];
+    return v_flex()
+      .w_full()
+      .gap(26)
+      .when(checks, (el) =>
+        el.child(
+          this.group(t, tr("更新策略", "Update mode"), [
+            this.row(
+              t,
+              tr("客户端更新", "App updates"),
+              descriptions[mode] ?? descriptions.auto,
+              this.segmentedPicker(
+                t,
+                "st-updates",
+                modeChoices,
+                mode,
+                (value, cx) =>
+                  this.change((p) => {
+                    if (value === "auto") delete p.updates;
+                    else p.updates = value;
+                  }, cx),
+                {},
+                null,
+              ),
+            ),
+            this.row(t, tr("检查更新", "Check for updates"), result, check),
+          ]),
+        ),
+      )
+      .child(
+        this.group(t, tr("Herdr 客户端", "Herdr"), [
+          this.row(
+            t,
+            `Herdr ${a.version ?? ""}`,
+            [app[0], staged].filter(Boolean).join(" "),
+            h_flex()
+              .max_w_full()
+              .flex_wrap()
+              .gap(8)
+              .child(
+                this.button(t, "st-whats-new", tr("更新日志", "What's new"), () => {
+                  closeOverlay(props()?.overlay);
+                  run("app.whats_new");
+                }),
+              )
+              .when(Boolean(app[1]), (el) => el.child(app[1]))
+              .when(Boolean(ready), (el) =>
+                el.child(primary("st-app-update", tr("重启并更新", "Restart to update"), () => run("app.update"))),
+              ),
+          ),
+        ]),
+      )
+      .child(
+        this.group(
+          t,
+          tr("herdr-core 后台核心", "herdr-core"),
+          [this.row(t, `herdr-core ${c.version ?? ""}`, core[0], core[1] ?? div())],
+          tr(
+            "herdr-core 负责托管终端进程，更新期间终端会继续运行。",
+            "herdr-core keeps terminal processes running during updates.",
+          ),
+        ),
+      );
   }
 
   report(t, id, title, about, report) {
@@ -2244,7 +2342,11 @@ export default class PlusSettings extends View {
   render(cx) {
     const t = theme();
     const u = updates();
-    const waiting = Boolean(u.app.ready || (u.core.ready && !u.core.managed));
+    const waiting = Boolean(
+      u.app?.ready ||
+      (u.app?.available && !(u.mode === "auto" && u.app?.downloading)) ||
+      (u.core?.ready && !u.core?.managed),
+    );
     const viewport = globalThis.window.viewport_size();
     const zoom = settings().zoom ?? 1;
     const compact = viewport.width / zoom < 700;

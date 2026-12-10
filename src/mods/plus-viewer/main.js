@@ -1,5 +1,5 @@
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, Editor, EditorState, Input, InputState, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, Editor, EditorState, Input, InputState, ScrollHandle, Scrollbar } from "gpui-base";
 import {
   props,
   theme,
@@ -36,6 +36,7 @@ import {
   collectAllImageSources,
   collectAllMermaidBlocks,
   findMatchRanges,
+  IMAGE_EXTS,
   isDarkColorHex,
   measureDisplayWidth,
   parseInlineTokens,
@@ -68,7 +69,14 @@ const LANG_MAP = {
 };
 
 const MD_EXTS = new Set(["md", "mdx", "markdown"]);
-const IMG_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "svg", "bmp", "ico"]);
+const IMG_EXTS = IMAGE_EXTS;
+const WINDOW_THRESHOLD = 70;
+const WINDOW_MIN_BLOCKS = 70;
+const WINDOW_OVERSCAN_BLOCKS = 22;
+const RENDER_BUDGET_MS = 26;
+const CODE_LINE_PREVIEW_CAP = 140;
+const TABLE_ROW_PREVIEW_CAP = 50;
+const LIST_ITEM_PREVIEW_CAP = 100;
 
 // GitHub Primer official alert tokens (light & dark)
 const ALERT_STYLES = {
@@ -195,7 +203,7 @@ function splitWrapChunks(text) {
   let curCols = 0;
   for (const piece of pieces) {
     const pCols = partDisplayCols(piece);
-    if (cur && curCols + pCols <= 12) {
+    if (cur && curCols + pCols <= 20) {
       cur += piece;
       curCols += pCols;
     } else {
@@ -242,10 +250,27 @@ export default class PlusViewer extends View {
     this.showToc = false;
     this.softWrap = true;
     this.docWidth = 760;
+    this.docHeight = 680;
     this.docRev = 0;
+    this.imgPaintRev = 0;
+    this.mdImgPaintRev = 0;
+    this.imgSettleTimers = [];
+    this.mdImgSettleTimers = [];
     this.editGen = 0;
     this.notifyScheduled = false;
     this.parsedMd = { blocks: [], headings: [], refMap: {}, footnoteOrder: {}, anchorToBlock: {} };
+    this.docImages = [];
+    this.docMermaids = [];
+    this.docHasImages = false;
+    this.blockHeights = [];
+    this.blockOffsets = [];
+    this.mdWindow = { start: 0, end: WINDOW_MIN_BLOCKS };
+    this.expandedBlocks = new Set();
+    this.scrollSyncTimer = null;
+    this.scrollWheelTimer = null;
+    this.ownPaneId = props()?.pane ?? null;
+    this.renderFont = null;
+    this.renderDeadline = Infinity;
     this.resetMdCache();
     this.stagedImages = {}; // src -> { status, relPath, width, height, error }
     this.stagedMermaid = {}; // cacheKey -> { status, relPath, width, height, kind, title }
@@ -275,7 +300,7 @@ export default class PlusViewer extends View {
     this.findInput = InputState.new({ placeholder: tr("在预览中查找… (Enter 下一个)", "Find in preview… (Enter next)") });
     this.findInput.on("change", (_e, cx) => {
       this.findQuery = this.findInput.value();
-      this.recomputeFindHits(true);
+      this.recomputeFindHits(true, cx);
       cx.notify();
     });
     this.findInput.on("submit", (_e, cx) => {
@@ -283,7 +308,10 @@ export default class PlusViewer extends View {
     });
 
     const p = props() ?? {};
-    if (p.lightbox) return;
+    if (p.lightbox) {
+      if (!checking()) this.scheduleStandaloneImgSettle(cx, 0);
+      return;
+    }
     if (checking()) return;
 
     cx.spawn(async (cx) => {
@@ -296,6 +324,9 @@ export default class PlusViewer extends View {
 
     const initialReq = shared("plus.viewer.request");
     if (p.root && p.file) {
+      if (initialReq?.at && p.viewerId && initialReq.viewerId === p.viewerId) {
+        this.lastReqAt = initialReq.at;
+      }
       this.loadTarget(p.root, p.file, p.on ?? null, p.line ?? null, cx, p.anchor ?? null);
     } else if (initialReq?.root && initialReq?.file) {
       this.lastReqAt = initialReq.at ?? 0;
@@ -305,22 +336,215 @@ export default class PlusViewer extends View {
 
   close() {
     this.cancelFileWatch();
+    this.cancelImgSettleTimers();
+    this.cancelMdImgSettleTimers();
+    this.scrollSyncTimer?.cancel?.();
+    this.scrollSyncTimer = null;
+    this.scrollWheelTimer?.cancel?.();
+    this.scrollWheelTimer = null;
     this.docRev++;
     this.editGen++;
     this.editor?.release();
     this.editor = null;
     this.findInput?.release();
     this.findInput = null;
+    this.mdScroll?.release?.();
+    this.mdScroll = null;
   }
 
-  resetMdCache() {
-    this.mdCache = {
+  createMdCache() {
+    return {
       inline: new Map(),
       chunks: new Map(),
       tableWeights: new WeakMap(),
       codeLines: new Map(),
+      latexParsed: new Map(),
       mermaidParsed: new Map(),
     };
+  }
+
+  resetMdCache() {
+    this.mdCache = this.createMdCache();
+  }
+
+  estimateBlockHeight(b) {
+    if (!b) return 24;
+    switch (b.type) {
+      case "heading":
+        return b.level <= 2 ? 52 : 38;
+      case "hr":
+        return 22;
+      case "code": {
+        if (/^mermaid$/i.test(String(b.lang || "").trim())) return 320;
+        const lineCount = String(b.code ?? "").split("\n").length;
+        return Math.min(lineCount, CODE_LINE_PREVIEW_CAP) * 19 + 48;
+      }
+      case "math":
+        return 110;
+      case "table": {
+        const rowCount = (b.rowCells ?? b.rows ?? []).length;
+        return (Math.min(rowCount, TABLE_ROW_PREVIEW_CAP) + 1) * 34 + 20;
+      }
+      case "image":
+        return 260;
+      case "image_row":
+        return 40;
+      case "figure":
+        return 300;
+      case "float_media":
+        return 240;
+      case "frontmatter":
+        return 120;
+      case "list":
+      case "task_list":
+        return Math.min((b.items ?? []).length, LIST_ITEM_PREVIEW_CAP) * 26 + 12;
+      case "def_list":
+        return Math.min((b.items ?? []).length, 40) * 44 + 12;
+      case "alert":
+      case "blockquote":
+      case "details":
+      case "group":
+        return Math.max(90, Math.min(420, (b.children?.length ?? 1) * 42));
+      case "footnotes":
+        return Math.min((b.items ?? []).length, 40) * 32 + 40;
+      default:
+        return Math.max(24, Math.ceil((b.text?.length ?? 40) / 52) * 22);
+    }
+  }
+
+  computeBlockLayout(blocks) {
+    const heights = new Array(blocks.length);
+    const offsets = new Array(blocks.length);
+    let y = 22;
+    for (let i = 0; i < blocks.length; i++) {
+      offsets[i] = y;
+      const h = this.estimateBlockHeight(blocks[i]);
+      heights[i] = h;
+      y += h + 10;
+    }
+    return { heights, offsets };
+  }
+
+  computeMdWindow(blocks) {
+    const len = blocks?.length ?? 0;
+    if (len <= WINDOW_THRESHOLD) return { start: 0, end: len };
+    const rawOffY = this.mdScroll?.offset?.()?.y ?? 0;
+    const offY = Math.abs(rawOffY);
+    const viewH = Math.max(400, this.mdScroll?.viewport_size?.()?.height ?? this.docHeight ?? 680);
+    const offsets = this.blockOffsets;
+    const heights = this.blockHeights;
+    if (!offsets || offsets.length !== len) {
+      return { start: 0, end: Math.min(len, WINDOW_MIN_BLOCKS) };
+    }
+    const estTotalH = (offsets[len - 1] ?? 0) + (heights[len - 1] ?? 48);
+    const actualTotalH = this.mdScroll?.content_size?.()?.height ?? 0;
+    const rawScale = actualTotalH >= viewH && estTotalH > 0 ? estTotalH / actualTotalH : 1;
+    const scale = Math.max(0.25, Math.min(4, rawScale));
+    const scaledOffY = offY * scale;
+    const scaledViewH = viewH * scale;
+    let lo = 0;
+    let hi = len - 1;
+    let firstVis = len - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if ((offsets[mid] ?? 0) + (heights[mid] ?? 48) >= scaledOffY) {
+        firstVis = mid;
+        hi = mid - 1;
+      } else {
+        lo = mid + 1;
+      }
+    }
+    let lastVis = firstVis;
+    const bottomY = scaledOffY + scaledViewH;
+    lo = firstVis;
+    hi = len - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if ((offsets[mid] ?? 0) <= bottomY) {
+        lastVis = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    let start = Math.max(0, firstVis - WINDOW_OVERSCAN_BLOCKS);
+    let end = Math.min(len, lastVis + WINDOW_OVERSCAN_BLOCKS + 1);
+    if (end - start < WINDOW_MIN_BLOCKS) {
+      const missing = WINDOW_MIN_BLOCKS - (end - start);
+      const before = Math.min(start, Math.floor(missing / 2));
+      start -= before;
+      end = Math.min(len, end + (missing - before));
+      if (end - start < WINDOW_MIN_BLOCKS) {
+        start = Math.max(0, end - WINDOW_MIN_BLOCKS);
+      }
+    }
+    return { start, end, firstVis, lastVis };
+  }
+
+  syncMdWindow(cx) {
+    const blocks = this.parsedMd?.blocks;
+    if (!blocks || blocks.length <= WINDOW_THRESHOLD || this.mode === "edit" || !this.isViewerVisible()) return;
+    const target = this.computeMdWindow(blocks);
+    const cur = this.mdWindow ?? { start: 0, end: Math.min(blocks.length, WINDOW_MIN_BLOCKS) };
+    const nearStart = target.firstVis < cur.start + 8 && cur.start > 0;
+    const nearEnd = target.lastVis > cur.end - 9 && cur.end < blocks.length;
+    const disjoint = target.lastVis < cur.start || target.firstVis >= cur.end;
+    if (!nearStart && !nearEnd && !disjoint) return;
+    this.mdWindow = { start: target.start, end: target.end };
+    cx?.notify?.();
+  }
+
+  scheduleScrollWindowSync(cx) {
+    if ((this.parsedMd?.blocks?.length ?? 0) <= WINDOW_THRESHOLD) return;
+    this.scrollWheelTimer?.cancel?.();
+    const docRev = this.docRev;
+    this.scrollWheelTimer = cx.timer.after(60, (cx) => {
+      this.scrollWheelTimer = null;
+      if (this.docRev !== docRev) return;
+      this.syncMdWindow(cx);
+    });
+  }
+
+  ensureScrollSyncTimer(cx, active) {
+    if (!active) {
+      this.scrollSyncTimer?.cancel?.();
+      this.scrollSyncTimer = null;
+      return;
+    }
+    if (this.scrollSyncTimer) return;
+    const docRev = this.docRev;
+    this.scrollSyncTimer = cx.timer.every(180, (cx) => {
+      if (
+        this.docRev !== docRev ||
+        this.mode === "edit" ||
+        !this.isViewerVisible() ||
+        (this.parsedMd?.blocks?.length ?? 0) <= WINDOW_THRESHOLD
+      ) {
+        this.scrollSyncTimer?.cancel?.();
+        this.scrollSyncTimer = null;
+        return;
+      }
+      this.syncMdWindow(cx);
+    });
+  }
+
+  jumpToBlock(blockIndex, cx = null) {
+    const blocks = this.parsedMd?.blocks ?? [];
+    if (!blocks.length || !this.mdScroll) return;
+    const idx = Math.max(0, Math.min(blocks.length - 1, Number(blockIndex) || 0));
+    if (blocks.length > WINDOW_THRESHOLD) {
+      const start = Math.max(0, idx - 20);
+      const end = Math.min(blocks.length, Math.max(start + WINDOW_MIN_BLOCKS, idx + 55));
+      this.mdWindow = { start, end };
+      cx?.notify?.();
+    }
+    this.mdScroll.scroll_to_item(idx);
+    if (cx?.timer) {
+      const docRev = this.docRev;
+      cx.timer.after(35, () => {
+        if (this.docRev === docRev && this.mdScroll) this.mdScroll.scroll_to_item(idx);
+      });
+    }
   }
 
   scheduleNotify(cx) {
@@ -332,20 +556,88 @@ export default class PlusViewer extends View {
     });
   }
 
+  cancelImgSettleTimers() {
+    for (const tm of this.imgSettleTimers ?? []) tm?.cancel?.();
+    this.imgSettleTimers = [];
+  }
+
+  cancelMdImgSettleTimers() {
+    for (const tm of this.mdImgSettleTimers ?? []) tm?.cancel?.();
+    this.mdImgSettleTimers = [];
+  }
+
+  scheduleStandaloneImgSettle(cx, byteLength = 0) {
+    this.cancelImgSettleTimers();
+    const docRev = this.docRev;
+    const req = this.imageRequest;
+    const delays = byteLength > 512 * 1024 ? [80, 260, 700, 1500] : [60, 200, 550];
+    for (const ms of delays) {
+      this.imgSettleTimers.push(
+        cx.timer.after(ms, (cx) => {
+          if (this.docRev !== docRev || this.imageRequest !== req) return;
+          this.imgPaintRev++;
+          cx.notify();
+        }),
+      );
+    }
+  }
+
+  scheduleMdImgSettle(cx, byteLength = 0) {
+    this.cancelMdImgSettleTimers();
+    const docRev = this.docRev;
+    const delays = byteLength > 512 * 1024 ? [100, 320, 850, 1600] : [80, 260, 700];
+    for (const ms of delays) {
+      this.mdImgSettleTimers.push(
+        cx.timer.after(ms, (cx) => {
+          if (this.docRev !== docRev || !this.isViewerVisible()) return;
+          this.mdImgPaintRev++;
+          cx.notify();
+        }),
+      );
+    }
+  }
+
   cachedChunks(text) {
     const cache = this.mdCache?.chunks;
     if (!cache) return splitWrapChunks(text);
     let res = cache.get(text);
     if (!res) {
       res = splitWrapChunks(text);
-      lruSet(cache, text, res, 2000);
+      lruSet(cache, text, res, 4000);
     }
     return res;
   }
 
   myPane() {
     const ps = panes();
-    return ps.find((x) => x.mod === "plus-viewer" && x.focused) ?? ps.find((x) => x.mod === "plus-viewer") ?? null;
+    if (this.ownPaneId) {
+      const exact = ps.find((x) => x.pane === this.ownPaneId);
+      if (exact) return exact;
+      this.ownPaneId = null;
+    }
+    const propPane = props()?.pane;
+    if (propPane) {
+      const match = ps.find((x) => x.pane === propPane);
+      if (match) {
+        this.ownPaneId = match.pane;
+        return match;
+      }
+    }
+    const viewerPanes = ps.filter((x) => x.mod === "plus-viewer");
+    if (!viewerPanes.length) return null;
+    const activeTabs = new Set(
+      spaces()
+        .filter((s) => s.active)
+        .flatMap((s) => (s.tabs ?? []).filter((t) => t.active).map((t) => t.id)),
+    );
+    const activeMatch =
+      viewerPanes.find((x) => activeTabs.has(x.tab) && x.focused) ??
+      viewerPanes.find((x) => activeTabs.has(x.tab));
+    if (activeMatch) {
+      this.ownPaneId = activeMatch.pane;
+      return activeMatch;
+    }
+    return viewerPanes.find((x) => x.focused) ?? viewerPanes[0] ?? null;
   }
 
   isViewerVisible() {
@@ -435,26 +727,26 @@ export default class PlusViewer extends View {
     );
   }
 
-  recomputeFindHits(jumpFirst = false) {
+  recomputeFindHits(jumpFirst = false, cx = null) {
     this.findHits = searchMarkdownBlocks(this.parsedMd.blocks, this.findQuery);
     if (this.findHits.length === 0) {
       this.findIdx = 0;
       return;
     }
     if (jumpFirst || this.findIdx >= this.findHits.length) this.findIdx = 0;
-    if (jumpFirst) this.mdScroll.scroll_to_item(this.findHits[this.findIdx].blockIndex);
+    if (jumpFirst) this.jumpToBlock(this.findHits[this.findIdx].blockIndex, cx);
   }
 
   stepFind(delta, cx) {
     if (!this.findHits.length) return;
     this.findIdx = (this.findIdx + delta + this.findHits.length) % this.findHits.length;
-    this.mdScroll.scroll_to_item(this.findHits[this.findIdx].blockIndex);
+    this.jumpToBlock(this.findHits[this.findIdx].blockIndex, cx);
     cx.notify();
   }
 
   openFind(cx) {
     this.findOpen = true;
-    this.recomputeFindHits(false);
+    this.recomputeFindHits(false, cx);
     cx.notify();
     cx.timer.after(40, () => this.findInput?.focus());
   }
@@ -469,27 +761,27 @@ export default class PlusViewer extends View {
     cx.notify();
   }
 
-  jumpToAnchor(anchor) {
+  jumpToAnchor(anchor, cx = null) {
     const norm = String(anchor ?? "").trim().toLowerCase().replace(/^#/, "");
     if (!norm) {
-      this.mdScroll.scroll_to_item(0);
+      this.jumpToBlock(0, cx);
       return true;
     }
     const map = this.parsedMd.anchorToBlock ?? {};
     const exact = map[norm] ?? map[`user-content-${norm}`];
     if (exact !== undefined) {
-      this.mdScroll.scroll_to_item(exact);
+      this.jumpToBlock(exact, cx);
       return true;
     }
     if (norm === "top" || norm === "readme-top") {
-      this.mdScroll.scroll_to_item(0);
+      this.jumpToBlock(0, cx);
       return true;
     }
     // Fuzzy fallback: strip non-word chars
     const stripped = norm.replace(/[^\p{L}\p{N}]+/gu, "");
     for (const [k, idx] of Object.entries(map)) {
       if (k.replace(/[^\p{L}\p{N}]+/gu, "") === stripped) {
-        this.mdScroll.scroll_to_item(idx);
+        this.jumpToBlock(idx, cx);
         return true;
       }
     }
@@ -497,6 +789,7 @@ export default class PlusViewer extends View {
   }
 
   loadStandaloneImage(fullPath, on, cx, forceRefresh = false) {
+    this.cancelImgSettleTimers();
     const docRev = this.docRev;
     const request = ++this.imageRequest;
     const isCurrent = () => this.docRev === docRev && this.imageRequest === request && this.absPath() === fullPath;
@@ -509,6 +802,7 @@ export default class PlusViewer extends View {
         const staged = await stageImageToAppCache(fullPath, dirName(fullPath), on, { forceRefresh });
         if (!isCurrent()) return;
         this.standaloneImg = staged;
+        this.scheduleStandaloneImgSettle(cx, staged?.byteLength ?? 0);
       } catch (e) {
         if (isCurrent()) {
           this.error = `${tr("无法加载图片", "Failed to load image")}: ${e.message ?? e}`;
@@ -520,7 +814,234 @@ export default class PlusViewer extends View {
     });
   }
 
+  ensureEditor(t = theme(), _cx = null) {
+    if (this.editor || !this.file || this.loading || this.error) return this.editor;
+    const ext = fileExt(this.file);
+    if (IMG_EXTS.has(ext)) return null;
+    const isMd = MD_EXTS.has(ext);
+    const lang = LANG_MAP[ext] ?? (ext || "txt");
+    const content = this.text ?? "";
+    this.editor = EditorState.new({
+      language: lang,
+      value: content.length > 500000 ? content.slice(0, 500000) : content,
+      readonly: false,
+      soft_wrap: this.softWrap,
+      line_numbers: true,
+      folding: true,
+      syntax: {
+        keyword: t.ansi5,
+        string: t.ansi2,
+        comment: t.dim,
+        function: t.ansi4,
+        type: t.ansi3,
+        number: t.ansi1,
+        constant: t.ansi6,
+        heading: t.ansi4,
+        strong: t.foreground,
+        emphasis: t.muted,
+        code: t.ansi2,
+        quote: t.dim,
+        list: t.ansi5,
+        link: t.accent,
+      },
+    });
+    const editor = this.editor;
+    const docRev = this.docRev;
+    editor.on("change", (_e, cx) => {
+      if (this.editor !== editor || this.docRev !== docRev) return;
+      const next = editor.value();
+      const wasDirty = this.dirty;
+      this.text = next;
+      this.dirty = next !== this.snapshot;
+      if (isMd) {
+        const gen = ++this.editGen;
+        const snapshotText = next;
+        cx.timer.after(220, (cx) => {
+          if (this.editGen !== gen || this.docRev !== docRev) return;
+          cx.spawn(async (cx) => {
+            if (this.editGen !== gen || this.docRev !== docRev) return;
+            const ok = await this.prepareMarkdownDoc(docRev, snapshotText, cx, { preserveWindow: true });
+            if (ok && this.editGen === gen && this.docRev === docRev) cx.notify();
+          });
+        });
+      }
+      if (wasDirty !== this.dirty && (this.dirty || !isMd)) cx.notify();
+    });
+    return this.editor;
+  }
+
+  async prepareMarkdownDoc(docRev, content, cx, { preserveWindow = false } = {}) {
+    const parsed = parseMarkdownBlocks(content);
+    if (this.docRev !== docRev) return false;
+    const images = collectAllImageSources(parsed.blocks, parsed.refMap);
+    const mermaids = collectAllMermaidBlocks(parsed.blocks);
+    const freshCache = this.createMdCache();
+    const { heights, offsets } = this.computeBlockLayout(parsed.blocks);
+
+    let sliceStart = Date.now();
+    const maybeYield = async () => {
+      if (cx?.sleep && Date.now() - sliceStart >= 12) {
+        await cx.sleep(0);
+        if (this.docRev !== docRev) return false;
+        sliceStart = Date.now();
+      }
+      return this.docRev === docRev;
+    };
+
+    const cacheInline = (rawText, softBreaks = true) => {
+      const str = String(rawText ?? "");
+      if (!str) return;
+      const inlineKey = `${softBreaks ? "1" : "0"}\0${str}`;
+      let tokens = freshCache.inline.get(inlineKey);
+      if (!tokens) {
+        tokens = parseInlineTokens(str, parsed.refMap, parsed.footnoteOrder, { softBreaks });
+        lruSet(freshCache.inline, inlineKey, tokens, 6000);
+      }
+      for (const tok of tokens) {
+        if (PLAIN_INLINE_TYPES.has(tok.type) && tok.text && !freshCache.chunks.has(tok.text)) {
+          lruSet(freshCache.chunks, tok.text, splitWrapChunks(tok.text), 4000);
+        }
+      }
+    };
+
+    const prewarmCode = async (code, lang) => {
+      if (/^(?:diff|patch)$/i.test(String(lang || "").trim())) return true;
+      const codeStr = String(code ?? "");
+      const codeLines = codeStr.replace(/\t/g, "    ").split("\n");
+      const capped = codeLines.length > CODE_LINE_PREVIEW_CAP;
+      const sliceLines = capped ? codeLines.slice(0, CODE_LINE_PREVIEW_CAP) : codeLines;
+      const codeKey = `${lang || ""}\0${capped ? CODE_LINE_PREVIEW_CAP : "all"}\0${codeStr}`;
+      if (!freshCache.codeLines.has(codeKey)) {
+        const tokenized = new Array(sliceLines.length);
+        for (let i = 0; i < sliceLines.length; i++) {
+          tokenized[i] = sliceLines[i] ? tokenizeMarkdownCode(sliceLines[i], lang) : null;
+          if ((i & 31) === 31 && !(await maybeYield())) return false;
+        }
+        lruSet(freshCache.codeLines, codeKey, tokenized, 1500);
+      }
+      return true;
+    };
+
+    const prewarmBlocks = async (blocks) => {
+      for (let i = 0; i < (blocks?.length ?? 0); i++) {
+        const b = blocks[i];
+        if (!b) continue;
+        if (b.type === "heading") {
+          cacheInline(b.text, Boolean(b.softBreaks));
+        } else if (b.type === "code") {
+          if (/^mermaid$/i.test(String(b.lang || "").trim())) {
+            if (!freshCache.mermaidParsed.has(b.code)) {
+              const p = parseMermaidDiagram(b.code);
+              lruSet(freshCache.mermaidParsed, b.code, p ? { kind: p.kind, title: p.title || "" } : null, 200);
+            }
+          } else if (!(await prewarmCode(b.code, b.lang))) {
+            return false;
+          }
+        } else if (b.type === "math") {
+          if (!freshCache.latexParsed.has(b.tex)) {
+            lruSet(freshCache.latexParsed, b.tex, parseLatexDisplay(b.tex), 500);
+          }
+        } else if (b.type === "table") {
+          const headers = b.headers ?? [];
+          const rows = b.rows ?? [];
+          const colCount = b.colCount ?? Math.max(headers.length, ...rows.map((r) => r.length));
+          if (colCount > 0) {
+            const mdCells = (row, header) => Array.from({ length: colCount }, (_, col) => ({
+              text: row[col] ?? "", col, colspan: 1, align: b.aligns?.[col], header,
+            }));
+            const headerCells = b.headerCells ?? (headers.length ? mdCells(headers, true) : []);
+            const bodyCells = b.rowCells ?? rows.map((row) => mdCells(row, false));
+            const measured = Array(colCount).fill(0);
+            for (const cell of [headerCells, ...bodyCells].flat()) {
+              const widthPerColumn = measureDisplayWidth(cell.text, parsed.refMap) / cell.colspan;
+              for (let col = cell.col; col < cell.col + cell.colspan; col++) {
+                measured[col] = Math.max(measured[col], widthPerColumn);
+              }
+            }
+            const weights = measured.map((width) => Math.max(10, Math.min(110, Math.round(width ** 0.85))));
+            freshCache.tableWeights.set(b, { measured, weights });
+            const bodyLimit = Math.min(bodyCells.length, TABLE_ROW_PREVIEW_CAP);
+            for (const cell of headerCells) {
+              if (cell.children) { if (!(await prewarmBlocks(cell.children))) return false; }
+              else cacheInline(cell.text, Boolean(b.fromHtml));
+            }
+            for (let ri = 0; ri < bodyLimit; ri++) {
+              for (const cell of bodyCells[ri]) {
+                if (cell.children) { if (!(await prewarmBlocks(cell.children))) return false; }
+                else cacheInline(cell.text, Boolean(b.fromHtml));
+              }
+              if ((ri & 7) === 7 && !(await maybeYield())) return false;
+            }
+          }
+        } else if (b.type === "list" || b.type === "task_list") {
+          const items = b.items ?? [];
+          const limit = Math.min(items.length, LIST_ITEM_PREVIEW_CAP);
+          for (let li = 0; li < limit; li++) {
+            const it = items[li];
+            if (it.children) { if (!(await prewarmBlocks(it.children))) return false; }
+            else cacheInline(it.text, true);
+            if ((li & 15) === 15 && !(await maybeYield())) return false;
+          }
+        } else if (b.type === "def_list") {
+          for (const it of b.items ?? []) {
+            cacheInline(it.term, false);
+            for (const def of it.defs ?? []) cacheInline(def, false);
+          }
+        } else if (b.type === "alert" || b.type === "blockquote" || b.type === "details" || b.type === "group") {
+          if (b.summary) cacheInline(b.summary, true);
+          if (b.children && !(await prewarmBlocks(b.children))) return false;
+        } else if (b.type === "figure") {
+          if (b.media && !(await prewarmBlocks([b.media]))) return false;
+          if (b.caption) cacheInline(b.caption, true);
+        } else if (b.type === "float_media") {
+          if (b.children && !(await prewarmBlocks(b.children))) return false;
+        } else if (b.type === "footnotes") {
+          for (const fn of b.items ?? []) {
+            if (fn.children && !(await prewarmBlocks(fn.children))) return false;
+          }
+        } else if (b.text) {
+          cacheInline(b.text, true);
+        }
+        if ((i & 7) === 7 && !(await maybeYield())) return false;
+      }
+      return true;
+    };
+
+    if (!(await prewarmBlocks(parsed.blocks))) return false;
+    if (this.docRev !== docRev) return false;
+
+    this.parsedMd = parsed;
+    this.mdCache = freshCache;
+    this.docImages = images;
+    this.docMermaids = mermaids;
+    this.docHasImages = images.length > 0 || mermaids.length > 0;
+    this.blockHeights = heights;
+    this.blockOffsets = offsets;
+    if (preserveWindow) {
+      const nextWin = this.computeMdWindow(parsed.blocks);
+      this.mdWindow = { start: nextWin.start, end: nextWin.end };
+    } else {
+      this.mdWindow = { start: 0, end: Math.min(parsed.blocks.length, WINDOW_MIN_BLOCKS) };
+    }
+    if (this.findOpen && this.findQuery) this.recomputeFindHits(false, cx);
+    this.stageDocImages(cx);
+    if (this.pendingAnchor) {
+      const target = this.pendingAnchor;
+      this.pendingAnchor = null;
+      cx?.timer?.after(60, (cx) => {
+        if (this.docRev === docRev) this.jumpToAnchor(target, cx);
+      });
+    }
+    return true;
+  }
+
   loadTarget(root, file, on, line, cx, anchor = null) {
+    this.cancelImgSettleTimers();
+    this.cancelMdImgSettleTimers();
+    this.scrollSyncTimer?.cancel?.();
+    this.scrollSyncTimer = null;
+    this.scrollWheelTimer?.cancel?.();
+    this.scrollWheelTimer = null;
     this.root = root;
     this.file = file;
     this.on = on ?? null;
@@ -533,9 +1054,16 @@ export default class PlusViewer extends View {
     this.standaloneImg = null;
     this.detailsState.clear();
     this.rawToggleSet.clear();
+    this.expandedBlocks.clear();
     this.copiedKey = null;
     this.fmExpanded = false;
     this.pendingAnchor = anchor;
+    this.docImages = [];
+    this.docMermaids = [];
+    this.docHasImages = false;
+    this.blockHeights = [];
+    this.blockOffsets = [];
+    this.mdWindow = { start: 0, end: WINDOW_MIN_BLOCKS };
     this.editGen++;
     this.editor?.release();
     this.editor = null;
@@ -580,69 +1108,20 @@ export default class PlusViewer extends View {
 
         const t = theme();
         const isMd = MD_EXTS.has(ext);
-        const lang = LANG_MAP[ext] ?? (ext || "txt");
-        this.editor = EditorState.new({
-          language: lang,
-          value: content.length > 500000 ? content.slice(0, 500000) : content,
-          readonly: false,
-          soft_wrap: this.softWrap,
-          line_numbers: true,
-          folding: true,
-          syntax: {
-            keyword: t.ansi5,
-            string: t.ansi2,
-            comment: t.dim,
-            function: t.ansi4,
-            type: t.ansi3,
-            number: t.ansi1,
-            constant: t.ansi6,
-            heading: t.ansi4,
-            strong: t.foreground,
-            emphasis: t.muted,
-            code: t.ansi2,
-            quote: t.dim,
-            list: t.ansi5,
-            link: t.accent,
-          },
-        });
-        const editor = this.editor;
-        editor.on("change", (_e, cx) => {
-          if (this.editor !== editor) return;
-          const next = editor.value();
-          const wasDirty = this.dirty;
-          this.text = next;
-          this.dirty = next !== this.snapshot;
-          if (isMd) {
-            const gen = ++this.editGen;
-            cx.timer.after(220, (cx) => {
-              if (this.editGen === gen) {
-                this.parsedMd = parseMarkdownBlocks(this.text);
-                this.resetMdCache();
-                if (this.findOpen && this.findQuery) this.recomputeFindHits(false);
-                this.stageDocImages(cx);
-                cx.notify();
-              }
-            });
-          }
-          if (wasDirty !== this.dirty && (this.dirty || !isMd)) cx.notify();
-        });
-
         if (isMd) {
-          this.parsedMd = parseMarkdownBlocks(content);
-          this.resetMdCache();
-          if (this.findOpen && this.findQuery) this.recomputeFindHits(false);
-          this.stageDocImages(cx);
-          if (this.pendingAnchor) {
-            const target = this.pendingAnchor;
-            this.pendingAnchor = null;
-            cx.timer.after(60, () => this.jumpToAnchor(target));
+          if (this.mode === "edit" || this.mode === "split") {
+            this.ensureEditor(t, cx);
           }
-        } else if (line && line > 1) {
-          const lines = content.split("\n");
-          let offset = 0;
-          for (let i = 0; i < Math.min(line - 1, lines.length); i++) offset += lines[i].length + 1;
-          this.editor.set_selected_range({ start: offset, end: offset });
-          this.editor.focus();
+          await this.prepareMarkdownDoc(docRev, content, cx);
+        } else {
+          this.ensureEditor(t, cx);
+          if (line && line > 1 && this.editor) {
+            const lines = content.split("\n");
+            let offset = 0;
+            for (let i = 0; i < Math.min(line - 1, lines.length); i++) offset += lines[i].length + 1;
+            this.editor.set_selected_range({ start: offset, end: offset });
+            this.editor.focus();
+          }
         }
       } catch (e) {
         if (isCurrent()) {
@@ -662,6 +1141,7 @@ export default class PlusViewer extends View {
         const staged = await stageImageToAppCache(src, baseDir, on, { forceRefresh });
         if (this.absPath() !== targetAbs) return;
         this.stagedImages[src] = { status: "ready", ...staged };
+        this.scheduleMdImgSettle(cx, staged?.byteLength ?? 0);
       } catch (e) {
         if (this.absPath() !== targetAbs) return;
         this.stagedImages[src] = { status: "error", error: String(e.message ?? e) };
@@ -701,6 +1181,7 @@ export default class PlusViewer extends View {
         const staged = await stageMermaidSvg(code, info);
         if (this.absPath() !== targetAbs) return;
         this.stagedMermaid[cacheKey] = staged ? { status: "ready", ...staged } : { status: "unsupported" };
+        if (staged) this.scheduleMdImgSettle(cx, staged.byteLength ?? 0);
       } catch (e) {
         if (this.absPath() !== targetAbs) return;
         this.stagedMermaid[cacheKey] = { status: "error", error: String(e.message ?? e) };
@@ -713,7 +1194,8 @@ export default class PlusViewer extends View {
     const targetAbs = this.absPath();
     const info = this.mermaidThemeInfo(t);
     this.lastMermaidThemeSig = this.mermaidThemeSig(info);
-    for (const code of collectAllMermaidBlocks(this.parsedMd.blocks)) {
+    const mermaids = this.docMermaids?.length ? this.docMermaids : collectAllMermaidBlocks(this.parsedMd.blocks);
+    for (const code of mermaids) {
       this.stageOneMermaid(code, t, targetAbs, cx, forceRefresh);
     }
   }
@@ -722,7 +1204,8 @@ export default class PlusViewer extends View {
     const targetAbs = this.absPath();
     const baseDir = dirName(targetAbs);
     const on = this.on;
-    for (const src of collectAllImageSources(this.parsedMd.blocks, this.parsedMd.refMap)) {
+    const images = this.docImages?.length ? this.docImages : collectAllImageSources(this.parsedMd.blocks, this.parsedMd.refMap);
+    for (const src of images) {
       if (!forceRefresh && this.stagedImages[src]) continue;
       this.stageOneImage(src, targetAbs, baseDir, on, cx, forceRefresh);
     }
@@ -860,7 +1343,7 @@ export default class PlusViewer extends View {
     if (resolved.kind === "web") {
       cx.open_url(resolved.url);
     } else if (resolved.kind === "anchor") {
-      if (!this.jumpToAnchor(resolved.anchor)) {
+      if (!this.jumpToAnchor(resolved.anchor, cx)) {
         notify({ title: tr("未找到目标锚点", "Anchor not found"), body: `#${resolved.anchor}`, level: "info", timeout: 1800 });
       }
     } else if (resolved.kind === "file") {
@@ -942,17 +1425,42 @@ export default class PlusViewer extends View {
           ),
       )
       .child(
-        v_flex()
+        div()
+          .relative()
           .flex_1()
+          .w_full()
           .min_h(0)
-          .items_center()
-          .justify_center()
+          .min_w(0)
           .rounded(8)
           .border_1()
           .border_color(t.border)
           .bg(t.background)
-          .overflow_scrollbar()
-          .child(image(lb.relPath).w(w).h(h).flex_none().rounded(4)),
+          .overflow_hidden()
+          .child(
+            div()
+              .id("viewer-lightbox-canvas")
+              .size_full()
+              .overflow_scroll()
+              .child(
+                h_flex()
+                  .min_w_full()
+                  .min_h_full()
+                  .p(16)
+                  .items_center()
+                  .justify_center()
+                  .child(
+                    div()
+                      .id(`lb-im-${this.imgPaintRev}`)
+                      .flex_none()
+                      .w(w)
+                      .h(h)
+                      .rounded(4)
+                      .overflow_hidden()
+                      .child(image(lb.relPath).w(w).h(h).flex_none()),
+                  ),
+              ),
+          )
+          .child(Scrollbar.new("viewer-lightbox-canvas").absolute().inset_0()),
       );
   }
 
@@ -967,7 +1475,7 @@ export default class PlusViewer extends View {
   } = {}) {
     const style = this.mdStyle;
     const isDark = style.dark;
-    const font = settings();
+    const font = this.renderFont ?? settings();
     const mono = font?.font || font?.font_family || "JetBrains Mono";
     const inlineKey = `${softBreaks ? "1" : "0"}\0${rawText}`;
     const inlineCache = this.mdCache?.inline;
@@ -975,8 +1483,7 @@ export default class PlusViewer extends View {
     if (!tokens) {
       tokens = parseInlineTokens(rawText, this.parsedMd.refMap, this.parsedMd.footnoteOrder, { softBreaks });
       if (inlineCache) {
-        if (inlineCache.size >= 2000) inlineCache.clear();
-        inlineCache.set(inlineKey, tokens);
+        lruSet(inlineCache, inlineKey, tokens, 6000);
       }
     }
     const query = this.findOpen ? this.findQuery.trim() : "";
@@ -1046,12 +1553,15 @@ export default class PlusViewer extends View {
           if (hitEnd > end) break;
           hitIndex++;
         }
-        let el = div().id(`${key}-${ci}`);
+        let el;
         if (fragments.length) {
-          el = h_flex().id(`${key}-${ci}`).children(fragments);
+          el = h_flex().children(fragments);
           if (cursor < end) el = el.child(div().flex_none().child(chunk.slice(cursor - start)));
         } else {
-          el = el.min_w(0).child(chunk);
+          el = div().min_w(0).child(chunk);
+        }
+        if (fragments.length || tok.href || tok.title) {
+          el = el.id(`${key}-${ci}`);
         }
         return applyTypography(el, tok, format, rowDefaults);
       });
@@ -1090,23 +1600,26 @@ export default class PlusViewer extends View {
           children.push(...renderText(tok, k, rowDefaults));
         } else if (tok.type === "kbd") {
           children.push(
-            div()
-              .id(k)
-              .flex_none()
-              .mx(1)
-              .px(6)
-              .py(1)
-              .rounded(5)
-              .bg(t.raised)
-              .border_1()
-              .border_b(2)
-              .border_color(t.border)
-              .shadow_xs()
-              .font_family(mono)
-              .text_size(Math.max(10.5, fontSize - 2))
-              .font_medium()
-              .text_color(t.foreground)
-              .child(tok.text),
+            linked(
+              div()
+                .id(k)
+                .flex_none()
+                .mx(1)
+                .px(6)
+                .py(1)
+                .rounded(5)
+                .bg(t.raised)
+                .border_1()
+                .border_b(2)
+                .border_color(t.border)
+                .shadow_xs()
+                .font_family(mono)
+                .text_size(Math.max(10.5, fontSize - 2))
+                .font_medium()
+                .text_color(tok.href ? style.linkColor : t.foreground)
+                .child(tok.text),
+              tok,
+            ),
           );
         } else if (tok.type === "code" || tok.type === "color_code") {
           const format = tokenFormat(tok);
@@ -1138,20 +1651,22 @@ export default class PlusViewer extends View {
           children.push(applyTypography(box, tok, format, rowDefaults));
         } else if (tok.type === "math_inline") {
           children.push(
-            div()
-              .id(k)
-              .flex_none()
-              .mx(1)
-              .px(5)
-              .py(1)
-              .rounded(4)
-              .bg(withAlpha(t.accent, isDark ? "18" : "10"))
-              .font_family(mono)
-              .text_size(Math.max(11.5, fontSize - 0.5))
-              .italic()
-              .text_color(t.foreground)
-              .tooltip(`LaTeX: ${tok.tex}`)
-              .child(tok.formatted),
+            linked(
+              div()
+                .id(k)
+                .flex_none()
+                .mx(1)
+                .px(5)
+                .py(1)
+                .rounded(4)
+                .bg(withAlpha(t.accent, isDark ? "18" : "10"))
+                .font_family(mono)
+                .text_size(Math.max(11.5, fontSize - 0.5))
+                .italic()
+                .text_color(tok.href ? style.linkColor : t.foreground)
+                .child(tok.formatted),
+              tok,
+            ).tooltip(tok.href ? `${tok.title || tok.href} · LaTeX: ${tok.tex}` : `LaTeX: ${tok.tex}`),
           );
         } else if (tok.type === "footnote_ref") {
           children.push(
@@ -1347,7 +1862,16 @@ export default class PlusViewer extends View {
         else this.openImageLightbox(st, img.alt, src);
         cx.stop_propagation();
       })
-      .child(image(st.relPath).w(size.w).h(size.h).flex_none().rounded(3));
+      .child(
+        div()
+          .id(`${key}-im-${this.mdImgPaintRev}`)
+          .flex_none()
+          .w(size.w)
+          .h(size.h)
+          .rounded(3)
+          .overflow_hidden()
+          .child(image(st.relPath).w(size.w).h(size.h).flex_none()),
+      );
   }
 
   renderImageRow(b, key, maxImgW, t) {
@@ -1573,7 +2097,16 @@ export default class PlusViewer extends View {
           this.openImageLightbox(st, titleLabel, "mermaid.svg");
           cx.stop_propagation();
         })
-        .child(image(st.relPath).w(drawW).h(drawH).flex_none().rounded(4));
+        .child(
+          div()
+            .id(`md-mmd-im-${key}-${this.mdImgPaintRev}`)
+            .flex_none()
+            .w(drawW)
+            .h(drawH)
+            .rounded(4)
+            .overflow_hidden()
+            .child(image(st.relPath).w(drawW).h(drawH).flex_none()),
+        );
 
       body = needsScroll
         ? div()
@@ -1610,8 +2143,13 @@ export default class PlusViewer extends View {
   renderMathBlock(b, key, t) {
     const showRaw = this.rawToggleSet.has(key);
     const copied = this.copiedKey === key;
-    const parsed = parseLatexDisplay(b.tex);
-    const font = settings();
+    const latexCache = this.mdCache?.latexParsed;
+    let parsed = latexCache?.get(b.tex);
+    if (!parsed) {
+      parsed = parseLatexDisplay(b.tex);
+      if (latexCache) lruSet(latexCache, b.tex, parsed, 500);
+    }
+    const font = this.renderFont ?? settings();
     const mono = font?.font || font?.font_family || "JetBrains Mono";
     const isDark = isDarkColorHex(t.background);
 
@@ -1765,27 +2303,30 @@ export default class PlusViewer extends View {
 
   renderCodeLinesBody(code, lang, key, t) {
     const primer = this.mdStyle;
-    const font = settings();
+    const font = this.renderFont ?? settings();
     const fontFamily = font?.font || font?.font_family || "JetBrains Mono";
     const fontSize = Math.max(11, Math.min(15.5, (font?.font_size ?? 14) - 1.2));
     const toMono = (s) => (s || " ").replace(/ /g, "\u00a0");
     const isDiff = /^(?:diff|patch)$/i.test(String(lang || "").trim());
     const codeStr = String(code ?? "");
     const codeLines = codeStr.replace(/\t/g, "    ").split("\n");
+    const expandKey = `code:${key}`;
+    const expanded = this.expandedBlocks.has(expandKey);
+    const capped = !expanded && codeLines.length > CODE_LINE_PREVIEW_CAP;
+    const visibleLines = capped ? codeLines.slice(0, CODE_LINE_PREVIEW_CAP) : codeLines;
     let tokenized = null;
     if (!isDiff) {
-      const codeKey = `${lang || ""}\0${codeStr}`;
+      const codeKey = `${lang || ""}\0${capped ? CODE_LINE_PREVIEW_CAP : "all"}\0${codeStr}`;
       tokenized = this.mdCache?.codeLines?.get(codeKey);
       if (!tokenized) {
-        tokenized = codeLines.map((line) => (line ? tokenizeMarkdownCode(line, lang) : null));
+        tokenized = visibleLines.map((line) => (line ? tokenizeMarkdownCode(line, lang) : null));
         if (this.mdCache?.codeLines) {
-          if (this.mdCache.codeLines.size >= 400) this.mdCache.codeLines.clear();
-          this.mdCache.codeLines.set(codeKey, tokenized);
+          lruSet(this.mdCache.codeLines, codeKey, tokenized, 1500);
         }
       }
     }
 
-    return div()
+    const body = div()
       .id(`md-code-body-${key}`)
       .flex()
       .w_full()
@@ -1801,10 +2342,10 @@ export default class PlusViewer extends View {
           .font_family(fontFamily)
           .text_size(fontSize)
           .line_height(`${Math.ceil(fontSize * 1.35)}px`)
-          .children(codeLines.map((line, lineIdx) => {
+          .children(visibleLines.map((line, lineIdx) => {
             const kind = isDiff ? classifyDiffLine(line) : null;
             const diffColor = { add: t.ansi2, del: t.ansi1, hunk: t.ansi4 || t.accent }[kind];
-            let row = h_flex().id(`md-code-${key}-l-${lineIdx}`).flex_none().whitespace_nowrap();
+            let row = h_flex().flex_none().whitespace_nowrap();
             if (diffColor) row = row.rounded(3).bg(withAlpha(diffColor, "22"));
             if (isDiff || !line) {
               const color = diffColor ?? (kind === "meta" ? this.mdStyle.muted : primer.syntax.plain);
@@ -1816,6 +2357,31 @@ export default class PlusViewer extends View {
             ));
           })),
       );
+    if (!capped) return body;
+    const remaining = codeLines.length - CODE_LINE_PREVIEW_CAP;
+    return v_flex()
+      .w_full()
+      .min_w(0)
+      .child(body)
+      .child(
+        h_flex()
+          .id(`md-code-more-${key}`)
+          .w_full()
+          .px(12)
+          .py(6)
+          .border_t(1)
+          .border_color(t.border)
+          .bg(t.raised)
+          .text_size(11.5)
+          .text_color(t.accent)
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => {
+            this.expandedBlocks.add(expandKey);
+            cx.notify();
+          })
+          .child(tr(`展开剩余 ${remaining} 行（共 ${codeLines.length} 行）`, `Show remaining ${remaining} lines (${codeLines.length} total)`)),
+      );
   }
 
   renderCodeBlock(b, key, maxImgW, t) {
@@ -1823,7 +2389,7 @@ export default class PlusViewer extends View {
     const style = this.mdStyle;
     const copied = this.copiedKey === key;
     const copyLabel = copied ? tr("已复制", "Copied") : tr("复制", "Copy");
-    const font = settings();
+    const font = this.renderFont ?? settings();
     const fontFamily = font?.font || font?.font_family || "JetBrains Mono";
     return v_flex()
       .id(`md-code-${key}`)
@@ -1914,7 +2480,7 @@ export default class PlusViewer extends View {
           align: cell.align, baseColor, italicBase, boldBase: cell.header, maxImgW: contentWidth,
           styles: cellStyles, softBreaks: b.fromHtml,
         });
-      let cellBox = v_flex().id(cellKey).flex_grow(share).flex_basis(0).min_w(0);
+      let cellBox = v_flex().flex_grow(share).flex_basis(0).min_w(0);
       if (grid && cell.col > 0) cellBox = cellBox.border_l(1).border_color(primer.border);
       if (cell.valign === "middle") cellBox = cellBox.justify_center();
       else if (cell.valign === "bottom") cellBox = cellBox.justify_end();
@@ -1925,18 +2491,45 @@ export default class PlusViewer extends View {
       const last = cells.at(-1);
       const covered = last ? last.col + last.colspan : 0;
       const row = covered < colCount ? [...cells, { text: "", col: covered, colspan: colCount - covered }] : cells;
-      let rowBox = h_flex().id(rowKey).w_full().items_stretch();
+      let rowBox = h_flex().w_full().items_stretch();
       if (grid && divider) rowBox = rowBox.border_t(1).border_color(primer.border);
       if (grid && stripe) rowBox = rowBox.bg(primer.panel);
       return rowBox.children(row.map((cell) => renderCell(cell, `${rowKey}-${cell.col}`)));
     };
+    const expandKey = `tbl:${key}`;
+    const expanded = this.expandedBlocks.has(expandKey);
+    const capped = !expanded && bodyCells.length > TABLE_ROW_PREVIEW_CAP;
+    const shownRows = capped ? bodyCells.slice(0, TABLE_ROW_PREVIEW_CAP) : bodyCells;
     let table = v_flex().w_full();
     if (tableWidth > maxImgW) table = table.min_w(tableWidth);
     if (headerCells.length > 0) table = table.child(renderRow(headerCells, `md-th-${key}`, false, false));
-    table = table.children(bodyCells.map((cells, row) => renderRow(cells, `md-tr-${key}-${row}`, headerCells.length > 0 || row > 0, row % 2 === 1)));
-    let wrapper = div().id(`md-tbl-${key}`).w_full().min_w(0).flex_none().my(4);
+    table = table.children(shownRows.map((cells, row) => renderRow(cells, `md-tr-${key}-${row}`, headerCells.length > 0 || row > 0, row % 2 === 1)));
+    let wrapper = v_flex().id(`md-tbl-${key}`).w_full().min_w(0).flex_none().my(4);
     if (grid) wrapper = wrapper.border_1().border_color(primer.border);
-    return wrapper.child(tableWidth > maxImgW ? div().id(`md-tbl-sc-${key}`).w_full().overflow_x_scrollbar().child(table) : table);
+    wrapper = wrapper.child(tableWidth > maxImgW ? div().id(`md-tbl-sc-${key}`).w_full().overflow_x_scrollbar().child(table) : table);
+    if (capped) {
+      const remaining = bodyCells.length - TABLE_ROW_PREVIEW_CAP;
+      wrapper = wrapper.child(
+        h_flex()
+          .id(`md-tbl-more-${key}`)
+          .w_full()
+          .px(12)
+          .py(6)
+          .border_t(1)
+          .border_color(primer.border)
+          .bg(t.raised)
+          .text_size(11.5)
+          .text_color(t.accent)
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => {
+            this.expandedBlocks.add(expandKey);
+            cx.notify();
+          })
+          .child(tr(`展开剩余 ${remaining} 行（共 ${bodyCells.length} 行）`, `Show remaining ${remaining} rows (${bodyCells.length} total)`)),
+      );
+    }
+    return wrapper;
   }
 
   // =========================================================================
@@ -2062,8 +2655,25 @@ export default class PlusViewer extends View {
       topLevel && this.findOpen && this.findHits.length > 0 ? this.findHits[this.findIdx]?.blockIndex : -1;
     const hitSet = topLevel && this.findOpen ? new Set(this.findHits.map((h) => h.blockIndex)) : null;
 
+    const len = blocks?.length ?? 0;
+    const windowed = topLevel && len > WINDOW_THRESHOLD;
+    const winStart = windowed ? Math.max(0, Math.min(len, this.mdWindow?.start ?? 0)) : 0;
+    const winEnd = windowed ? Math.max(winStart, Math.min(len, this.mdWindow?.end ?? len)) : len;
+    let renderedCount = 0;
+    let budgetExhausted = false;
+
     const out = [];
-    for (let idx = 0; idx < (blocks?.length ?? 0); idx++) {
+    for (let idx = 0; idx < len; idx++) {
+      if (windowed && (idx < winStart || idx >= winEnd)) {
+        out.push(div().w_full().h(this.blockHeights[idx] ?? 48).flex_none());
+        continue;
+      }
+      if (topLevel && (budgetExhausted || (renderedCount > 0 && (renderedCount & 3) === 0 && Date.now() >= this.renderDeadline))) {
+        budgetExhausted = true;
+        out.push(div().w_full().h(this.blockHeights[idx] ?? 48).flex_none());
+        continue;
+      }
+      if (topLevel) renderedCount++;
       const b = blocks[idx];
       const blockStyles = b.styles?.length ? [...styles, ...b.styles] : styles;
       const key = `${prefix}-${idx}`;
@@ -2271,7 +2881,7 @@ export default class PlusViewer extends View {
                       .cursor_pointer()
                       .tooltip(tr("返回正文引用处", "Back to reference"))
                       .hover((s) => s.bg(t.hover))
-                      .on_click(() => this.mdScroll.scroll_to_item(fn.backBlockIndices[0]))
+                      .on_click((_e, cx) => this.jumpToBlock(fn.backBlockIndices[0], cx))
                       .child("↩"),
                   ),
                 ),
@@ -2287,7 +2897,7 @@ export default class PlusViewer extends View {
       }
 
       if (!el) {
-        if (topLevel) out.push(div().id(`md-skip-${key}`).h(0).flex_none());
+        if (topLevel) out.push(div().h(0).flex_none());
         continue;
       }
       if (isActiveHit || isAnyHit) {
@@ -2322,12 +2932,17 @@ export default class PlusViewer extends View {
 
   renderMarkdownList(b, key, maxImgW, t, { baseColor, italicBase, styles }) {
     const style = this.mdStyle;
-    return v_flex()
+    const items = b.items ?? [];
+    const expandKey = `list:${key}`;
+    const expanded = this.expandedBlocks.has(expandKey);
+    const capped = !expanded && items.length > LIST_ITEM_PREVIEW_CAP;
+    const visibleItems = capped ? items.slice(0, LIST_ITEM_PREVIEW_CAP) : items;
+    let listEl = v_flex()
       .id(`md-list-${key}`)
       .w_full()
       .flex_none()
       .gap(4)
-      .children(b.items.map((item, index) => {
+      .children(visibleItems.map((item, index) => {
         const label = item.number == null ? ["•", "◦", "▪"][item.indent % 3] : `${item.number}.`;
         const indent = Math.min(item.indent * 22, maxImgW / 2);
         const markerWidth = Math.max(18, label.length * 8);
@@ -2349,7 +2964,6 @@ export default class PlusViewer extends View {
             align: b.align, baseColor: itemColor, italicBase, maxImgW: contentWidth, softBreaks: true, styles: itemStyles,
           });
         return h_flex()
-          .id(`md-list-${key}-${index}`)
           .w_full()
           .pl(indent + 6)
           .gap(8)
@@ -2357,6 +2971,30 @@ export default class PlusViewer extends View {
           .child(div().w(markerWidth).flex_none().text_color(baseColor ?? style.foreground).child(marker))
           .child(div().flex_1().min_w(0).child(content));
       }));
+    if (capped) {
+      const remaining = items.length - LIST_ITEM_PREVIEW_CAP;
+      listEl = listEl.child(
+        h_flex()
+          .id(`md-list-more-${key}`)
+          .mt(4)
+          .px(10)
+          .py(5)
+          .rounded(6)
+          .border_1()
+          .border_color(t.border)
+          .bg(t.raised)
+          .text_size(11.5)
+          .text_color(t.accent)
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => {
+            this.expandedBlocks.add(expandKey);
+            cx.notify();
+          })
+          .child(tr(`展开剩余 ${remaining} 项（共 ${items.length} 项）`, `Show remaining ${remaining} items (${items.length} total)`)),
+      );
+    }
+    return listEl;
   }
 
   renderStandaloneImage(t) {
@@ -2388,32 +3026,43 @@ export default class PlusViewer extends View {
         );
     }
     const availW = Math.max(200, this.docWidth - 60);
+    const availH = Math.max(160, this.docHeight - 38 - 34 - 44);
     const scale =
       this.imgZoom === "fit"
-        ? Math.min(1, availW / Math.max(1, st.width), 620 / Math.max(1, st.height))
+        ? Math.min(1, availW / Math.max(1, st.width), availH / Math.max(1, st.height))
         : this.imgZoom;
     const w = Math.max(32, Math.round(st.width * scale));
     const h = Math.max(32, Math.round(st.height * scale));
     const canvasBg = this.imgBg === "dark" ? "#111317" : this.imgBg === "light" ? "#f6f8fa" : t.surface;
+    const compactToolbar = this.docWidth < 680;
 
     return v_flex()
-      .size_full()
+      .flex_1()
+      .w_full()
       .min_h(0)
       .child(
         h_flex()
-          .h(34)
+          .min_h(34)
+          .w_full()
           .flex_none()
-          .px(14)
-          .gap(8)
+          .flex_wrap()
+          .px(10)
+          .py(4)
+          .gap(5)
           .items_center()
           .border_b(1)
           .border_color(t.border)
           .bg(t.chrome)
-          .child(div().text_size(11.5).text_color(t.muted).child(`${st.width} × ${st.height} px · ${(st.byteLength / 1024).toFixed(1)} KB`))
+          .child(div().text_size(11.5).text_color(t.muted).child((() => {
+            const fmtLabel = String(st.origExt || fileExt(this.file) || "").toUpperCase();
+            const sizeBytes = st.origByteLength ?? st.byteLength ?? 0;
+            const sizeStr = sizeBytes >= 1024 * 1024 ? `${(sizeBytes / (1024 * 1024)).toFixed(2)} MB` : `${(sizeBytes / 1024).toFixed(1)} KB`;
+            return `${fmtLabel ? `${fmtLabel} · ` : ""}${st.width} × ${st.height} px · ${sizeStr}`;
+          })()))
           .child(div().flex_1())
           .children(
             [
-              ["fit", tr("适应窗口", "Fit")],
+              ["fit", compactToolbar ? tr("适应", "Fit") : tr("适应窗口", "Fit")],
               [0.5, "50%"],
               [1, "100%"],
               [1.5, "150%"],
@@ -2421,7 +3070,7 @@ export default class PlusViewer extends View {
             ].map(([val, lbl]) =>
               div()
                 .id(`iz-${val}`)
-                .px(7)
+                .px(6)
                 .py(2)
                 .rounded(5)
                 .cursor_pointer()
@@ -2438,13 +3087,13 @@ export default class PlusViewer extends View {
           .child(div().w(1).h(14).bg(t.border))
           .children(
             [
-              ["surface", tr("跟随主题", "Theme")],
-              ["dark", tr("深色底", "Dark")],
-              ["light", tr("浅色底", "Light")],
+              ["surface", compactToolbar ? tr("主题", "Theme") : tr("跟随主题", "Theme")],
+              ["dark", compactToolbar ? tr("深", "Dark") : tr("深色底", "Dark")],
+              ["light", compactToolbar ? tr("浅", "Light") : tr("浅色底", "Light")],
             ].map(([val, lbl]) =>
               div()
                 .id(`ibg-${val}`)
-                .px(7)
+                .px(6)
                 .py(2)
                 .rounded(5)
                 .cursor_pointer()
@@ -2457,19 +3106,56 @@ export default class PlusViewer extends View {
                 })
                 .child(lbl),
             ),
+          )
+          .child(
+            div()
+              .id("img-standalone-reload")
+              .px(6)
+              .py(3)
+              .rounded(5)
+              .border_1()
+              .border_color(t.border)
+              .bg(t.raised)
+              .cursor_pointer()
+              .tooltip(tr("重新加载图片", "Reload image"))
+              .hover((s) => s.bg(t.hover))
+              .on_click((_e, cx) => this.loadStandaloneImage(this.absPath(), this.on, cx, true))
+              .child(svg("mods/plus-viewer/assets/refresh.svg").size(12).text_color(t.muted)),
           ),
       )
       .child(
-        v_flex()
-          .id("img-canvas")
+        div()
+          .relative()
           .flex_1()
+          .w_full()
           .min_h(0)
-          .overflow_scrollbar()
-          .items_center()
-          .justify_center()
-          .p(20)
+          .min_w(0)
           .bg(canvasBg)
-          .child(image(st.relPath).w(w).h(h).flex_none().rounded(6)),
+          .child(
+            div()
+              .id("img-canvas")
+              .size_full()
+              .overflow_scroll()
+              .child(
+                h_flex()
+                  .min_w_full()
+                  .min_h_full()
+                  .p(20)
+                  .items_center()
+                  .justify_center()
+                  .child(
+                    div()
+                      .id(`img-stage-${this.imgPaintRev}`)
+                      .flex_none()
+                      .w(w)
+                      .h(h)
+                      .rounded(6)
+                      .overflow_hidden()
+                      .child(image(st.relPath).w(w).h(h).flex_none()),
+                  ),
+              ),
+          )
+          .child(Scrollbar.new("img-canvas").absolute().inset_0()),
       );
   }
 
@@ -2567,6 +3253,7 @@ export default class PlusViewer extends View {
   }
 
   render(cx) {
+    this.renderDeadline = Date.now() + RENDER_BUDGET_MS;
     const t = theme();
     const md = this.mdStyle = primerMarkdown(t);
     const p = props() ?? {};
@@ -2586,7 +3273,7 @@ export default class PlusViewer extends View {
             level: "warning",
           });
         } else {
-          this.loadTarget(req.root, req.file, req.on ?? null, req.line ?? null, cx);
+          this.loadTarget(req.root, req.file, req.on ?? null, req.line ?? null, cx, req.anchor ?? null);
         }
       }
     }
@@ -2595,6 +3282,7 @@ export default class PlusViewer extends View {
     const isMd = MD_EXTS.has(ext);
     const isImg = IMG_EXTS.has(ext);
     const font = settings();
+    this.renderFont = font;
 
     if (isMd && !this.loading && !this.error && this.parsedMd.blocks.length > 0) {
       const mmdThemeSig = this.mermaidThemeSig(this.mermaidThemeInfo(t));
@@ -2608,6 +3296,10 @@ export default class PlusViewer extends View {
     this.wasVisible = visible;
     if (!visible) this.cancelFileWatch();
     else if (this.file && !this.fileWatch) this.ensureFileWatch(this.absPath(), cx);
+    if (!checking()) {
+      const needsScrollSync = isMd && !this.loading && !this.error && this.mode !== "edit" && visible && this.parsedMd.blocks.length > WINDOW_THRESHOLD;
+      this.ensureScrollSyncTimer(cx, needsScrollSync);
+    }
 
     const bumpAt = shared("plus.git.bump") ?? 0;
     const bumped = bumpAt && bumpAt !== this.lastBumpAt;
@@ -2662,9 +3354,12 @@ export default class PlusViewer extends View {
       .text_color(t.foreground)
       .text_size(13)
       .on_size_change((sz, cx) => {
-        const nextW = sz.width / (font.zoom || 1);
-        if (Math.abs(nextW - this.docWidth) > 12) {
+        const zoom = font.zoom || 1;
+        const nextW = sz.width / zoom;
+        const nextH = sz.height / zoom;
+        if (Math.abs(nextW - this.docWidth) > 12 || Math.abs(nextH - this.docHeight) > 12) {
           this.docWidth = nextW;
+          this.docHeight = nextH;
           cx.notify();
         }
       })
@@ -2763,8 +3458,8 @@ export default class PlusViewer extends View {
           .when(isMd, (el) =>
             el
               .child(pillBtn("vw-m-prev", "eye", tight ? null : tr("预览", "Preview"), this.mode === "preview", (_e, cx) => { this.mode = "preview"; cx.notify(); }, tr("Markdown 预览", "Markdown preview")))
-              .child(pillBtn("vw-m-split", "columns", tight ? null : tr("分栏", "Split"), this.mode === "split", (_e, cx) => { this.mode = "split"; cx.notify(); }, tr("分栏编辑与预览", "Split")))
-              .child(pillBtn("vw-m-edit", "code", tight ? null : tr("源码", "Source"), this.mode === "edit", (_e, cx) => { this.mode = "edit"; cx.notify(); }, tr("源码编辑", "Source")))
+              .child(pillBtn("vw-m-split", "columns", tight ? null : tr("分栏", "Split"), this.mode === "split", (_e, cx) => { this.mode = "split"; this.ensureEditor(t, cx); cx.notify(); }, tr("分栏编辑与预览", "Split")))
+              .child(pillBtn("vw-m-edit", "code", tight ? null : tr("源码", "Source"), this.mode === "edit", (_e, cx) => { this.mode = "edit"; this.ensureEditor(t, cx); cx.notify(); }, tr("源码编辑", "Source")))
               .when(this.mode !== "edit", (x) =>
                 x.child(
                   pillBtn(
@@ -2777,7 +3472,7 @@ export default class PlusViewer extends View {
                   ),
                 ),
               )
-              .when(this.mode !== "edit" && this.hasDocImages(), (x) =>
+              .when(this.mode !== "edit" && this.docHasImages, (x) =>
                 x.child(
                   pillBtn(
                     "vw-img-reload",
@@ -2884,6 +3579,7 @@ export default class PlusViewer extends View {
                     .min_w(0)
                     .overflow_y_scrollbar()
                     .track_scroll(this.mdScroll)
+                    .on_scroll_wheel((_e, cx) => this.scheduleScrollWindowSync(cx))
                     .px(padX)
                     .py(22)
                     .gap(md.blockGap)
@@ -2932,7 +3628,7 @@ export default class PlusViewer extends View {
                               .tooltip(h.plainText || h.text)
                               .cursor_pointer()
                               .hover((s) => s.bg(t.hover).text_color(t.accent))
-                              .on_click(() => this.mdScroll.scroll_to_item(h.blockIndex))
+                              .on_click((_e, cx) => this.jumpToBlock(h.blockIndex, cx))
                               .child(h.plainText || h.text.replace(/`/g, "")),
                           ),
                       ),

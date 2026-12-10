@@ -94,6 +94,7 @@ export default class PlusEmpty extends View {
     this.inputFocused = false;
     this.lang = getLang();
     this.rebuildingInput = false;
+    this.closeSelfTimer = null;
     this.taskInput = this.createTaskInput("");
 
     this.handle = cx.focus_handle();
@@ -178,6 +179,40 @@ export default class PlusEmpty extends View {
     });
   }
 
+  close() {
+    this.closeSelfTimer?.cancel?.();
+    this.closeSelfTimer = null;
+    this.taskInput?.release?.();
+    this.taskInput = null;
+  }
+
+  closeSelfTabSafely(spaceId, selfTabId, cx) {
+    if (!selfTabId || !spaceId) return;
+    const tabs = spaces().find((s) => s.id === spaceId)?.tabs ?? [];
+    if (tabs.length > 1) {
+      run("tab.close", { id: selfTabId, confirmed: true });
+      return;
+    }
+    if (!cx?.timer) return;
+    this.closeSelfTimer?.cancel?.();
+    let tries = 0;
+    const poll = () => {
+      tries++;
+      const curTabs = spaces().find((s) => s.id === spaceId)?.tabs ?? [];
+      if (curTabs.length > 1 && curTabs.some((t) => t.id === selfTabId)) {
+        this.closeSelfTimer = null;
+        run("tab.close", { id: selfTabId, confirmed: true });
+        return;
+      }
+      if (!curTabs.some((t) => t.id === selfTabId) || tries >= 50) {
+        this.closeSelfTimer = null;
+        return;
+      }
+      this.closeSelfTimer = cx.timer.after(60, poll);
+    };
+    this.closeSelfTimer = cx.timer.after(60, poll);
+  }
+
   resolveSelfTabId(space) {
     if (!space) return null;
     const ps = panes();
@@ -186,7 +221,7 @@ export default class PlusEmpty extends View {
     return null;
   }
 
-  launchSingle(keyOverride = null) {
+  launchSingle(keyOverride = null, cx = null) {
     const space = this.resolveSpace();
     if (!space) return;
     const folder = this.resolveFolder(space);
@@ -196,14 +231,14 @@ export default class PlusEmpty extends View {
 
     if (chosenKey === "terminal") {
       run("tab.new", { space: space.id, ...(folder ? { folder } : {}) });
-      if (selfTabId) run("tab.close", { id: selfTabId, confirmed: true });
+      this.closeSelfTabSafely(space.id, selfTabId, cx);
       return;
     }
 
     const ag = findInstalledAgent(this.agents, chosenKey);
     if (!ag) {
       run("tab.new", { space: space.id, ...(folder ? { folder } : {}) });
-      if (selfTabId) run("tab.close", { id: selfTabId, confirmed: true });
+      this.closeSelfTabSafely(space.id, selfTabId, cx);
       return;
     }
     const { argv } = buildInteractiveLaunch(ag, { role: "interactive", task });
@@ -213,7 +248,7 @@ export default class PlusEmpty extends View {
       ...(folder ? { folder } : {}),
       argv,
     });
-    if (selfTabId) run("tab.close", { id: selfTabId, confirmed: true });
+    this.closeSelfTabSafely(space.id, selfTabId, cx);
   }
 
   launchCollab(cx) {
@@ -236,7 +271,7 @@ export default class PlusEmpty extends View {
           installedAgents: this.agents,
         });
         if (res?.ok && selfTabId) {
-          run("tab.close", { id: selfTabId, confirmed: true });
+          this.closeSelfTabSafely(space.id, selfTabId, cx);
         }
       } finally {
         this.launching = false;
@@ -249,7 +284,7 @@ export default class PlusEmpty extends View {
     if (this.mode === "collab") {
       this.launchCollab(cx);
     } else {
-      this.launchSingle();
+      this.launchSingle(null, cx);
     }
   }
 
@@ -352,7 +387,7 @@ export default class PlusEmpty extends View {
     });
   }
 
-  resumeRecent(s) {
+  resumeRecent(s, cx = null) {
     const space = this.resolveSpace();
     if (!space || !s) return;
     const folder = s.cwd || this.resolveFolder(space);
@@ -365,7 +400,7 @@ export default class PlusEmpty extends View {
       ...(folder ? { folder } : {}),
       argv,
     });
-    if (selfTabId) run("tab.close", { id: selfTabId, confirmed: true });
+    this.closeSelfTabSafely(space.id, selfTabId, cx);
   }
 
   renderCollabFooter(t, roles) {
@@ -503,7 +538,7 @@ export default class PlusEmpty extends View {
           const idx = Number(e.key) - 1;
           const ag = this.agents[idx];
           if (ag) {
-            this.launchSingle(ag.key);
+            this.launchSingle(ag.key, cx);
             cx.stop_propagation();
           }
         }
@@ -879,7 +914,7 @@ export default class PlusEmpty extends View {
                           .rounded(7)
                           .cursor_pointer()
                           .hover((st) => st.bg(t.hover))
-                          .on_click(() => this.resumeRecent(s))
+                          .on_click((_e, cx) => this.resumeRecent(s, cx))
                           .child(
                             def.tint
                               ? svg(def.icon).size(13.5).flex_none().text_color(def.color || t.foreground)

@@ -122,6 +122,8 @@ export default class PlusMachineAdd extends View {
     this.inviteURI = "";
     this.inviteRole = "";
     this.qrAssetRel = null;
+    this.qrPaintRev = 0;
+    this.qrSettleTimers = [];
     this.showInviteCard = false;
     this.copiedKey = null;
     this.confirmRevokeId = null;
@@ -235,7 +237,13 @@ export default class PlusMachineAdd extends View {
     }
   }
 
-  async writeQRImage(uri) {
+  cancelQrSettleTimers() {
+    for (const tm of this.qrSettleTimers ?? []) tm?.cancel?.();
+    this.qrSettleTimers = [];
+  }
+
+  async writeQRImage(uri, cx = null) {
+    this.cancelQrSettleTimers();
     try {
       const svgXml = renderQRCodeSVG(uri, { margin: 3, dark: "#0f172a", light: "#ffffff" });
       const dir = `${appHome()}/data`;
@@ -243,6 +251,16 @@ export default class PlusMachineAdd extends View {
       const fileName = `plus-herd-qr-${Date.now() % 10000}.svg`;
       await writeFile(`${dir}/${fileName}`, svgXml, "utf8");
       this.qrAssetRel = `data/${fileName}`;
+      if (cx) {
+        for (const ms of [80, 260]) {
+          this.qrSettleTimers.push(
+            cx.timer.after(ms, (cx) => {
+              this.qrPaintRev = (this.qrPaintRev ?? 0) + 1;
+              cx.notify();
+            }),
+          );
+        }
+      }
     } catch {
       this.qrAssetRel = null;
     }
@@ -254,7 +272,7 @@ export default class PlusMachineAdd extends View {
       const res = await createHerdInvite({ role, ttlHours: 168 });
       this.inviteRole = role;
       this.inviteURI = res.invite_uri || "";
-      if (this.inviteURI) await this.writeQRImage(this.inviteURI);
+      if (this.inviteURI) await this.writeQRImage(this.inviteURI, cx);
       this.showInviteCard = true;
     } catch (e) {
       this.herdError = String(e?.message ?? e);
@@ -275,7 +293,7 @@ export default class PlusMachineAdd extends View {
         });
         if (res.invite_uri) {
           this.inviteURI = res.invite_uri;
-          await this.writeQRImage(this.inviteURI);
+          await this.writeQRImage(this.inviteURI, cx);
           this.showInviteCard = true;
         }
         await this.refreshHerd(cx);
@@ -521,6 +539,7 @@ export default class PlusMachineAdd extends View {
   }
 
   close() {
+    this.cancelQrSettleTimers();
     closeOverlay(props().overlay);
   }
 
@@ -934,7 +953,12 @@ export default class PlusMachineAdd extends View {
                   .rounded(8)
                   .bg("#ffffff")
                   .flex_none()
-                  .child(image(this.qrAssetRel).w(124).h(124)),
+                  .child(
+                    div()
+                      .id(`qr-im-${this.qrPaintRev ?? 0}`)
+                      .flex_none()
+                      .child(image(this.qrAssetRel).w(124).h(124)),
+                  ),
               ),
             )
             .child(

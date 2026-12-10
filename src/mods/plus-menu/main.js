@@ -126,6 +126,8 @@ function buildItems(p, git) {
             const cur = shared("plus.tabs.pinned") ?? [];
             const next = isPinned ? cur.filter((id) => id !== tg.id) : [...cur, tg.id];
             setShared("plus.tabs.pinned", next);
+            const otherPinnedCount = (space?.tabs ?? []).filter((t) => t.id !== tg.id && next.includes(t.id)).length;
+            run("tab.move", { id: tg.id, index: otherPinnedCount + 1 });
           },
         },
         { label: tr("重命名标签", "Rename Tab"), cmd: "tab.rename", args: { id: tg.id }, icon: "square-pen" },
