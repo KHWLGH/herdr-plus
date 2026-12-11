@@ -4,7 +4,6 @@ import {
   props,
   theme,
   settings,
-  readTextFile,
   writeTextFile,
   watchFolder,
   shared,
@@ -30,6 +29,7 @@ import {
   toSlash,
   withAlpha,
 } from "./shared/utils.js";
+import { formatByteSize, readTextFileSmart } from "./shared/text-file.js";
 import {
   classifyDiffLine,
   clearImageMemCache,
@@ -63,10 +63,23 @@ const LANG_MAP = {
   cjs: "js",
   toml: "yaml",
   jsonc: "json",
+  json5: "json",
   svelte: "html",
   vue: "html",
   mdx: "markdown",
+  yml: "yaml",
+  h: "c",
+  hpp: "cpp",
+  hh: "cpp",
+  cc: "cpp",
+  cxx: "cpp",
+  pyi: "py",
+  pyw: "py",
+  bash: "sh",
+  zsh: "sh",
 };
+
+const VIEWER_OWNERS = (globalThis[Symbol.for("herdr.plusViewer.owners")] ??= new Map());
 
 const MD_EXTS = new Set(["md", "mdx", "markdown"]);
 const IMG_EXTS = IMAGE_EXTS;
@@ -243,6 +256,9 @@ export default class PlusViewer extends View {
     this.on = null;
     this.text = "";
     this.snapshot = null;
+    this.hasBom = false;
+    this.readOnlyReason = null;
+    this.fileMeta = null;
     this.dirty = false;
     this.loading = false;
     this.error = null;
@@ -268,7 +284,9 @@ export default class PlusViewer extends View {
     this.expandedBlocks = new Set();
     this.scrollSyncTimer = null;
     this.scrollWheelTimer = null;
+    this.instanceId = `pv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     this.ownPaneId = props()?.pane ?? null;
+    if (this.ownPaneId) VIEWER_OWNERS.set(this.ownPaneId, this.instanceId);
     this.renderFont = null;
     this.renderDeadline = Infinity;
     this.resetMdCache();
@@ -335,6 +353,10 @@ export default class PlusViewer extends View {
   }
 
   close() {
+    if (this.ownPaneId && VIEWER_OWNERS.get(this.ownPaneId) === this.instanceId) {
+      VIEWER_OWNERS.delete(this.ownPaneId);
+    }
+    this.ownPaneId = null;
     this.cancelFileWatch();
     this.cancelImgSettleTimers();
     this.cancelMdImgSettleTimers();
@@ -610,9 +632,14 @@ export default class PlusViewer extends View {
 
   myPane() {
     const ps = panes();
+    const liveIds = new Set(ps.map((x) => x.pane));
+    for (const pid of [...VIEWER_OWNERS.keys()]) {
+      if (!liveIds.has(pid)) VIEWER_OWNERS.delete(pid);
+    }
     if (this.ownPaneId) {
       const exact = ps.find((x) => x.pane === this.ownPaneId);
       if (exact) return exact;
+      if (VIEWER_OWNERS.get(this.ownPaneId) === this.instanceId) VIEWER_OWNERS.delete(this.ownPaneId);
       this.ownPaneId = null;
     }
     const propPane = props()?.pane;
@@ -620,24 +647,36 @@ export default class PlusViewer extends View {
       const match = ps.find((x) => x.pane === propPane);
       if (match) {
         this.ownPaneId = match.pane;
+        VIEWER_OWNERS.set(match.pane, this.instanceId);
         return match;
       }
     }
     const viewerPanes = ps.filter((x) => x.mod === "plus-viewer");
     if (!viewerPanes.length) return null;
+    const unclaimed = viewerPanes.filter((x) => {
+      const owner = VIEWER_OWNERS.get(x.pane);
+      return !owner || owner === this.instanceId;
+    });
+    const pool = unclaimed.length ? unclaimed : viewerPanes;
     const activeTabs = new Set(
       spaces()
         .filter((s) => s.active)
         .flatMap((s) => (s.tabs ?? []).filter((t) => t.active).map((t) => t.id)),
     );
     const activeMatch =
-      viewerPanes.find((x) => activeTabs.has(x.tab) && x.focused) ??
-      viewerPanes.find((x) => activeTabs.has(x.tab));
+      pool.find((x) => activeTabs.has(x.tab) && x.focused) ??
+      pool.find((x) => activeTabs.has(x.tab));
     if (activeMatch) {
       this.ownPaneId = activeMatch.pane;
+      VIEWER_OWNERS.set(activeMatch.pane, this.instanceId);
       return activeMatch;
     }
-    return viewerPanes.find((x) => x.focused) ?? viewerPanes[0] ?? null;
+    if (unclaimed.length === 1) {
+      this.ownPaneId = unclaimed[0].pane;
+      VIEWER_OWNERS.set(unclaimed[0].pane, this.instanceId);
+      return unclaimed[0];
+    }
+    return pool.find((x) => x.focused) ?? pool[0] ?? null;
   }
 
   isViewerVisible() {
@@ -788,7 +827,7 @@ export default class PlusViewer extends View {
     return false;
   }
 
-  loadStandaloneImage(fullPath, on, cx, forceRefresh = false) {
+  loadStandaloneImage(fullPath, on, cx, forceRefresh = false, { notifyStart = true } = {}) {
     this.cancelImgSettleTimers();
     const docRev = this.docRev;
     const request = ++this.imageRequest;
@@ -796,7 +835,7 @@ export default class PlusViewer extends View {
     this.loading = true;
     this.error = null;
     this.standaloneImg = null;
-    cx.notify();
+    if (notifyStart) cx.notify();
     cx.spawn(async (cx) => {
       try {
         const staged = await stageImageToAppCache(fullPath, dirName(fullPath), on, { forceRefresh });
@@ -814,45 +853,80 @@ export default class PlusViewer extends View {
     });
   }
 
-  ensureEditor(t = theme(), _cx = null) {
-    if (this.editor || !this.file || this.loading || this.error) return this.editor;
+  computeReadOnlyReason(res, isMd) {
+    if (!res) return null;
+    if (res.truncated || (isMd && res.text.length > 500000)) {
+      return res.totalBytes
+        ? tr(
+            `大文件只读预览（前 ${formatByteSize(res.text.length)} / 共 ${formatByteSize(res.totalBytes)}）`,
+            `Large file preview (${formatByteSize(res.totalBytes)} total, read-only)`,
+          )
+        : tr("文件过大，已截断为只读预览", "Large file truncated (read-only)");
+    }
+    if (res.encoding && res.encoding !== "utf-8" && res.encoding !== "utf-8-bom") {
+      return tr(
+        `已从 ${res.encoding.toUpperCase()} 解码显示（只读预览，避免覆盖原编码）`,
+        `Decoded from ${res.encoding.toUpperCase()} (read-only to preserve encoding)`,
+      );
+    }
+    if (res.readOnly || res.rawSnapshot === null) {
+      return tr("只读预览（通过兼容模式读取）", "Read-only preview (compatibility mode)");
+    }
+    return null;
+  }
+
+  ensureEditor(t = theme(), { allowWhileLoading = false, readOnly = Boolean(this.readOnlyReason) } = {}) {
+    if (this.editor || !this.file || (!allowWhileLoading && this.loading) || this.error) return this.editor;
     const ext = fileExt(this.file);
     if (IMG_EXTS.has(ext)) return null;
     const isMd = MD_EXTS.has(ext);
     const lang = LANG_MAP[ext] ?? (ext || "txt");
     const content = this.text ?? "";
-    this.editor = EditorState.new({
-      language: lang,
-      value: content.length > 500000 ? content.slice(0, 500000) : content,
-      readonly: false,
+    const editorValue = content.length > 500000 ? content.slice(0, 500000) : content;
+    const syntax = {
+      keyword: t.ansi5,
+      string: t.ansi2,
+      comment: t.dim,
+      function: t.ansi4,
+      type: t.ansi3,
+      number: t.ansi1,
+      constant: t.ansi6,
+      heading: t.ansi4,
+      strong: t.foreground,
+      emphasis: t.muted,
+      code: t.ansi2,
+      quote: t.dim,
+      list: t.ansi5,
+      link: t.accent,
+    };
+    const buildOpts = (language) => ({
+      language,
+      value: editorValue,
+      readonly: Boolean(readOnly || content.length > 500000),
       soft_wrap: this.softWrap,
       line_numbers: true,
       folding: true,
-      syntax: {
-        keyword: t.ansi5,
-        string: t.ansi2,
-        comment: t.dim,
-        function: t.ansi4,
-        type: t.ansi3,
-        number: t.ansi1,
-        constant: t.ansi6,
-        heading: t.ansi4,
-        strong: t.foreground,
-        emphasis: t.muted,
-        code: t.ansi2,
-        quote: t.dim,
-        list: t.ansi5,
-        link: t.accent,
-      },
+      syntax,
     });
+    try {
+      this.editor = EditorState.new(buildOpts(lang));
+    } catch {
+      try {
+        this.editor = EditorState.new(buildOpts("txt"));
+      } catch (e) {
+        this.error = `${tr("无法初始化代码编辑器", "Failed to initialize editor")}: ${e.message ?? e}`;
+        return null;
+      }
+    }
     const editor = this.editor;
     const docRev = this.docRev;
     editor.on("change", (_e, cx) => {
       if (this.editor !== editor || this.docRev !== docRev) return;
       const next = editor.value();
+      const nextWithBom = this.hasBom ? `\uFEFF${next}` : next;
       const wasDirty = this.dirty;
       this.text = next;
-      this.dirty = next !== this.snapshot;
+      this.dirty = this.snapshot !== null && nextWithBom !== this.snapshot;
       if (isMd) {
         const gen = ++this.editGen;
         const snapshotText = next;
@@ -1035,7 +1109,7 @@ export default class PlusViewer extends View {
     return true;
   }
 
-  loadTarget(root, file, on, line, cx, anchor = null) {
+  loadTarget(root, file, on, line, cx, anchor = null, { fromRender = false } = {}) {
     this.cancelImgSettleTimers();
     this.cancelMdImgSettleTimers();
     this.scrollSyncTimer?.cancel?.();
@@ -1048,6 +1122,9 @@ export default class PlusViewer extends View {
     this.loading = true;
     this.error = null;
     this.dirty = false;
+    this.hasBom = false;
+    this.readOnlyReason = null;
+    this.fileMeta = null;
     this.stagedImages = {};
     this.stagedMermaid = {};
     this.lastMermaidThemeSig = "";
@@ -1086,37 +1163,54 @@ export default class PlusViewer extends View {
     this.loadGitInfo(fullPath, on, cx);
 
     if (IMG_EXTS.has(ext)) {
-      this.loadStandaloneImage(fullPath, on, cx, false);
+      this.loadStandaloneImage(fullPath, on, cx, false, { notifyStart: !fromRender });
       return;
     }
 
     cx.spawn(async (cx) => {
       try {
-        const content = await readTextFile(fullPath, { on });
+        const isMd = MD_EXTS.has(ext);
+        const res = await readTextFileSmart(fullPath, {
+          on,
+          maxBytes: 512 * 1024,
+          maxChars: isMd ? 1050000 : 500000,
+        });
         if (!isCurrent()) return;
-        if (content === null) {
-          this.error = tr("文件不存在或无法读取", "File does not exist or cannot be read");
+        if (!res.ok) {
+          if (res.status === "missing") {
+            this.error = tr("文件不存在或无法读取", "File does not exist or cannot be read");
+          } else if (res.status === "not_file") {
+            this.error = tr("目标不是普通文件", "Target is not a regular file");
+          } else if (res.status === "binary") {
+            this.error = tr("二进制文件，不支持文本预览", "Binary file — text preview is not supported");
+          } else {
+            this.error = `${tr("读取失败", "Failed to read file")}: ${res.error || tr("未知错误", "Unknown error")}`;
+          }
           return;
         }
-        if (content.includes("\0")) {
-          this.error = tr("二进制文件，不支持文本预览", "Binary file — text preview is not supported");
-          return;
-        }
+        const content = res.text;
         this.text = content;
-        this.snapshot = content;
+        this.snapshot = res.rawSnapshot;
+        this.hasBom = Boolean(res.hasBom);
+        this.fileMeta = {
+          encoding: res.encoding || "utf-8",
+          truncated: Boolean(res.truncated),
+          totalBytes: res.totalBytes,
+        };
+        this.readOnlyReason = this.computeReadOnlyReason(res, isMd);
         this.dirty = false;
 
         const t = theme();
-        const isMd = MD_EXTS.has(ext);
         if (isMd) {
           if (this.mode === "edit" || this.mode === "split") {
-            this.ensureEditor(t, cx);
+            this.ensureEditor(t, { allowWhileLoading: true, readOnly: Boolean(this.readOnlyReason) });
           }
           await this.prepareMarkdownDoc(docRev, content, cx);
         } else {
-          this.ensureEditor(t, cx);
+          this.ensureEditor(t, { allowWhileLoading: true, readOnly: Boolean(this.readOnlyReason) });
           if (line && line > 1 && this.editor) {
-            const lines = content.split("\n");
+            const actual = this.editor.value();
+            const lines = actual.split("\n");
             let offset = 0;
             for (let i = 0; i < Math.min(line - 1, lines.length); i++) offset += lines[i].length + 1;
             this.editor.set_selected_range({ start: offset, end: offset });
@@ -1228,8 +1322,17 @@ export default class PlusViewer extends View {
 
   saveFile(cx) {
     if (!this.editor || !this.dirty || this.on) return;
+    if (this.readOnlyReason || this.snapshot === null) {
+      notify({
+        title: tr("当前为只读预览，无法直接保存", "Read-only preview — cannot save"),
+        body: this.readOnlyReason || tr("该文件通过兼容模式读取，为保护原文件禁止覆盖保存", "Opened via compatibility mode; saving is disabled to protect the original file"),
+        level: "warning",
+      });
+      return;
+    }
     const editor = this.editor;
-    const next = editor.value();
+    const body = editor.value();
+    const next = this.hasBom ? `\uFEFF${body}` : body;
     const fullPath = this.absPath();
     const expected = this.snapshot;
     const gitRoot = this.gitInfo?.gitRoot;
@@ -1239,7 +1342,7 @@ export default class PlusViewer extends View {
         await writeTextFile(fullPath, next, expected);
         if (this.editor === editor) {
           this.snapshot = next;
-          this.dirty = editor.value() !== next;
+          this.dirty = (this.hasBom ? `\uFEFF${editor.value()}` : editor.value()) !== next;
         }
         invalidateRepoStatus(gitRoot, on);
         bumpGitState();
@@ -1331,9 +1434,15 @@ export default class PlusViewer extends View {
   syncDiskContentIfChanged(fullPath, cx) {
     const on = this.on;
     const docRev = this.docRev;
+    const isMd = MD_EXTS.has(fileExt(this.file));
     cx.spawn(async (cx) => {
-      const content = await readTextFile(fullPath, { on }).catch(() => null);
-      if (content === null || content === this.snapshot || this.dirty || this.docRev !== docRev || this.absPath() !== fullPath) return;
+      const res = await readTextFileSmart(fullPath, {
+        on,
+        maxBytes: 512 * 1024,
+        maxChars: isMd ? 1050000 : 500000,
+      }).catch(() => null);
+      if (!res?.ok || this.dirty || this.docRev !== docRev || this.absPath() !== fullPath) return;
+      if (res.text === this.text && (res.totalBytes == null || res.totalBytes === this.fileMeta?.totalBytes)) return;
       this.loadTarget(this.root, this.file, on, null, cx);
     });
   }
@@ -3273,7 +3382,7 @@ export default class PlusViewer extends View {
             level: "warning",
           });
         } else {
-          this.loadTarget(req.root, req.file, req.on ?? null, req.line ?? null, cx, req.anchor ?? null);
+          this.loadTarget(req.root, req.file, req.on ?? null, req.line ?? null, cx, req.anchor ?? null, { fromRender: true });
         }
       }
     }
@@ -3439,6 +3548,28 @@ export default class PlusViewer extends View {
                 .child(`${gitInfo.lastCommit.shortSha} · ${gitInfo.lastCommit.relTime}`),
             ),
           )
+          .when(Boolean(this.readOnlyReason) && !this.loading && !this.error && !isImg, (el) => {
+            const meta = this.fileMeta;
+            const shortBadge = meta?.truncated
+              ? tr("已截断 · 只读", "Truncated · RO")
+              : meta?.encoding && meta.encoding !== "utf-8" && meta.encoding !== "utf-8-bom"
+                ? `${meta.encoding.toUpperCase()} · ${tr("只读", "RO")}`
+                : tr("只读", "Read-only");
+            return el.child(
+              div()
+                .flex_none()
+                .px(6)
+                .py(1)
+                .rounded(4)
+                .bg(t.raised)
+                .border_1()
+                .border_color(t.border)
+                .text_size(10.5)
+                .text_color(t.muted)
+                .tooltip(this.readOnlyReason)
+                .child(shortBadge),
+            );
+          })
           .when(this.dirty, (el) =>
             el.child(
               div()
@@ -3452,14 +3583,14 @@ export default class PlusViewer extends View {
                 .child(tr("● 未保存", "● Unsaved")),
             ),
           )
-          .when(this.dirty && !this.on, (el) =>
+          .when(this.dirty && !this.on && !this.readOnlyReason, (el) =>
             el.child(pillBtn("vw-save", "save", tight ? null : tr("保存 (Ctrl+S)", "Save"), true, (_e, cx) => this.saveFile(cx), tr("保存文件 (Ctrl+S)", "Save file (Ctrl+S)"))),
           )
           .when(isMd, (el) =>
             el
               .child(pillBtn("vw-m-prev", "eye", tight ? null : tr("预览", "Preview"), this.mode === "preview", (_e, cx) => { this.mode = "preview"; cx.notify(); }, tr("Markdown 预览", "Markdown preview")))
-              .child(pillBtn("vw-m-split", "columns", tight ? null : tr("分栏", "Split"), this.mode === "split", (_e, cx) => { this.mode = "split"; this.ensureEditor(t, cx); cx.notify(); }, tr("分栏编辑与预览", "Split")))
-              .child(pillBtn("vw-m-edit", "code", tight ? null : tr("源码", "Source"), this.mode === "edit", (_e, cx) => { this.mode = "edit"; this.ensureEditor(t, cx); cx.notify(); }, tr("源码编辑", "Source")))
+              .child(pillBtn("vw-m-split", "columns", tight ? null : tr("分栏", "Split"), this.mode === "split", (_e, cx) => { this.mode = "split"; this.ensureEditor(t, { readOnly: Boolean(this.readOnlyReason) }); cx.notify(); }, tr("分栏编辑与预览", "Split")))
+              .child(pillBtn("vw-m-edit", "code", tight ? null : tr("源码", "Source"), this.mode === "edit", (_e, cx) => { this.mode = "edit"; this.ensureEditor(t, { readOnly: Boolean(this.readOnlyReason) }); cx.notify(); }, tr("源码编辑", "Source")))
               .when(this.mode !== "edit", (x) =>
                 x.child(
                   pillBtn(
@@ -3547,6 +3678,32 @@ export default class PlusViewer extends View {
             .text_size(font.font_size ?? 14)
             .flex_1()
             .min_h(0),
+        ),
+      )
+      .when(!this.loading && !this.error && !isImg && !isMd && !this.editor && Boolean(this.file), (el) =>
+        el.child(
+          h_flex()
+            .p(20)
+            .gap(10)
+            .items_center()
+            .text_color(t.muted)
+            .child(tr("代码编辑器未就绪，请点击重试", "Editor could not be initialized"))
+            .child(
+              div()
+                .id("vw-code-retry")
+                .px(8)
+                .py(3)
+                .rounded(5)
+                .border_1()
+                .border_color(t.border)
+                .bg(t.raised)
+                .text_size(12)
+                .text_color(t.foreground)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover))
+                .on_click((_e, cx) => this.loadTarget(this.root, this.file, this.on, null, cx))
+                .child(tr("重试", "Retry")),
+            ),
         ),
       )
       .when(!this.loading && !this.error && isMd, (el) =>

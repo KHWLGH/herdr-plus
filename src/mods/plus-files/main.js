@@ -103,12 +103,14 @@ async function daemonFs(route, path, limit, timeout, cx) {
       daemonFsDeadUntil = Date.now() + 12000;
       return null;
     }
-    if (route === "dir" && (res.status === 400 || res.status === 404)) {
-      const data = await res.json().catch(() => null);
-      throw new Error(data?.error || tr("无法读取该目录", "Unable to read directory"));
-    }
-    if (!res.ok) return null;
     const data = await res.json().catch(() => null);
+    if (route === "dir" && data && data.ok === false) {
+      throw new Error(data.error || tr("无法读取该目录", "Unable to read directory"));
+    }
+    if (!res.ok) {
+      if (res.status === 404 && !data) daemonFsDeadUntil = Date.now() + 60000;
+      return null;
+    }
     return data?.ok ? data : null;
   } finally {
     timer?.cancel();

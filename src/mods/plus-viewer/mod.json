@@ -5,7 +5,7 @@
   "link_handlers": [
     {
       "kind": "file",
-      "pattern": "(?i)\\.(md|mdx|markdown|png|jpe?g|webp|gif|svg|bmp|ico|ts|tsx|mts|cts|js|jsx|mjs|cjs|rs|py|go|json|jsonc|toml|ya?ml|css|scss|html|ps1|sh|bash|zsh|c|cc|cpp|h|hpp|java|kt|swift|rb|php|sql|vue|svelte|txt|log|env|ini|cfg)$"
+      "pattern": "(?i)\\.(md|mdx|markdown|png|apng|jpe?g|jfif|webp|gif|svg|bmp|ico|cur|tiff?|avif|ts|tsx|mts|cts|js|jsx|mjs|cjs|rs|py|pyi|pyw|go|json|jsonc|json5|toml|ya?ml|css|scss|less|sass|html?|xml|xsd|xsl|ps1|psm1|psd1|sh|bash|zsh|fish|nu|bat|cmd|vbs|c|cc|cpp|cxx|h|hh|hpp|hxx|cu|cuh|m|mm|java|kt|kts|scala|groovy|gradle|swift|cs|fs|fsx|rb|php|lua|zig|dart|ex|exs|erl|hs|clj|cljs|pl|pm|r|sql|vue|svelte|astro|graphql|gql|prisma|proto|tf|hcl|nix|cmake|tex|bib|diff|patch|csv|tsv|txt|log|env|ini|cfg|conf|properties|lock|sum|mod|work|reg|rc|resx|sln|csproj|vcxproj|dockerfile|asm|s|glsl|wgsl|hlsl|sol)$"
     }
   ]
 }

@@ -1,8 +1,9 @@
 import * as fs from "fs/promises";
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, shared, notify, checking, props } from "herdr";
+import { spaces, panes, focused, exec, watchFolder, theme, settings, shared, notify, checking, props } from "herdr";
 import { baseName, bumpGitState, confirmIfNeeded, effectiveSpaceFolder, joinPath, openDiffTab, sendToActiveAgent, toSlash, withAlpha } from "./shared/utils.js";
+import { readTextFileSmart } from "./shared/text-file.js";
 import { countStatusFiles, GIT_DIFF_READ, getRepoStatus, invalidateRepoStatus, publishSpaceChangeCount, resolveGitRoot } from "./shared/git-cache.js";
 import { layoutGitGraph, parseGitGraphLog } from "./shared/git-graph.js";
 import { tr, getLang } from "./shared/i18n.js";
@@ -589,16 +590,21 @@ export default class PlusChanges extends View {
     if (!file) return;
     let lines;
     if (file.fresh) {
-      const text = await readTextFile(`${root}/${path}`, { on }).catch(() => null);
-      if (text === null) {
-        lines = [tr("无法预览文件（二进制、过大或无法读取）", "Unable to preview file (binary, too large, or unreadable)")];
-      } else if (text.includes("\0")) {
-        lines = [tr("二进制文件 · 无文本差异", "Binary file · No text diff")];
+      const res = await readTextFileSmart(joinPath(root, path), {
+        on,
+        maxBytes: 400000,
+        maxChars: 400000,
+      }).catch(() => null);
+      if (!res || !res.ok) {
+        lines = res?.status === "binary"
+          ? [tr("二进制文件 · 无文本差异", "Binary file · No text diff")]
+          : [tr("无法预览文件（二进制、过大或无法读取）", "Unable to preview file (binary, too large, or unreadable)")];
       } else {
+        const text = res.text;
         file.add = countLines(text);
         lines = [
           `@@ -0,0 +1,${file.add} @@`,
-          ...text.slice(0, 400000).replace(/\n$/, "").split("\n").slice(0, 1500).map((l) => `+${l}`),
+          ...text.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n").slice(0, 1500).map((l) => `+${l}`),
         ];
       }
     } else {

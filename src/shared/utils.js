@@ -213,8 +213,10 @@ export function baseName(p) {
 export function dirName(p) {
   if (!p) return "";
   const s = toSlash(p).replace(/\/+$/, "");
+  if (!s) return "/";
   const idx = s.lastIndexOf("/");
-  if (idx <= 0) return s;
+  if (idx < 0) return "";
+  if (idx === 0) return "/";
   if (idx === 2 && /^[A-Za-z]:/.test(s)) return s.slice(0, 3);
   return s.slice(0, idx);
 }
@@ -223,8 +225,9 @@ export function joinPath(base, rel) {
   if (!rel) return toSlash(base);
   const r = String(rel).replace(/\\/g, "/");
   if (/^[A-Za-z]:\//.test(r) || r.startsWith("/")) return r;
-  const b = toSlash(base).replace(/\/+$/, "");
-  const parts = b ? b.split("/") : [];
+  const rawBase = toSlash(base);
+  const b = rawBase.replace(/\/+$/, "");
+  const parts = b ? b.split("/") : rawBase.startsWith("/") ? [""] : [];
   for (const seg of r.split("/")) {
     if (!seg || seg === ".") continue;
     if (seg === "..") {
@@ -981,10 +984,15 @@ export function openViewerTabOrPane({ root, file, on = null, line = null, split 
   const ps = panes();
   const activeSpace = spaces().find((s) => s.active);
   const tabIds = new Set((activeSpace?.tabs ?? []).map((t) => t.id));
+  const activeTabId = (activeSpace?.tabs ?? []).find((t) => t.active)?.id ?? null;
 
   if (!split && !forceNewTab) {
-    const existingViewerPane = ps.find((p) => tabIds.has(p.tab) && p.mod === "plus-viewer");
+    const existingViewerPane =
+      (activeTabId && ps.find((p) => p.tab === activeTabId && p.mod === "plus-viewer")) ||
+      ps.find((p) => tabIds.has(p.tab) && p.mod === "plus-viewer");
     if (existingViewerPane) {
+      if (existingViewerPane.tab !== activeTabId) run("tab.select", { id: existingViewerPane.tab });
+      run("pane.focus", { pane: existingViewerPane.pane });
       setShared("plus.viewer.request", {
         targetPane: existingViewerPane.pane,
         root,
@@ -993,8 +1001,6 @@ export function openViewerTabOrPane({ root, file, on = null, line = null, split 
         line,
         at: Date.now(),
       });
-      run("tab.select", { id: existingViewerPane.tab });
-      run("pane.focus", { pane: existingViewerPane.pane });
       return;
     }
   }

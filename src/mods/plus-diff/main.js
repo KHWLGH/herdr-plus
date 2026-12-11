@@ -5,7 +5,6 @@ import {
   spaces,
   panes,
   exec,
-  readTextFile,
   watchFolder,
   theme,
   settings,
@@ -23,11 +22,13 @@ import {
   confirmIfNeeded,
   dockGitToSidebar,
   effectiveSpaceFolder,
+  joinPath,
   openViewerTabOrPane,
   sendToActiveAgent,
   toSlash,
   withAlpha,
 } from "./shared/utils.js";
+import { readTextFileSmart } from "./shared/text-file.js";
 import {
   buildHunkPatch,
   buildSideBySideRows,
@@ -663,24 +664,24 @@ export default class PlusDiff extends View {
       let rawDiff = "";
       let sourceTruncated = false;
       if (this.tab === "working" && fileObj.fresh) {
-        const text = await readTextFile(`${this.root}/${fileObj.path}`, { on: this.on }).catch(() => null);
+        const res = await readTextFileSmart(joinPath(this.root, fileObj.path), {
+          on: this.on,
+          maxBytes: 400000,
+          maxChars: 400000,
+        }).catch(() => null);
         if (this.diffGen !== gen) return;
-        if (text === null) {
-          this.diffMessage = { zh: "无法读取该文件内容", en: "Unable to read file contents" };
+        if (!res || !res.ok) {
+          this.diffMessage = res?.status === "binary"
+            ? { zh: "二进制文件 · 无文本差异", en: "Binary file · No text diff" }
+            : { zh: "无法读取该文件内容", en: "Unable to read file contents" };
           this.hunks = [];
           this.sideRows = [];
           this.uniRows = [];
           return;
         }
-        if (text.includes("\0")) {
-          this.diffMessage = { zh: "二进制文件 · 无文本差异", en: "Binary file · No text diff" };
-          this.hunks = [];
-          this.sideRows = [];
-          this.uniRows = [];
-          return;
-        }
-        sourceTruncated = text.length > 400000;
-        const preview = text.slice(0, 400000).replace(/\r\n/g, "\n").replace(/\n$/, "");
+        const text = res.text;
+        sourceTruncated = Boolean(res.truncated);
+        const preview = text.replace(/\r\n/g, "\n").replace(/\n$/, "");
         const lines = preview.split("\n", 6001);
         fileObj.add = lines.length < 6001 ? lines.length : preview.length - preview.replace(/\n/g, "").length + 1;
         rawDiff = `@@ -0,0 +1,${lines.length} @@\n` + lines.map((l) => `+${l}`).join("\n");
